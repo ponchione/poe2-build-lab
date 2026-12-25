@@ -9,12 +9,12 @@ use crate::character::{
     character_dir, default_attr_short_for_class, load_character, node_attribute_choice,
     normalize_confirmed_attributes, save_character,
 };
-use crate::copilot::{DEFAULT_HUD_DURATION_MS, HudToastKind, HudToastMessage, HudTone};
+use crate::copilot::{HudToastKind, HudToastMessage, HudTone};
 
-use super::api::{ApiError, AppState, api_error_message, resolve_live_spec};
+use super::api::{ApiError, AppState};
 use super::companion_progress::report_unmatched_character;
 use super::companion_types::PendingPassive;
-use super::live_ops::{persist_live_spec, validate_live_xml_with_pob};
+use super::live_ops::LiveEdit;
 
 struct ApplyLoggedResult {
     applied_names: Vec<String>,
@@ -55,14 +55,13 @@ pub(crate) fn apply_logged_allocations(
             }
             if let Some(subtitle) = result.attr_toast_subtitle {
                 state.companion.dispatch_hud_toast(HudToastMessage {
-                    kind: HudToastKind::Info,
-                    tone: HudTone::Warn,
-                    title: "Attribute passive: which did you pick?".to_string(),
                     subtitle: Some(subtitle),
                     metrics: vec!["Confirm in the workbench".to_string()],
-                    warnings: Vec::new(),
-                    duration_ms: DEFAULT_HUD_DURATION_MS,
-                    chime: None,
+                    ..HudToastMessage::new(
+                        HudToastKind::Info,
+                        HudTone::Warn,
+                        "Attribute passive: which did you pick?",
+                    )
                 });
             }
             if let Some((timestamp, passives)) = result.out_of_sync {
@@ -82,16 +81,15 @@ pub(crate) fn apply_logged_allocations(
                     }),
                 );
                 state.companion.dispatch_hud_toast(HudToastMessage {
-                    kind: HudToastKind::Info,
-                    tone: HudTone::Warn,
-                    title: "Live tree out of sync".to_string(),
                     subtitle: Some(format!(
                         "{first_name} did not fit: did you refund a passive?"
                     )),
                     metrics: vec!["Fix it in the workbench".to_string()],
-                    warnings: Vec::new(),
-                    duration_ms: DEFAULT_HUD_DURATION_MS,
-                    chime: None,
+                    ..HudToastMessage::new(
+                        HudToastKind::Info,
+                        HudTone::Warn,
+                        "Live tree out of sync",
+                    )
                 });
             }
             if !result.unknown_errors.is_empty() {
@@ -105,7 +103,7 @@ pub(crate) fn apply_logged_allocations(
             }
         }
         Err(err) => {
-            let msg = api_error_message(&err);
+            let msg = err.message();
             warn!(slug = %slug, error = %msg, "failed to apply Client.txt passive allocations");
             state.companion.set_last_error(Some(msg));
         }
@@ -117,35 +115,30 @@ fn apply_logged_allocations_inner(
     slug: &str,
     allocations: &[(String, String)],
 ) -> Result<ApplyLoggedResult, ApiError> {
-    let _live = state.lock_live_writes();
-    let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
+    let edit = LiveEdit::open(state, slug)?;
     let res = state.resources();
-    let ms_ctx = res
-        .milestones
-        .get(&profile.current_milestone)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
-        .to_milestone_context();
-    let mut live =
-        BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    ms_ctx.strip_milestone_env_config(&mut live.config);
-    let planned_path = character_dir(&state.paths, &clean_slug)?.join("spec.toml");
-    let planned = planned_path
-        .is_file()
-        .then(|| BuildSpec::from_file(&planned_path).ok())
-        .flatten();
+    let mut live = edit.read_spec()?;
+    let planned_path = character_dir(&state.paths, &edit.slug)?.join("spec.toml");
+    let planned = BuildSpec::from_file(&planned_path).ok();
     let before = (live.tree.clone(), live.character.ascendancy.clone());
     let logged: Vec<LoggedAllocation> = allocations
         .iter()
         .map(|(ts, sid)| LoggedAllocation {
             string_id: sid.clone(),
-            after_cursor: profile
+            after_cursor: edit
+                .profile
                 .passive_log_cursor
                 .as_deref()
                 .is_some_and(|cursor| ts.as_str() > cursor),
         })
         .collect();
-    let outcome =
-        apply_logged_passive_allocations(&mut live, planned.as_ref(), &res.graph, &ms_ctx, &logged);
+    let outcome = apply_logged_passive_allocations(
+        &mut live,
+        planned.as_ref(),
+        &res.graph,
+        &edit.ms_ctx,
+        &logged,
+    );
     let mut names: Vec<String> = outcome
         .applied
         .iter()
@@ -194,16 +187,16 @@ fn apply_logged_allocations_inner(
     let mut tree_changed = before != (live.tree.clone(), live.character.ascendancy.clone());
     let mut persisted_provisional = Vec::new();
     if tree_changed {
-        match validate_live_xml_with_pob(state, &live, &ms_ctx, "Client.txt passive allocations") {
+        match edit.validate(&live, "Client.txt passive allocations") {
             Ok(()) => {
-                persist_live_spec(state, &clean_slug, &live)?;
+                edit.save(&live)?;
                 persisted_provisional = outcome.provisional;
             }
             Err(err) => {
                 unknown_errors.push(format!(
                     "{} (PoB2 rejected the tree: {})",
                     names.join(", "),
-                    api_error_message(&err)
+                    err.message()
                 ));
                 names.clear();
                 tree_changed = false;
@@ -211,9 +204,11 @@ fn apply_logged_allocations_inner(
         }
     }
 
-    let mut unconfirmed_set: BTreeSet<u32> = BTreeSet::new();
-    unconfirmed_set.extend(persisted_provisional.iter().copied());
-    unconfirmed_set.extend(retaken_attr_ids.iter().copied());
+    let unconfirmed_set: BTreeSet<u32> = persisted_provisional
+        .iter()
+        .chain(&retaken_attr_ids)
+        .copied()
+        .collect();
 
     let attr_toast_subtitle = if let Some(&nid) = persisted_provisional.first() {
         let from_plan = planned
@@ -234,15 +229,13 @@ fn apply_logged_allocations_inner(
 
     if allocations.last().is_some() || !unconfirmed_set.is_empty() {
         let _guard = state.builds_gate.begin_internal_write();
-        let mut fresh = load_character(&state.paths, &clean_slug)?;
+        let mut fresh = load_character(&state.paths, &edit.slug)?;
         if let Some((last_ts, _)) = allocations.last() {
             fresh.passive_log_cursor = Some(last_ts.clone());
         }
-        if !unconfirmed_set.is_empty() {
-            fresh
-                .confirmed_attribute_nodes
-                .retain(|id| !unconfirmed_set.contains(id));
-        }
+        fresh
+            .confirmed_attribute_nodes
+            .retain(|id| !unconfirmed_set.contains(id));
         if tree_changed {
             normalize_confirmed_attributes(&mut fresh.confirmed_attribute_nodes, &live, &res.graph);
         }
@@ -250,7 +243,7 @@ fn apply_logged_allocations_inner(
     }
 
     if tree_changed || !unconfirmed_set.is_empty() {
-        state.invalidate_character_caches(&clean_slug);
+        state.invalidate_character_caches(&edit.slug);
     }
 
     let out_of_sync = (!out_of_sync_passives.is_empty()).then(|| {

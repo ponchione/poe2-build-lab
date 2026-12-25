@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use crate::buildspec::{BuildSpec, milestone_display_label};
+use crate::character::validate::non_empty_trimmed;
 use crate::db::IndexDb;
 use crate::guardrails::MilestoneProfile;
 use crate::pob::OutputScalar;
@@ -77,28 +79,22 @@ fn build_profile(
     let mut all_gems: Vec<&CatalogGem> = Vec::new();
     let mut seen_core = BTreeSet::new();
 
-    for spec in [base_spec, loaded_spec] {
-        for grp in &spec.skills {
-            if !grp.enabled {
-                continue;
-            }
-            for gem in &grp.gems {
-                if !gem.enabled {
-                    continue;
-                }
-                let key = if !gem.id.trim().is_empty() {
-                    gem.id.trim()
-                } else {
-                    gem.name_spec.as_deref().unwrap_or("")
-                };
-                if let Some(cg) = catalog.lookup(key) {
-                    let low = cg.id.to_ascii_lowercase();
-                    planned_keys.insert(low.clone());
-                    all_gems.push(cg);
-                    if !cg.is_spirit && seen_core.insert(low) {
-                        core_gems.push(cg);
-                    }
-                }
+    let gems = [base_spec, loaded_spec]
+        .into_iter()
+        .flat_map(|spec| &spec.skills)
+        .filter(|grp| grp.enabled)
+        .flat_map(|grp| &grp.gems)
+        .filter(|gem| gem.enabled);
+    for gem in gems {
+        let key = non_empty_trimmed(Some(&gem.id))
+            .or(gem.name_spec.as_deref())
+            .unwrap_or("");
+        if let Some(cg) = catalog.lookup(key) {
+            let low = cg.id.to_ascii_lowercase();
+            planned_keys.insert(low.clone());
+            all_gems.push(cg);
+            if !cg.is_spirit && seen_core.insert(low) {
+                core_gems.push(cg);
             }
         }
     }
@@ -113,21 +109,19 @@ fn build_profile(
 
     let mut weapon_classes = BTreeSet::new();
     let mut has_shield = false;
-    for spec in [loaded_spec, base_spec] {
-        for item in &spec.items {
-            if !item
-                .slot
-                .as_deref()
-                .is_some_and(|s| s.starts_with("Weapon "))
-            {
-                continue;
-            }
-            if let Some(bt) = catalog.detect_item_base_type(&item.raw) {
-                if bt == "Shield" {
-                    has_shield = true;
-                } else if bt != "Quiver" && bt != "Focus" {
-                    weapon_classes.insert(bt);
-                }
+    for item in loaded_spec.items.iter().chain(&base_spec.items) {
+        let in_hand = item
+            .slot
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Weapon "));
+        if !in_hand {
+            continue;
+        }
+        match catalog.detect_item_base_type(&item.raw).as_deref() {
+            Some("Shield") => has_shield = true,
+            Some("Quiver" | "Focus") | None => {}
+            Some(base) => {
+                weapon_classes.insert(base.to_string());
             }
         }
     }
@@ -279,29 +273,13 @@ fn select_diverse_options<'a>(mut scored: Vec<ScoredOption<'a>>) -> Vec<ScoredOp
             .then_with(|| a.gem.name.cmp(&b.gem.name))
     });
     let mut picked: Vec<ScoredOption<'a>> = Vec::new();
-    let mut picked_ids = BTreeSet::new();
-
     for bucket in ["Combo", "Utility", "Empower", "Curse", "Mark", "Spirit"] {
-        if let Some(pos) = scored
-            .iter()
-            .position(|s| s.category == bucket && !picked_ids.contains(&s.gem.id))
-        {
-            let item = scored.remove(pos);
-            picked_ids.insert(item.gem.id.clone());
-            picked.push(item);
-            if picked.len() >= MAX_OPTIONS_PER_ACT {
-                break;
-            }
+        if let Some(pos) = scored.iter().position(|s| s.category == bucket) {
+            picked.push(scored.remove(pos));
         }
     }
-    for item in scored {
-        if picked.len() >= MAX_OPTIONS_PER_ACT {
-            break;
-        }
-        if picked_ids.insert(item.gem.id.clone()) {
-            picked.push(item);
-        }
-    }
+    let open = MAX_OPTIONS_PER_ACT - picked.len();
+    picked.extend(scored.into_iter().take(open));
     picked.sort_by(|a, b| {
         a.gem
             .tier
@@ -323,11 +301,9 @@ fn materialize_option(
     let unparsed = g.cov_partial.saturating_add(g.cov_none);
     let pob_verified = unparsed == 0 && g.cov_full > 0;
     let live_equipped = live_index.is_some_and(|li| {
-        li.active_levels.contains_key(&g.id)
-            || li
-                .active_levels
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case(&g.id))
+        li.active_levels
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&g.id))
     });
     SkillRoadmapOption {
         id: format!("{ms_name}:opt:{}", g.id),
@@ -363,80 +339,54 @@ pub(crate) fn build_optional_acts(
         return Vec::new();
     }
 
-    let mut out = Vec::new();
-    let mut surfaced = BTreeSet::new();
-    let mut prev_max_gem: u32 = 0;
-
-    for (ms_name, ms_prof, _) in stage_groups {
-        let max_gem = ms_prof.max_gem_level;
-        let lo_tier = prev_max_gem.saturating_add(1);
-        let is_current = ms_name == current_ms;
-
-        let new_scored: Vec<ScoredOption<'_>> = catalog
+    let pick = |tiers: RangeInclusive<u32>| {
+        let scored = catalog
             .gems
             .iter()
             .filter(|g| {
-                g.tier >= lo_tier
-                    && g.tier <= max_gem
+                tiers.contains(&g.tier)
                     && !profile.planned_keys.contains(&g.id.to_ascii_lowercase())
-                    && !surfaced.contains(&g.id)
             })
             .filter_map(|g| score_candidate(g, &profile))
             .collect();
+        select_diverse_options(scored)
+    };
 
-        let picked = select_diverse_options(new_scored);
-        if !picked.is_empty() {
-            for item in &picked {
-                surfaced.insert(item.gem.id.clone());
-            }
-            let tier_sub = if lo_tier >= max_gem {
-                format!("Gem T{max_gem}")
-            } else {
-                format!("Gems T{lo_tier}–T{max_gem}")
-            };
-            let options = picked
+    let mut out = Vec::new();
+    let mut prev_max_gem: u32 = 0;
+    for (ms_name, ms_prof, _) in stage_groups {
+        let max_gem = ms_prof.max_gem_level;
+        let lo_tier = prev_max_gem.saturating_add(1);
+        prev_max_gem = prev_max_gem.max(max_gem);
+        let is_current = ms_name == current_ms;
+
+        let mut picked = pick(lo_tier..=max_gem);
+        let from_earlier = picked.is_empty() && is_current;
+        if from_earlier {
+            picked = pick(1..=max_gem);
+        }
+        if picked.is_empty() {
+            continue;
+        }
+        let sub = if from_earlier {
+            format!("Available ≤ T{max_gem} (earlier acts)")
+        } else if lo_tier >= max_gem {
+            format!("Gem T{max_gem}")
+        } else {
+            format!("Gems T{lo_tier}–T{max_gem}")
+        };
+        out.push(SkillRoadmapOptionalAct {
+            milestone: ms_name.clone(),
+            label: milestone_display_label(ms_name).to_string(),
+            sub,
+            max_gem_level: max_gem,
+            is_current,
+            from_earlier,
+            options: picked
                 .into_iter()
                 .map(|o| materialize_option(ms_name, o, &profile, live_index))
-                .collect();
-            out.push(SkillRoadmapOptionalAct {
-                milestone: ms_name.clone(),
-                label: milestone_display_label(ms_name).to_string(),
-                sub: tier_sub,
-                max_gem_level: max_gem,
-                is_current,
-                from_earlier: false,
-                options,
-            });
-        } else if is_current && max_gem >= 1 {
-            let earlier_scored: Vec<ScoredOption<'_>> = catalog
-                .gems
-                .iter()
-                .filter(|g| {
-                    g.tier >= 1
-                        && g.tier <= max_gem
-                        && !profile.planned_keys.contains(&g.id.to_ascii_lowercase())
-                })
-                .filter_map(|g| score_candidate(g, &profile))
-                .collect();
-            let picked_earlier = select_diverse_options(earlier_scored);
-            if !picked_earlier.is_empty() {
-                let options = picked_earlier
-                    .into_iter()
-                    .map(|o| materialize_option(ms_name, o, &profile, live_index))
-                    .collect();
-                out.push(SkillRoadmapOptionalAct {
-                    milestone: ms_name.clone(),
-                    label: milestone_display_label(ms_name).to_string(),
-                    sub: format!("Available ≤ T{max_gem} (earlier acts)"),
-                    max_gem_level: max_gem,
-                    is_current: true,
-                    from_earlier: true,
-                    options,
-                });
-            }
-        }
-        prev_max_gem = prev_max_gem.max(max_gem);
+                .collect(),
+        });
     }
-
     out
 }

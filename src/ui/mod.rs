@@ -43,6 +43,8 @@ mod tree_progression_schedule;
 mod tree_progression_types;
 pub mod upstream;
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 pub use api::{AppState, LoadedGameResources};
 pub use companion_progress::catch_up_character_from_recent_state;
 pub use companion_runtime::{
@@ -50,9 +52,13 @@ pub use companion_runtime::{
     start_companion_runtime,
 };
 pub use export_html::export_standalone_html;
-pub use geometry::TreeGeometryCache;
 pub use hot_reload::prewarm_ui_caches;
 pub use open_browser::open_in_browser;
 pub use server::{
     UiServerHandle, probe_existing_ui_server, spawn_ui_server, wait_for_shutdown_signal,
 };
+
+/// Locks `mutex`, carrying on with its data when another thread panicked while holding it.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

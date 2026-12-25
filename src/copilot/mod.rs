@@ -12,7 +12,7 @@ mod death_update;
 pub mod display_config;
 pub mod gem_clipboard;
 mod gem_clipboard_parse;
-mod gem_db;
+pub(crate) mod gem_db;
 pub mod hud_overlay;
 mod hud_script;
 mod hud_types;
@@ -98,4 +98,4 @@ pub use waystone_eval::{
     evaluate_waystone_against_defenses, evaluate_waystone_with_supervisor,
     normalize_waystone_mod_line,
 };
-pub use world_areas::{WorldAreaCatalog, ZoneCategory};
+pub use world_areas::{ResolvedZone, WorldAreaCatalog, ZoneCategory};

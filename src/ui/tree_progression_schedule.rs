@@ -28,14 +28,24 @@ pub(crate) struct PointSlot {
     pub(crate) quest_banner: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct AscendancySlot {
-    pub(crate) estimated_level: u8,
-    pub(crate) source_label: String,
-    pub(crate) short_badge: String,
-    pub(crate) quest_banner: Option<String>,
+impl PointSlot {
+    pub(crate) fn new(
+        estimated_level: u8,
+        source_kind: &'static str,
+        source_label: impl Into<String>,
+        short_badge: impl Into<String>,
+    ) -> Self {
+        Self {
+            estimated_level,
+            source_kind,
+            source_label: source_label.into(),
+            short_badge: short_badge.into(),
+            quest_banner: None,
+        }
+    }
 }
 
+#[derive(Default)]
 pub(crate) struct StageTracker {
     pub(crate) allocated_set0: BTreeSet<u32>,
     pub(crate) allocated_ws: [BTreeSet<u32>; 3],
@@ -47,32 +57,18 @@ pub(crate) struct StageTracker {
 }
 
 impl StageTracker {
-    pub(crate) fn new() -> Self {
-        Self {
-            allocated_set0: BTreeSet::new(),
-            allocated_ws: Default::default(),
-            allocated_asc: BTreeSet::new(),
-            slot_cursor: 0,
-            main_pt_counter: 0,
-            asc_pt_counter: 0,
-            prev_ws_max: 0,
-        }
-    }
-
     pub(crate) fn take_slot(&mut self, schedule: &[PointSlot], fallback_lv: u8) -> PointSlot {
-        if let Some(slot) = schedule.get(self.slot_cursor) {
-            self.slot_cursor += 1;
-            return slot.clone();
-        }
+        let scheduled = schedule.get(self.slot_cursor).cloned();
         self.slot_cursor += 1;
-        let extra_num = self.slot_cursor.saturating_sub(schedule.len());
-        PointSlot {
-            estimated_level: fallback_lv.max(2),
-            source_kind: "extra",
-            source_label: format!("Extra #{extra_num}"),
-            short_badge: format!("E{extra_num}"),
-            quest_banner: None,
-        }
+        scheduled.unwrap_or_else(|| {
+            let extra = self.slot_cursor - schedule.len();
+            PointSlot::new(
+                fallback_lv.max(2),
+                "extra",
+                format!("Extra #{extra}"),
+                format!("E{extra}"),
+            )
+        })
     }
 }
 
@@ -141,7 +137,6 @@ pub(crate) fn build_point_schedule(
     }
 
     let mut slots = Vec::with_capacity(usize::from(max_level) + 32);
-    let mut emitted_acts: BTreeSet<u8> = BTreeSet::new();
     let mut prev_level: u8 = 1;
     let mut quest_seq: usize = 0;
 
@@ -160,35 +155,31 @@ pub(crate) fn build_point_schedule(
 
     let mut cur_start: u8 = 1;
     for (act, end_lv) in stage_bounds {
-        let act_quests: Vec<&QuestPointGrant> = if emitted_acts.insert(act) {
-            by_act.remove(&act).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let mut quest_idx = 0usize;
+        let mut quests = by_act
+            .remove(&act)
+            .unwrap_or_default()
+            .into_iter()
+            .peekable();
         let lo = cur_start.saturating_add(1);
         for lv in lo..=end_lv {
-            slots.push(PointSlot {
-                estimated_level: lv,
-                source_kind: "level",
-                source_label: format!("Lv {lv}"),
-                short_badge: format!("L{lv}"),
-                quest_banner: None,
-            });
-            while quest_idx < act_quests.len() {
-                let g = act_quests[quest_idx];
-                let trigger = g.area_level.clamp(lo, end_lv);
-                if trigger > lv {
-                    break;
-                }
-                emit_quest_slots(g, trigger, &mut quest_seq, &mut slots);
-                quest_idx += 1;
+            slots.push(PointSlot::new(
+                lv,
+                "level",
+                format!("Lv {lv}"),
+                format!("L{lv}"),
+            ));
+            let due = |g: &&QuestPointGrant| g.area_level.clamp(lo, end_lv) <= lv;
+            while let Some(g) = quests.next_if(due) {
+                emit_quest_slots(
+                    g,
+                    g.area_level.clamp(lo, end_lv),
+                    &mut quest_seq,
+                    &mut slots,
+                );
             }
         }
-        while quest_idx < act_quests.len() {
-            let g = act_quests[quest_idx];
+        for g in quests {
             emit_quest_slots(g, end_lv.max(2), &mut quest_seq, &mut slots);
-            quest_idx += 1;
         }
         cur_start = end_lv;
     }
@@ -214,17 +205,15 @@ fn emit_quest_slots(
     } else {
         g.description.clone()
     };
-    let banner = if g.area.is_empty() {
-        format!(
-            "{act_prefix}: {boss_short} (+{} WS pts · ~Lv {})",
-            g.points, g.area_level
-        )
+    let place = if g.area.is_empty() {
+        boss_short.to_string()
     } else {
-        format!(
-            "{act_prefix}: {} — {boss_short} (+{} WS pts · ~Lv {})",
-            g.area, g.points, g.area_level
-        )
+        format!("{} — {boss_short}", g.area)
     };
+    let banner = format!(
+        "{act_prefix}: {place} (+{} WS pts · ~Lv {})",
+        g.points, g.area_level
+    );
     for k in 1..=g.points {
         out.push(PointSlot {
             estimated_level: trigger_level,
@@ -241,7 +230,7 @@ pub(crate) fn ascendancy_slot_for_point(
     asc_pt_1based: usize,
     stage_level: u8,
     milestone_label: &str,
-) -> AscendancySlot {
+) -> PointSlot {
     let trial = (asc_pt_1based.saturating_sub(1) / 2) + 1;
     let part = ((asc_pt_1based.saturating_sub(1)) % 2) + 1;
     let default_lv: u8 = match trial {
@@ -251,8 +240,9 @@ pub(crate) fn ascendancy_slot_for_point(
         _ => 80,
     };
     let est_lv = default_lv.min(stage_level.max(1));
-    AscendancySlot {
+    PointSlot {
         estimated_level: est_lv,
+        source_kind: "ascendancy",
         source_label: format!("Trial {trial} · {part}/2"),
         short_badge: format!("A{trial}"),
         quest_banner: (part == 1).then(|| {
@@ -274,36 +264,26 @@ pub(crate) fn order_connected_subset(
         return Vec::new();
     }
     let mut visited: BTreeSet<u32> = roots.clone();
-    let mut frontier: BTreeSet<u32> = BTreeSet::new();
-    for &r in roots {
-        for &nbr in graph.neighbors(r) {
-            if candidates.contains(&nbr) && !visited.contains(&nbr) {
-                frontier.insert(nbr);
-            }
-        }
-    }
+    let mut frontier: BTreeSet<u32> = roots
+        .iter()
+        .flat_map(|&root| graph.neighbors(root))
+        .copied()
+        .filter(|nbr| candidates.contains(nbr) && !visited.contains(nbr))
+        .collect();
 
+    let rank = |nid: u32| (preferred_rank.get(&nid).copied().unwrap_or(usize::MAX), nid);
     let mut ordered = Vec::with_capacity(candidates.len());
-    while !frontier.is_empty() {
-        let Some(&chosen) = frontier
-            .iter()
-            .min_by_key(|&&nid| (preferred_rank.get(&nid).copied().unwrap_or(usize::MAX), nid))
-        else {
-            break;
-        };
+    while let Some(&chosen) = frontier.iter().min_by_key(|&&nid| rank(nid)) {
         frontier.remove(&chosen);
         visited.insert(chosen);
         ordered.push(chosen);
-        for &nbr in graph.neighbors(chosen) {
-            if candidates.contains(&nbr) && !visited.contains(&nbr) {
-                frontier.insert(nbr);
-            }
-        }
+        let opened = graph.neighbors(chosen).iter().copied();
+        frontier.extend(opened.filter(|nbr| candidates.contains(nbr) && !visited.contains(nbr)));
     }
 
     if ordered.len() < candidates.len() {
         let mut leftovers: Vec<u32> = candidates.difference(&visited).copied().collect();
-        leftovers.sort_by_key(|id| (preferred_rank.get(id).copied().unwrap_or(usize::MAX), *id));
+        leftovers.sort_by_key(|&nid| rank(nid));
         ordered.extend(leftovers);
     }
     ordered
@@ -316,10 +296,7 @@ pub(crate) fn bfs_order_from_roots(
     allowed: &BTreeSet<u32>,
 ) -> HashMap<u32, usize> {
     let mut rank = HashMap::new();
-    let mut dq = VecDeque::new();
-    for &r in roots {
-        dq.push_back(r);
-    }
+    let mut dq: VecDeque<u32> = roots.iter().copied().collect();
     let mut visited: BTreeSet<u32> = roots.clone();
     while let Some(u) = dq.pop_front() {
         let mut nbrs: Vec<u32> = graph

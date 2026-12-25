@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
@@ -9,16 +9,15 @@ use serde_json::json;
 use tracing::{debug, info, warn};
 
 use crate::buildspec::BuildSpec;
-use crate::character::{
-    CharacterProfile, get_active_character, load_character, save_character, write_live_spec_atomic,
-};
+use crate::character::store::get_active_character_profile;
+use crate::character::{CharacterProfile, save_character, write_live_spec_atomic};
 use crate::config::utc_now_iso8601;
 use crate::copilot::{
-    DEFAULT_HUD_DURATION_MS, HudToastKind, HudToastMessage, HudTone, QuestTrackerView,
-    QuestZoneAlert,
+    HudToastKind, HudToastMessage, HudTone, QuestRewardStatus, QuestTrackerView, QuestZoneAlert,
 };
 
-use super::api::{ApiError, AppState, api_error_message, resolve_live_spec, run_blocking_json};
+use super::api::{ApiError, AppState, resolve_live_spec, run_blocking_json};
+use super::companion::CompanionZone;
 use super::companion_hud::build_quest_zone_hud_toast;
 
 /// Request payload for `POST /api/characters/{slug}/quests`.
@@ -63,16 +62,14 @@ fn persist_quest_reward(
     let _guard = state.builds_gate.begin_internal_write();
     profile.updated_at = utc_now_iso8601();
     save_character(&state.paths, profile)?;
-    let mut live_spec =
-        BuildSpec::from_file(live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let mut live_spec = BuildSpec::from_file(live_path).map_err(ApiError::bad_request)?;
     if state.resources().quest_catalog.sync_live_spec_quest_reward(
         &mut live_spec,
         quest_id,
         claimed,
         option,
     ) {
-        write_live_spec_atomic(&state.paths, slug, &live_spec)
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("{e:#}")))?;
+        write_live_spec_atomic(&state.paths, slug, &live_spec)?;
         return Ok(true);
     }
     Ok(false)
@@ -86,7 +83,7 @@ pub(crate) fn record_logged_quest_rewards(
     let (clean_slug, mut profile, live_path) = match resolve_live_spec(state, slug) {
         Ok(found) => found,
         Err(err) => {
-            let msg = api_error_message(&err);
+            let msg = err.message();
             warn!(slug = %slug, error = %msg, "failed to resolve live spec for Client.txt quest rewards");
             state.companion.set_last_error(Some(msg));
             return;
@@ -115,7 +112,7 @@ pub(crate) fn record_logged_quest_rewards(
             true,
             None,
         ) {
-            let msg = api_error_message(&err);
+            let msg = err.message();
             warn!(slug = %clean_slug, quest_id = %entry.id, error = %msg, "failed to record Client.txt quest reward");
             state.companion.set_last_error(Some(msg));
             return;
@@ -134,14 +131,13 @@ pub(crate) fn record_logged_quest_rewards(
             }),
         );
         state.companion.dispatch_hud_toast(HudToastMessage {
-            kind: HudToastKind::ZoneQuest,
-            tone: HudTone::Good,
-            title: "Quest reward recorded".to_string(),
             subtitle: Some(entry.info.clone()),
             metrics: vec![stat],
-            warnings: Vec::new(),
-            duration_ms: DEFAULT_HUD_DURATION_MS,
-            chime: None,
+            ..HudToastMessage::new(
+                HudToastKind::ZoneQuest,
+                HudTone::Good,
+                "Quest reward recorded",
+            )
         });
     }
 }
@@ -212,53 +208,43 @@ fn update_character_quest_sync(
     })
 }
 
-fn emit_quest_zone_alert(state: &AppState, alert: QuestZoneAlert) {
+fn emit_quest_zone_alert(
+    state: &AppState,
+    slug: Option<String>,
+    zone: &CompanionZone,
+    unclaimed: Vec<QuestRewardStatus>,
+    dialogue_hint: Option<String>,
+) {
+    let Some(first) = unclaimed.first() else {
+        return;
+    };
+    let alert = QuestZoneAlert {
+        slug,
+        area_id: zone.area_id.clone(),
+        area_name: zone.label().to_string(),
+        act: zone.act.unwrap_or(first.entry.act),
+        rewards: unclaimed,
+        dialogue_hint,
+    };
     state
         .companion
         .dispatch_hud_toast(build_quest_zone_hud_toast(&alert));
     state.companion.broadcast_json("quest_zone", &alert);
 }
 
-/// Emit SSE `quest_zone` alert if entering `area_id` has unclaimed permanent quest rewards.
-pub fn emit_quest_zone_alert_for_area(
-    state: &AppState,
-    area_id: &str,
-    area_name: &str,
-    act: Option<u8>,
-) {
-    let res = state.resources();
-    let active_slug = get_active_character(&state.paths).ok().flatten();
-    let profile = active_slug
-        .as_deref()
-        .and_then(|s| load_character(&state.paths, s).ok());
-    static EMPTY_B: OnceLock<BTreeMap<String, bool>> = OnceLock::new();
-    static EMPTY_S: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-    let (flags, choices) = profile
-        .as_ref()
-        .map(|p| (&p.quest_flags, &p.quest_choices))
-        .unwrap_or_else(|| {
-            (
-                EMPTY_B.get_or_init(BTreeMap::new),
-                EMPTY_S.get_or_init(BTreeMap::new),
-            )
-        });
-    let unclaimed = res
-        .quest_catalog
-        .unclaimed_for_area(area_id, flags, choices);
-    if unclaimed.is_empty() {
-        return;
-    }
-    emit_quest_zone_alert(
-        state,
-        QuestZoneAlert {
-            slug: active_slug,
-            area_id: area_id.to_string(),
-            area_name: area_name.to_string(),
-            act: act.unwrap_or_else(|| unclaimed[0].entry.act),
-            rewards: unclaimed,
-            dialogue_hint: None,
-        },
-    );
+/// Emit SSE `quest_zone` alert if entering `zone` has unclaimed permanent quest rewards.
+pub fn emit_quest_zone_alert_for_area(state: &AppState, zone: &CompanionZone) {
+    let active = get_active_character_profile(&state.paths).ok().flatten();
+    let (slug, flags, choices) = match active {
+        Some((slug, profile)) => (Some(slug), profile.quest_flags, profile.quest_choices),
+        None => Default::default(),
+    };
+    let unclaimed =
+        state
+            .resources()
+            .quest_catalog
+            .unclaimed_for_area(&zone.area_id, &flags, &choices);
+    emit_quest_zone_alert(state, slug, zone, unclaimed, None);
 }
 
 /// Passively surface a spoken boss/NPC dialogue hint when in an unclaimed reward zone.
@@ -266,39 +252,19 @@ pub fn handle_npc_dialogue_for_quests(state: &AppState, speaker: &str) {
     let Some(zone) = state.companion.current_zone() else {
         return;
     };
-    let active_slug = get_active_character(&state.paths).ok().flatten();
-    let Some(profile) = active_slug
-        .as_deref()
-        .and_then(|s| load_character(&state.paths, s).ok())
-    else {
+    let Ok(Some((slug, profile))) = get_active_character_profile(&state.paths) else {
         return;
     };
     let res = state.resources();
-    let Some(hint) = res.quest_catalog.match_dialogue_hint(
-        &zone.area_id,
-        speaker,
-        &profile.quest_flags,
-        &profile.quest_choices,
-    ) else {
+    let (flags, choices) = (&profile.quest_flags, &profile.quest_choices);
+    let Some(hint) = res
+        .quest_catalog
+        .match_dialogue_hint(&zone.area_id, speaker, flags, choices)
+    else {
         return;
     };
-    let unclaimed = res.quest_catalog.unclaimed_for_area(
-        &zone.area_id,
-        &profile.quest_flags,
-        &profile.quest_choices,
-    );
-    if unclaimed.is_empty() {
-        return;
-    }
-    emit_quest_zone_alert(
-        state,
-        QuestZoneAlert {
-            slug: active_slug,
-            area_id: zone.area_id.clone(),
-            area_name: zone.area_name.unwrap_or(zone.area_id),
-            act: zone.act.unwrap_or_else(|| unclaimed[0].entry.act),
-            rewards: unclaimed,
-            dialogue_hint: Some(hint),
-        },
-    );
+    let unclaimed = res
+        .quest_catalog
+        .unclaimed_for_area(&zone.area_id, flags, choices);
+    emit_quest_zone_alert(state, Some(slug), &zone, unclaimed, Some(hint));
 }

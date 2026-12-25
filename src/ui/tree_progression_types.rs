@@ -6,6 +6,7 @@ use crate::buildspec::BuildSpec;
 use crate::tree::{PassiveGraph, PassiveNode};
 
 use super::api::StagedMilestoneView;
+use super::tree_progression_schedule::PointSlot;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TreeProgressionView {
@@ -63,14 +64,6 @@ pub struct TreeProgressionStep {
     pub live_done: bool,
 }
 
-pub(crate) struct StepSlotMeta {
-    pub(crate) estimated_level: u8,
-    pub(crate) source_kind: String,
-    pub(crate) source_label: String,
-    pub(crate) short_badge: String,
-    pub(crate) quest_banner: Option<String>,
-}
-
 pub(crate) struct StepBuilder<'a> {
     pub(crate) graph: &'a PassiveGraph,
     pub(crate) spec: &'a BuildSpec,
@@ -92,7 +85,7 @@ impl<'a> StepBuilder<'a> {
         action: &str,
         stage: &StagedMilestoneView,
         point_number: Option<usize>,
-        slot: StepSlotMeta,
+        slot: PointSlot,
     ) -> TreeProgressionStep {
         let node = self.resolve(nid);
         let name = node
@@ -121,13 +114,7 @@ impl<'a> StepBuilder<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        let live_done = if !self.has_live {
-            false
-        } else if action == "respec" {
-            !self.live_nodes.contains(&nid)
-        } else {
-            self.live_nodes.contains(&nid)
-        };
+        let is_respec = action == "respec";
         TreeProgressionStep {
             step_index: 0,
             point_number,
@@ -138,7 +125,7 @@ impl<'a> StepBuilder<'a> {
             action: action.to_string(),
             milestone: stage.milestone.clone(),
             estimated_level: slot.estimated_level,
-            source_kind: slot.source_kind,
+            source_kind: slot.source_kind.to_string(),
             source_label: slot.source_label,
             short_badge: slot.short_badge,
             quest_banner: slot.quest_banner,
@@ -149,7 +136,7 @@ impl<'a> StepBuilder<'a> {
             paired_with: None,
             why: None,
             stats,
-            live_done,
+            live_done: self.has_live && self.live_nodes.contains(&nid) != is_respec,
         }
     }
 }
@@ -204,17 +191,11 @@ fn resolve_variant_name(
         .get(&nid.to_string())
         .copied()
         .or_else(|| spec.tree.variants.get(&nid).copied())?;
-    node.variant_effects
-        .iter()
-        .find(|v| v.effect_id == eff_id)
-        .map(|v| {
-            if v.name.trim().is_empty() {
-                format!("#{eff_id}")
-            } else {
-                v.name.clone()
-            }
-        })
-        .or_else(|| Some(format!("#{eff_id}")))
+    let name = node
+        .variant_effect(eff_id)
+        .map(|effect| effect.name.clone())
+        .filter(|name| !name.trim().is_empty());
+    Some(name.unwrap_or_else(|| format!("#{eff_id}")))
 }
 
 fn resolve_jewel_name(spec: &BuildSpec, nid: u32) -> Option<String> {

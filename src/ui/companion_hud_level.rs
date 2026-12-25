@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::buildspec::{BuildSpec, milestone_display_label};
 use crate::character::{CharacterProfile, character_dir, load_character};
-use crate::copilot::{DEFAULT_HUD_DURATION_MS, HudChime, HudToastKind, HudToastMessage, HudTone};
+use crate::copilot::{HudChime, HudToastKind, HudToastMessage, HudTone};
 use crate::db::IndexDb;
 
 use super::api::api_milestone::build_staged_milestones_sync;
@@ -72,14 +72,14 @@ pub fn build_level_up_hud_toast(
     };
 
     HudToastMessage {
-        kind: HudToastKind::LevelUp,
-        tone: HudTone::Good,
-        title: format!("Level {new_level} — {character_name}"),
         subtitle: Some(subtitle),
         metrics,
-        warnings: Vec::new(),
-        duration_ms: DEFAULT_HUD_DURATION_MS,
         chime: Some(HudChime::LevelUp),
+        ..HudToastMessage::new(
+            HudToastKind::LevelUp,
+            HudTone::Good,
+            format!("Level {new_level} — {character_name}"),
+        )
     }
 }
 
@@ -193,26 +193,17 @@ fn resolve_unlocked_gems(
     };
 
     if let Ok(db) = res.db_pool.checkout() {
-        for act in &roadmap.acts {
-            for step in &act.steps {
-                if step.live_done || step.kind == "Rank" {
-                    continue;
-                }
-                if let Some(gid) = step.gem_id.as_deref()
-                    && let Some(req) = lookup_gem_level_requirement(&db, gid)
-                    && req > previous_level
-                    && req <= new_level
-                {
-                    push_gem(step.main.clone());
-                }
-                for sup_name in &step.supports {
-                    if let Some(req) = lookup_gem_level_requirement(&db, sup_name)
-                        && req > previous_level
-                        && req <= new_level
-                    {
-                        push_gem(sup_name.clone());
-                    }
-                }
+        let unlocks = |gem: &str| {
+            lookup_gem_level_requirement(&db, gem)
+                .is_some_and(|req| req > previous_level && req <= new_level)
+        };
+        let steps = roadmap.acts.iter().flat_map(|act| &act.steps);
+        for step in steps.filter(|step| !step.live_done && step.kind != "Rank") {
+            if step.gem_id.as_deref().is_some_and(unlocks) {
+                push_gem(step.main.clone());
+            }
+            for support in step.supports.iter().filter(|name| unlocks(name)) {
+                push_gem(support.clone());
             }
         }
     }

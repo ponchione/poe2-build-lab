@@ -91,6 +91,22 @@ pub struct HudToastMessage {
     pub chime: Option<HudChime>,
 }
 
+impl HudToastMessage {
+    /// A silent card with only a title, shown for the default time.
+    pub fn new(kind: HudToastKind, tone: HudTone, title: impl Into<String>) -> Self {
+        Self {
+            kind,
+            tone,
+            title: title.into(),
+            subtitle: None,
+            metrics: Vec::new(),
+            warnings: Vec::new(),
+            duration_ms: DEFAULT_HUD_DURATION_MS,
+            chime: None,
+        }
+    }
+}
+
 /// Per-dispatch visual and audio rendering options.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudDispatchOptions {

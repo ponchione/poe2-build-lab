@@ -17,7 +17,7 @@ use self::meta::{
     build_unlock_constraints_json, load_passive_coverage_map, load_passive_recipes_map,
     resolve_class_and_asc,
 };
-use super::server::http_cache::{content_weak_etag, gzip_fast};
+use super::server::http_cache::{CachedFile, content_weak_etag, gzip_fast};
 use super::tree_assets::{RawSkilltreeExport, TreeBackgrounds, TreeDecoration, TreeVisualCatalog};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,7 +105,7 @@ pub struct TreeGeometryResponse {
 #[derive(Clone)]
 struct CachedGeometryEntry {
     response: Arc<TreeGeometryResponse>,
-    encoded: Option<(Bytes, Bytes, String)>,
+    encoded: Option<CachedFile>,
 }
 
 /// Cached extractor turning `vendor/poe2-skilltree-export/data.json` + [`PassiveGraph`] +
@@ -120,29 +120,12 @@ pub struct TreeGeometryCache {
 }
 
 impl TreeGeometryCache {
-    pub fn load_from_data_json_bytes(
-        data_json_bytes: &[u8],
-        graph: &PassiveGraph,
-        db: &IndexDb,
-    ) -> Result<Self> {
-        let visuals = TreeVisualCatalog::from_data_json_bytes(data_json_bytes, graph)?;
-        Self::from_visuals(visuals, graph, db)
-    }
-
     pub(crate) fn load_from_raw(
         raw: &RawSkilltreeExport,
         graph: &PassiveGraph,
         db: &IndexDb,
     ) -> Result<Self> {
         let visuals = TreeVisualCatalog::from_raw(raw, graph);
-        Self::from_visuals(visuals, graph, db)
-    }
-
-    fn from_visuals(
-        visuals: TreeVisualCatalog,
-        graph: &PassiveGraph,
-        db: &IndexDb,
-    ) -> Result<Self> {
         let mut edges = Vec::with_capacity(graph.edge_count());
         for &(from, to) in graph.edges() {
             let (orbit, orbit_x, orbit_y) = visuals
@@ -188,88 +171,67 @@ impl TreeGeometryCache {
         ascendancy: Option<&str>,
     ) -> Result<Arc<TreeGeometryResponse>> {
         let (cls, asc_info) = resolve_class_and_asc(graph, class_name, ascendancy)?;
-        let asc_id_str = asc_info.map_or("", |a| a.id.as_str());
-        let cache_key = (cls.name.clone(), asc_id_str.to_string());
-        if let Ok(guard) = self.cache.read()
-            && let Some(cached) = guard.get(&cache_key)
-        {
-            return Ok(Arc::clone(&cached.response));
+        let key = cache_key(cls, asc_info);
+        if let Some(entry) = self.cached(&key) {
+            return Ok(entry.response);
         }
-
-        let built = Arc::new(self.build_response(graph, cls, asc_info, asc_id_str));
+        let built = Arc::new(self.build_response(graph, cls, asc_info));
         if let Ok(mut guard) = self.cache.write() {
-            guard
-                .entry(cache_key)
-                .or_insert_with(|| CachedGeometryEntry {
-                    response: Arc::clone(&built),
-                    encoded: None,
-                });
+            guard.entry(key).or_insert_with(|| CachedGeometryEntry {
+                response: Arc::clone(&built),
+                encoded: None,
+            });
         }
         Ok(built)
     }
 
-    /// Return pre-encoded geometry bytes immediately if already cached for `(class_name, ascendancy)`.
-    pub fn get_encoded_if_cached(
-        &self,
-        graph: &PassiveGraph,
-        class_name: &str,
-        ascendancy: Option<&str>,
-    ) -> Result<Option<(Bytes, Bytes, String)>> {
-        let (cls, asc_info) = resolve_class_and_asc(graph, class_name, ascendancy)?;
-        let asc_id_str = asc_info.map_or("", |a| a.id.as_str());
-        let cache_key = (cls.name.clone(), asc_id_str.to_string());
-        if let Ok(guard) = self.cache.read()
-            && let Some(entry) = guard.get(&cache_key)
-            && let Some((ref raw, ref gz, ref etag)) = entry.encoded
-        {
-            return Ok(Some((raw.clone(), gz.clone(), etag.clone())));
-        }
-        Ok(None)
+    fn cached(&self, key: &(String, String)) -> Option<CachedGeometryEntry> {
+        self.cache.read().ok()?.get(key).cloned()
     }
 
-    /// Resolve and cache the geometry payload along with pre-serialized raw JSON, gzip JSON, and
-    /// weak ETag bytes for zero-recompression `/api/tree/geometry` responses.
-    pub fn get_or_build_encoded(
+    /// Return pre-encoded geometry bytes immediately if already cached for `(class_name, ascendancy)`.
+    pub(crate) fn get_encoded_if_cached(
         &self,
         graph: &PassiveGraph,
         class_name: &str,
         ascendancy: Option<&str>,
-    ) -> Result<(Arc<TreeGeometryResponse>, Bytes, Bytes, String)> {
+    ) -> Result<Option<CachedFile>> {
         let (cls, asc_info) = resolve_class_and_asc(graph, class_name, ascendancy)?;
-        let asc_id_str = asc_info.map_or("", |a| a.id.as_str());
-        let cache_key = (cls.name.clone(), asc_id_str.to_string());
-        if let Ok(guard) = self.cache.read()
-            && let Some(entry) = guard.get(&cache_key)
-            && let Some((ref raw, ref gz, ref etag)) = entry.encoded
-        {
-            return Ok((
-                Arc::clone(&entry.response),
-                raw.clone(),
-                gz.clone(),
-                etag.clone(),
-            ));
-        }
+        Ok(self
+            .cached(&cache_key(cls, asc_info))
+            .and_then(|entry| entry.encoded))
+    }
 
-        let response = self.get_or_build(
-            graph,
-            &cls.name,
-            (!asc_id_str.is_empty()).then_some(asc_id_str),
-        )?;
-        let raw_vec = serde_json::to_vec(response.as_ref())
+    /// Resolve and cache the geometry payload as pre-serialized raw JSON, gzip JSON, and
+    /// weak ETag bytes for zero-recompression `/api/tree/geometry` responses.
+    pub(crate) fn get_or_build_encoded(
+        &self,
+        graph: &PassiveGraph,
+        class_name: &str,
+        ascendancy: Option<&str>,
+    ) -> Result<CachedFile> {
+        if let Some(hit) = self.get_encoded_if_cached(graph, class_name, ascendancy)? {
+            return Ok(hit);
+        }
+        let response = self.get_or_build(graph, class_name, ascendancy)?;
+        let raw = serde_json::to_vec(response.as_ref())
             .context("failed to serialize tree geometry response")?;
-        let etag = content_weak_etag(&raw_vec);
-        let gz = gzip_fast(&raw_vec).context("failed to gzip tree geometry response")?;
-        let raw = Bytes::from(raw_vec);
+        let encoded = CachedFile {
+            etag: content_weak_etag(&raw),
+            gzip: Some(gzip_fast(&raw).context("failed to gzip tree geometry response")?),
+            raw: Bytes::from(raw),
+            content_type: "application/json",
+        };
         if let Ok(mut guard) = self.cache.write() {
             guard.insert(
-                cache_key,
+                (response.class.clone(), response.ascendancy.clone()),
                 CachedGeometryEntry {
-                    response: Arc::clone(&response),
-                    encoded: Some((raw.clone(), gz.clone(), etag.clone())),
+                    response,
+                    encoded: Some(encoded.clone()),
                 },
             );
         }
-        Ok((response, raw, gz, etag))
+        Ok(encoded)
     }
 
     fn build_response(
@@ -277,9 +239,8 @@ impl TreeGeometryCache {
         graph: &PassiveGraph,
         cls: &ClassTreeInfo,
         asc_info: Option<&AscendancyTreeInfo>,
-        asc_id_str: &str,
     ) -> TreeGeometryResponse {
-        let asc_opt = (!asc_id_str.is_empty()).then_some(asc_id_str);
+        let asc_opt = asc_info.map(|a| a.id.as_str());
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -290,13 +251,9 @@ impl TreeGeometryCache {
             let nid = base_node.skill_id;
             let class_ov = cls.override_pairs.get(&nid).copied();
             let asc_ov = asc_info.and_then(|a| a.override_pairs.get(&nid).copied());
-            let node = if class_ov.is_some() || asc_ov.is_some() {
-                graph
-                    .resolve_node_ref(nid, Some(&cls.name), asc_opt)
-                    .unwrap_or(base_node)
-            } else {
-                base_node
-            };
+            let node = graph
+                .resolve_node_ref(nid, Some(&cls.name), asc_opt)
+                .unwrap_or(base_node);
             let (x, y) = (node.x.unwrap_or(0.0), node.y.unwrap_or(0.0));
             if x.is_finite() && y.is_finite() {
                 min_x = min_x.min(x);
@@ -379,7 +336,7 @@ impl TreeGeometryCache {
         TreeGeometryResponse {
             tree_version: self.tree_version.clone(),
             class: cls.name.clone(),
-            ascendancy: asc_id_str.to_string(),
+            ascendancy: asc_opt.unwrap_or_default().to_string(),
             base_ascendancy_id,
             class_start_node_id: cls.start_node_id,
             ascendancy_start_node_id: asc_info.map(|a| a.start_node_id),
@@ -417,6 +374,11 @@ impl TreeGeometryCache {
             .cloned()
             .unwrap_or_else(|| "full".to_string())
     }
+}
+
+fn cache_key(cls: &ClassTreeInfo, asc_info: Option<&AscendancyTreeInfo>) -> (String, String) {
+    let asc_id = asc_info.map_or("", |a| a.id.as_str());
+    (cls.name.clone(), asc_id.to_string())
 }
 
 /// Maps a [`PassiveNode`] to its §6.13 geometry `kind` string.

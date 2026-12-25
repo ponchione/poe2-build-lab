@@ -8,10 +8,10 @@ use crate::buildspec::{
 };
 use crate::character::validate::non_empty_trimmed;
 use crate::character::{CharacterProfile, character_dir};
-use crate::config::WorkspacePaths;
 use crate::db::IndexDb;
 use crate::export::{
-    ExportOptions, ExportResources, resolve_milestones_to_stage, run_export_with_resources,
+    ExportOptions, ExportResources, InstallReport, resolve_milestones_to_stage,
+    run_export_with_resources,
 };
 use crate::guardrails::{
     MilestoneStageContext, MilestoneVariantSource, canonical_milestone_index,
@@ -29,7 +29,6 @@ use super::{
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedUiMilestoneSpec {
     pub(crate) spec: BuildSpec,
-    pub(crate) milestone: String,
     pub(crate) milestone_context: MilestoneContext,
     pub(crate) input_source: String,
     pub(crate) input_format: InputFormat,
@@ -44,7 +43,7 @@ pub(crate) struct ResolvedUiMilestoneSpec {
 /// aligned. For `live` specs, preserves the captured live character snapshot while applying the
 /// requested milestone context.
 pub(crate) fn resolve_ui_milestone_spec(
-    paths: &WorkspacePaths,
+    state: &AppState,
     res: &LoadedGameResources,
     profile: &CharacterProfile,
     spec_path: &Path,
@@ -54,87 +53,62 @@ pub(crate) fn resolve_ui_milestone_spec(
     let ms_profile = res
         .milestones
         .get(effective_milestone)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        .map_err(ApiError::bad_request)?;
     let milestone_context = ms_profile.to_milestone_context();
-    let spec_path_str = spec_path.display().to_string();
 
-    let base_loaded = load_buildspec_input(&spec_path_str, None, Some(paths))
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let base_spec = base_loaded.spec;
-    let orig_milestone = {
-        let m = base_spec.meta.milestone.trim();
-        if m.is_empty() { "endgame" } else { m }
-    };
+    let loaded = load_buildspec_input(&spec_path.display().to_string(), None, Some(&state.paths))
+        .map_err(ApiError::bad_request)?;
+    let mut spec = loaded.spec;
+    let orig_milestone = non_empty_trimmed(Some(&spec.meta.milestone)).unwrap_or("endgame");
     let is_target_milestone = effective_milestone.eq_ignore_ascii_case(orig_milestone);
+    let orig_pos = canonical_milestone_index(orig_milestone);
+    let req_pos = canonical_milestone_index(effective_milestone);
+    let is_live = norm_source == "live";
+    let mut skills_derived = false;
 
-    let (mut final_spec, skills_derived) = if norm_source == "live" {
-        let mut live_spec = base_spec;
-        live_spec.meta.milestone = effective_milestone.to_string();
-        milestone_context.strip_milestone_env_config(&mut live_spec.config);
-        (live_spec, false)
+    if !is_live
+        && (has_sibling_milestone_override(spec_path, effective_milestone)
+            || matches!((req_pos, orig_pos), (Some(r), Some(o)) if r < o))
+    {
+        let guardrail_profile = res
+            .guardrails
+            .get(&profile.guardrail_profile)
+            .map_err(ApiError::bad_request)?;
+        let db = res.db_pool.checkout()?;
+        let stage_ctx = MilestoneStageContext::full(
+            ms_profile,
+            guardrail_profile,
+            &res.starter_profiles,
+            &res.graph,
+            Some(&res.export_index),
+            &db,
+            false,
+        );
+        let staged =
+            derive_milestone_variant(&spec, Some(spec_path), &stage_ctx, req_pos.unwrap_or(0))
+                .map_err(ApiError::bad_request)?;
+        spec = staged.spec;
+        skills_derived = staged.skills_derived;
+        milestone_context.strip_milestone_env_config(&mut spec.config);
     } else {
-        let has_override = has_sibling_milestone_override(spec_path, effective_milestone);
-        let orig_pos = canonical_milestone_index(orig_milestone);
-        let req_pos = canonical_milestone_index(effective_milestone);
-        let needs_staging =
-            has_override || matches!((req_pos, orig_pos), (Some(r), Some(o)) if r < o);
-        if needs_staging {
-            let guardrail_profile = res
-                .guardrails
-                .get(&profile.guardrail_profile)
-                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-            let db = res.db_pool.checkout()?;
-            let stage_ctx = MilestoneStageContext::full(
-                ms_profile,
-                guardrail_profile,
-                &res.starter_profiles,
-                &res.graph,
-                Some(&res.export_index),
-                &db,
-                false,
-            );
-            let mut staged = derive_milestone_variant(
-                &base_spec,
-                Some(spec_path),
-                &stage_ctx,
-                req_pos.unwrap_or(0),
-            )
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-            milestone_context.strip_milestone_env_config(&mut staged.spec.config);
-            (staged.spec, staged.skills_derived)
-        } else {
-            let mut target_spec = base_spec;
-            target_spec.meta.milestone = effective_milestone.to_string();
-            if !is_target_milestone {
-                milestone_context.strip_milestone_env_config(&mut target_spec.config);
-            }
-            (target_spec, false)
+        spec.meta.milestone = effective_milestone.to_string();
+        if is_live || !is_target_milestone {
+            milestone_context.strip_milestone_env_config(&mut spec.config);
         }
-    };
+    }
     res.quest_catalog.apply_character_quest_overrides(
-        &mut final_spec,
+        &mut spec,
         &milestone_context,
         &profile.quest_flags,
         &profile.quest_choices,
     );
     Ok(ResolvedUiMilestoneSpec {
-        spec: final_spec,
-        milestone: effective_milestone.to_string(),
+        spec,
         milestone_context,
-        input_source: base_loaded.source,
-        input_format: base_loaded.format,
+        input_source: loaded.source,
+        input_format: loaded.format,
         skills_derived,
     })
-}
-
-/// Generates a PoB2 share code for the resolved Act Split `BuildSpec`.
-pub(crate) fn encode_milestone_share_code(
-    spec: &BuildSpec,
-    milestone_ctx: &MilestoneContext,
-) -> Result<String> {
-    let xml = buildspec_to_xml(spec, milestone_ctx)
-        .context("failed to render XML for Act Split share code")?;
-    encode_share_code(&xml).context("failed to encode PoB2 share code")
 }
 
 /// Splits `spec.tree.nodes` into main-tree Set 0 nodes and ascendancy nodes (excluding start nodes).
@@ -142,23 +116,12 @@ pub(crate) fn split_set0_and_ascendancy(
     graph: &PassiveGraph,
     spec: &BuildSpec,
 ) -> (Vec<u32>, Vec<u32>) {
-    let mut set0 = Vec::new();
-    let mut ascendancy = Vec::new();
-    for &nid in &spec.tree.nodes {
-        let Some(node) = graph.node(nid) else {
-            set0.push(nid);
-            continue;
-        };
-        if node.is_start_node() {
-            continue;
-        }
-        if node.ascendancy_id.is_some() {
-            ascendancy.push(nid);
-        } else {
-            set0.push(nid);
-        }
-    }
-    (set0, ascendancy)
+    spec.tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&nid| !graph.node(nid).is_some_and(|n| n.is_start_node()))
+        .partition(|&nid| graph.node(nid).is_none_or(|n| n.ascendancy_id.is_none()))
 }
 
 /// Builds lightweight staged passive tree views for every milestone from `act1` up to `spec`'s target.
@@ -168,11 +131,8 @@ pub(crate) fn build_staged_milestones_sync(
     spec_path: &Path,
     profile: &CharacterProfile,
 ) -> Result<Vec<StagedMilestoneView>> {
-    let target_milestone = if spec.meta.milestone.trim().is_empty() {
-        profile.current_milestone.as_str()
-    } else {
-        spec.meta.milestone.trim()
-    };
+    let target_milestone =
+        non_empty_trimmed(Some(&spec.meta.milestone)).unwrap_or(&profile.current_milestone);
     let milestone_names = resolve_milestones_to_stage(&res.milestones, target_milestone, None)?;
 
     let mut staged = Vec::with_capacity(milestone_names.len());
@@ -181,40 +141,36 @@ pub(crate) fn build_staged_milestones_sync(
         let derived =
             derive_milestone_tree_only(spec, Some(spec_path), ms_profile, &res.graph, false, idx)?;
         let (set0, ascendancy) = split_set0_and_ascendancy(&res.graph, &derived.spec);
-        let ws_max = derived
-            .spec
-            .tree
+        let tree = derived.spec.tree;
+        let ws_max = tree
             .weapon_set_1
             .len()
-            .max(derived.spec.tree.weapon_set_2.len())
-            .max(derived.spec.tree.weapon_set_3.len());
+            .max(tree.weapon_set_2.len())
+            .max(tree.weapon_set_3.len());
         let point_count = set0
             .iter()
             .filter(|&&nid| !res.graph.node(nid).is_some_and(|n| n.is_free))
             .count()
             + ws_max;
-        let variants = derived
-            .spec
-            .tree
-            .variants
-            .iter()
-            .map(|(&k, &v)| (k.to_string(), v))
-            .collect();
         staged.push(StagedMilestoneView {
             milestone: derived.milestone,
             level: derived.level,
             has_override: matches!(derived.source, MilestoneVariantSource::OverrideFile(_)),
             set0,
-            weapon_set_1: derived.spec.tree.weapon_set_1,
-            weapon_set_2: derived.spec.tree.weapon_set_2,
-            weapon_set_3: derived.spec.tree.weapon_set_3,
+            weapon_set_1: tree.weapon_set_1,
+            weapon_set_2: tree.weapon_set_2,
+            weapon_set_3: tree.weapon_set_3,
             ascendancy,
             attributes: TreeStateAttributeChoices {
-                str: derived.spec.tree.attributes.str,
-                dex: derived.spec.tree.attributes.dex,
-                int: derived.spec.tree.attributes.int,
+                str: tree.attributes.str,
+                dex: tree.attributes.dex,
+                int: tree.attributes.int,
             },
-            variants,
+            variants: tree
+                .variants
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
             point_count,
         });
     }
@@ -262,50 +218,39 @@ pub(super) fn export_sync(
         &resources,
         &mut sup,
     )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    .map_err(ApiError::bad_request)?;
 
     let share_code = if let Some(ms) = non_empty_trimmed(body.milestone.as_deref()) {
-        let mut resolved =
-            resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "planned", ms)?;
+        let resolved = resolve_ui_milestone_spec(state, &res, &profile, &spec_path, "planned", ms)?;
+        let (mut spec, ms_ctx) = (resolved.spec, resolved.milestone_context);
         if resolved.skills_derived
-            && validate_tree_inferred(
-                &res.graph,
-                &resolved.spec,
-                &resolved.milestone_context,
-                false,
-            )
-            .1
-            .legal
+            && validate_tree_inferred(&res.graph, &spec, &ms_ctx, false)
+                .1
+                .legal
         {
-            fit_derived_spirit(
-                &mut sup,
-                &res.keys,
-                &mut resolved.spec,
-                &resolved.milestone_context,
-                &db,
-            )
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+            fit_derived_spirit(&mut sup, &res.keys, &mut spec, &ms_ctx, &db)
+                .map_err(ApiError::bad_request)?;
         }
-        encode_milestone_share_code(&resolved.spec, &resolved.milestone_context)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
+        buildspec_to_xml(&spec, &ms_ctx)
+            .context("failed to render XML for Act Split share code")
+            .and_then(|xml| encode_share_code(&xml).context("failed to encode PoB2 share code"))
+            .map_err(ApiError::bad_request)?
     } else {
         report.share_code
     };
     let files = report.staged_files.into_iter().map(|f| f.path).collect();
-    let installed_paths = report
-        .install
-        .map(|inst| {
-            inst.installed_files
-                .into_iter()
-                .map(|r| r.destination_path)
-                .collect()
-        })
-        .unwrap_or_default();
-
     Ok(ExportUiResponse {
         share_code,
         files,
-        installed_paths,
+        installed_paths: installed_paths(report.install),
         warnings: report.warnings,
     })
+}
+
+pub(crate) fn installed_paths(install: Option<InstallReport>) -> Vec<String> {
+    install
+        .into_iter()
+        .flat_map(|install| install.installed_files)
+        .map(|file| file.destination_path)
+        .collect()
 }

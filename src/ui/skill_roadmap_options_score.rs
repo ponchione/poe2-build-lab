@@ -284,46 +284,25 @@ fn title_case(s: &str) -> String {
         .join(" ")
 }
 
-pub(crate) fn score_candidate<'a>(
-    gem: &'a CatalogGem,
-    p: &BuildProfile,
-) -> Option<ScoredOption<'a>> {
-    if !is_candidate_eligible(gem, p) {
-        return None;
-    }
+/// The strongest reason this gem fits the build, with its score and category.
+fn match_candidate(gem: &CatalogGem, p: &BuildProfile) -> Option<(f64, &'static str, String)> {
     let st = &gem.skill_types;
     let b = &gem.blob_lower;
-    let g_elems = extract_elems(gem);
-    let is_curse = st.contains("AppliesCurse");
-    let is_mark = gem.gem_type == "mark" || st.contains("Mark");
-    let is_empower = st.contains("EmpowersOtherSkill");
-    let is_mobility = st.contains("Jumping")
-        || st.contains("Travel")
-        || st.contains("Movement")
-        || st.contains("DodgeReplacement");
+    if let Some(core_name) = p.core_skill_names.iter().find(|n| b.contains(n.as_str())) {
+        let category = if gem.is_spirit { "Spirit" } else { "Combo" };
+        let reason = format!("Direct combo with {}", title_case(core_name));
+        return Some((14.0, category, reason));
+    }
+
     let is_pure_spell_on_attack = p.is_attack
         && !p.is_spell
         && !gem.is_spirit
         && st.contains("Spell")
-        && !is_curse
-        && !is_mark
-        && !is_empower;
-
-    let mut matched = p
-        .core_skill_names
-        .iter()
-        .find(|n| b.contains(n.as_str()))
-        .map(|core_name| {
-            (
-                14.0,
-                if gem.is_spirit { "Spirit" } else { "Combo" },
-                format!("Direct combo with {}", title_case(core_name)),
-            )
-        });
-
-    if matched.is_none() && is_pure_spell_on_attack {
-        matched = if has_cue(b, "poison") && b.contains("spread") && p.core_mechs.contains("poison")
-        {
+        && !st.contains("AppliesCurse")
+        && !(gem.gem_type == "mark" || st.contains("Mark"))
+        && !st.contains("EmpowersOtherSkill");
+    if is_pure_spell_on_attack {
+        return if has_cue(b, "poison") && b.contains("spread") && p.core_mechs.contains("poison") {
             Some((9.0, "Combo", "Spreads Poison on kill".into()))
         } else if b.contains("exposure") && has_any_ele(p) {
             Some((8.5, "Utility", "Applies Elemental Exposure".into()))
@@ -333,52 +312,67 @@ pub(crate) fn score_candidate<'a>(
         {
             Some((8.5, "Combo", "Adds Fire damage to projectiles".into()))
         } else {
-            return None;
+            None
         };
     }
 
-    if matched.is_none() {
-        matched = score_curse_mark_empower(gem, p, &g_elems);
+    let g_elems = extract_elems(gem);
+    let hit = score_curse_mark_empower(gem, p, &g_elems)
+        .or_else(|| score_mobility(gem, p))
+        .or_else(|| score_shared_mech(gem, p));
+    if hit.is_some() {
+        return hit;
     }
-    if matched.is_none() && is_mobility {
-        if !gem.weapon_types.is_empty() && !gem.weapon_types.is_disjoint(&p.weapon_classes) {
-            matched = Some((10.5, "Utility", "Weapon mobility & escape skill".into()));
-        } else if st.contains("DodgeReplacement") {
-            matched = Some((8.0, "Spirit", "Replaces dodge roll with teleport".into()));
-        }
-    }
-    if matched.is_none() {
-        matched = score_shared_mech(gem, p);
-    }
-    if matched.is_none() && gem.is_spirit {
-        matched = score_spirit_gem(gem, p);
-    }
-    if matched.is_none() && !gem.is_spirit {
-        let off_ele = g_elems.iter().any(|&e| {
-            matches!(e, "fire" | "cold" | "lightning" | "chaos") && !p.core_elems.contains(e)
-        });
-        let same_wpn =
-            !gem.weapon_types.is_empty() && !gem.weapon_types.is_disjoint(&p.weapon_classes);
-        let shared_dmg = !g_elems.is_disjoint(&p.core_elems)
-            || (g_elems.is_empty() && p.core_elems.contains("physical"));
-        if same_wpn && !off_ele && shared_dmg {
-            matched = Some((8.5, "Combo", "Matching weapon & damage profile".into()));
-        } else if p.is_spell
-            && gem.weapon_types.is_empty()
-            && st.contains("Spell")
-            && !off_ele
-            && !g_elems.is_disjoint(&p.core_elems)
-            && (gem.tags.contains("duration") || gem.tags.contains("orb") || st.contains("Wall"))
-        {
-            matched = Some((8.0, "Combo", "Matching Spell DoT / utility".into()));
-        }
+    if gem.is_spirit {
+        return score_spirit_gem(gem, p);
     }
 
-    let (mut score, category, reason) = matched?;
-    if score < 5.5 {
+    let off_ele = g_elems.iter().any(|&e| {
+        matches!(e, "fire" | "cold" | "lightning" | "chaos") && !p.core_elems.contains(e)
+    });
+    let shared_elem = !g_elems.is_disjoint(&p.core_elems);
+    let shared_dmg = shared_elem || (g_elems.is_empty() && p.core_elems.contains("physical"));
+    if uses_core_weapon(gem, p) && !off_ele && shared_dmg {
+        Some((8.5, "Combo", "Matching weapon & damage profile".into()))
+    } else if p.is_spell
+        && gem.weapon_types.is_empty()
+        && st.contains("Spell")
+        && !off_ele
+        && shared_elem
+        && (gem.tags.contains("duration") || gem.tags.contains("orb") || st.contains("Wall"))
+    {
+        Some((8.0, "Combo", "Matching Spell DoT / utility".into()))
+    } else {
+        None
+    }
+}
+
+fn score_mobility(gem: &CatalogGem, p: &BuildProfile) -> Option<(f64, &'static str, String)> {
+    let st = &gem.skill_types;
+    let replaces_dodge = st.contains("DodgeReplacement");
+    let moves = st.contains("Jumping") || st.contains("Travel") || st.contains("Movement");
+    if (moves || replaces_dodge) && uses_core_weapon(gem, p) {
+        Some((10.5, "Utility", "Weapon mobility & escape skill".into()))
+    } else if replaces_dodge {
+        Some((8.0, "Spirit", "Replaces dodge roll with teleport".into()))
+    } else {
+        None
+    }
+}
+
+fn uses_core_weapon(gem: &CatalogGem, p: &BuildProfile) -> bool {
+    !gem.weapon_types.is_disjoint(&p.weapon_classes)
+}
+
+pub(crate) fn score_candidate<'a>(
+    gem: &'a CatalogGem,
+    p: &BuildProfile,
+) -> Option<ScoredOption<'a>> {
+    if !is_candidate_eligible(gem, p) {
         return None;
     }
-    if !gem.weapon_types.is_empty() && !gem.weapon_types.is_disjoint(&p.weapon_classes) {
+    let (mut score, category, reason) = match_candidate(gem, p)?;
+    if uses_core_weapon(gem, p) {
         score += 1.0;
     }
     let attr_match = match p.primary_attr {

@@ -10,17 +10,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
+use crate::character::validate::non_empty_trimmed;
 use crate::config::utc_now_iso8601;
 use crate::eval::UpstreamPins;
 use crate::ingest::sha256_hex;
+use crate::logging::discover_git_common_dir;
 
 use super::api::AppState;
+use super::lock_unpoisoned;
 
 const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(5);
 const LS_REMOTE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Status of upstream `PathOfBuilding-PoE2` and `poe2-skilltree-export` checks and applies.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpstreamStatus {
     pub checking: bool,
     pub applying: bool,
@@ -37,18 +40,12 @@ pub struct UpstreamStatus {
 impl UpstreamStatus {
     pub fn from_pins(pins: &UpstreamPins) -> Self {
         Self {
-            checking: false,
-            applying: false,
-            update_available: false,
             current_pob2_rev: pins.pob2_rev.clone(),
-            remote_pob2_rev: None,
             current_skilltree_rev: pins.skilltree_rev.clone(),
-            remote_skilltree_rev: None,
-            checked_at: None,
-            qualification_report: None,
-            last_error: None,
+            ..Self::default()
         }
     }
+
     fn refresh_update_available(&mut self) {
         self.update_available = compute_update_available(
             &self.current_pob2_rev,
@@ -72,7 +69,7 @@ impl UpstreamManager {
     }
 
     fn lock_status(&self) -> MutexGuard<'_, UpstreamStatus> {
-        self.status.lock().unwrap_or_else(|p| p.into_inner())
+        lock_unpoisoned(&self.status)
     }
 
     pub fn status(&self) -> UpstreamStatus {
@@ -155,17 +152,9 @@ fn finish_startup_probe(
     guard.clone()
 }
 
-/// Start a guarded background `scripts/bump-upstream.sh` dry-run qualification check.
-pub fn trigger_upstream_check(state: Arc<AppState>) -> UpstreamStatus {
-    trigger_upstream_run(state, false)
-}
-
-/// Start a guarded background `scripts/bump-upstream.sh --apply` and hot-reload [`AppState`].
-pub fn trigger_upstream_apply(state: Arc<AppState>) -> UpstreamStatus {
-    trigger_upstream_run(state, true)
-}
-
-fn trigger_upstream_run(state: Arc<AppState>, apply: bool) -> UpstreamStatus {
+/// Start a guarded background `scripts/bump-upstream.sh` qualification run; with `apply` it
+/// moves the pins and hot-reloads [`AppState`].
+pub fn trigger_upstream_run(state: Arc<AppState>, apply: bool) -> UpstreamStatus {
     let (started, snapshot) = state.companion.upstream().try_begin(apply);
     if !started {
         return snapshot;
@@ -294,7 +283,7 @@ fn git_ls_remote_head(repo: &str, branch: &str, timeout: Duration) -> Option<Str
 }
 
 fn run_bump_upstream_script(root: &Path, apply: bool) -> Result<(), String> {
-    let script = root.join("scripts").join("bump-upstream.sh");
+    let script = root.join("scripts/bump-upstream.sh");
     if !script.is_file() {
         return Err(format!("missing script {}", script.display()));
     }
@@ -314,46 +303,18 @@ fn run_bump_upstream_script(root: &Path, apply: bool) -> Result<(), String> {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let msg = if !stderr.trim().is_empty() {
-        stderr.trim()
-    } else {
-        stdout.trim()
-    };
-    let clipped: String = msg.chars().take(400).collect();
-    let detail = if clipped.is_empty() {
-        "unknown error"
-    } else {
-        clipped.as_str()
-    };
+    let msg = non_empty_trimmed(Some(&stderr))
+        .or_else(|| non_empty_trimmed(Some(&stdout)))
+        .unwrap_or("unknown error");
+    let detail: String = msg.chars().take(400).collect();
     Err(format!(
         "bump-upstream.sh exited with {}: {detail}",
         output.status
     ))
 }
 
-fn git_cmd(root: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
-}
-
 fn verify_dir(root: &Path) -> PathBuf {
-    let common_dir = git_cmd(
-        root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .output()
-    .ok()
-    .filter(|o| o.status.success())
-    .and_then(|o| String::from_utf8(o.stdout).ok())
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty())
-    .map(PathBuf::from);
-    common_dir
+    discover_git_common_dir(root)
         .unwrap_or_else(|| root.join(".git"))
         .join("poe2-verify")
 }
@@ -370,12 +331,16 @@ pub fn record_applied_vendor_lock(root: &Path, pins: &UpstreamPins) {
     let Ok(bytes) = fs::read(root.join("vendor.lock")) else {
         return;
     };
-    let is_dirty = git_cmd(root, &["diff", "--quiet", "--", "vendor.lock"])
+    let is_clean = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--quiet", "--", "vendor.lock"])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
-        .ok()
-        .is_none_or(|st| !st.success());
-    if !is_dirty {
+        .is_ok_and(|status| status.success());
+    if is_clean {
         let _ = fs::remove_file(&marker);
         return;
     }

@@ -20,6 +20,8 @@ pub use super::companion_hud_format::{
     build_death_hud_toast, build_loot_eval_hud_toast, build_zone_hud_toast,
 };
 pub use super::companion_hud_level::build_level_up_hud_toast;
+use super::lock_unpoisoned;
+use crate::character::validate::non_empty_trimmed;
 
 /// Request payload for `POST /api/companion/hud-test`.
 #[derive(Debug, Default, Deserialize)]
@@ -50,7 +52,6 @@ pub struct CompanionHudManager {
     hud_overlay_enabled: AtomicBool,
     audio_cues_enabled: AtomicBool,
     hud_corner: Mutex<HudCorner>,
-    hud_opacity: f32,
     poe2_display: Mutex<Option<Poe2DisplayConfigCheck>>,
     bridge: Mutex<HudOverlayBridge>,
     last_announced_zone: Mutex<Option<AnnouncedZone>>,
@@ -68,7 +69,6 @@ impl CompanionHudManager {
             hud_overlay_enabled: AtomicBool::new(false),
             audio_cues_enabled: AtomicBool::new(false),
             hud_corner: Mutex::new(HudCorner::TopRight),
-            hud_opacity: DEFAULT_HUD_OPACITY,
             poe2_display: Mutex::new(None),
             bridge: Mutex::new(HudOverlayBridge::new()),
             last_announced_zone: Mutex::new(None),
@@ -84,24 +84,15 @@ impl CompanionHudManager {
     }
 
     pub fn hud_corner(&self) -> HudCorner {
-        *self
-            .hud_corner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        *lock_unpoisoned(&self.hud_corner)
     }
 
     pub fn hud_backend_available(&self) -> bool {
-        self.bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_backend_available()
+        lock_unpoisoned(&self.bridge).is_backend_available()
     }
 
     pub fn poe2_display(&self) -> Poe2DisplayConfigCheck {
-        let mut guard = self
-            .poe2_display
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock_unpoisoned(&self.poe2_display);
         guard
             .get_or_insert_with(discover_poe2_display_config)
             .clone()
@@ -127,18 +118,12 @@ impl CompanionHudManager {
         if let Some(raw_corner) = hud_corner
             && let Some(parsed) = HudCorner::parse(raw_corner)
         {
-            *self
-                .hud_corner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = parsed;
+            *lock_unpoisoned(&self.hud_corner) = parsed;
         }
     }
 
     pub fn replace_bridge(&self, next: HudOverlayBridge) {
-        let mut guard = self
-            .bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock_unpoisoned(&self.bridge);
         guard.shutdown();
         *guard = next;
     }
@@ -153,30 +138,17 @@ impl CompanionHudManager {
             show_visual,
             play_audio,
             corner: self.hud_corner(),
-            opacity: self.hud_opacity,
+            opacity: DEFAULT_HUD_OPACITY,
         };
-        self.bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .dispatch(toast, opts)
+        lock_unpoisoned(&self.bridge).dispatch(toast, opts)
     }
 
     pub fn dispatch_zone_event(&self, prev: Option<&CompanionZone>, zone: &CompanionZone) -> bool {
-        let mut guard = self
-            .last_announced_zone
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let has_name = zone
-            .area_name
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let is_name_refresh = guard.as_ref().is_some_and(|prev_ann| {
-            prev_ann.area_id == zone.area_id && !prev_ann.had_name && has_name
-        });
-        if guard
-            .as_ref()
-            .is_some_and(|prev_ann| prev_ann.area_id == zone.area_id && !is_name_refresh)
-        {
+        let mut guard = lock_unpoisoned(&self.last_announced_zone);
+        let has_name = non_empty_trimmed(zone.area_name.as_deref()).is_some();
+        let announced = guard.as_ref().filter(|last| last.area_id == zone.area_id);
+        let is_name_refresh = announced.is_some_and(|last| !last.had_name && has_name);
+        if announced.is_some() && !is_name_refresh {
             return false;
         }
         let Some(mut toast) = build_zone_hud_toast(prev, zone, is_name_refresh) else {
@@ -206,13 +178,10 @@ impl CompanionHudManager {
             show_visual,
             play_audio,
             corner,
-            opacity: self.hud_opacity,
+            opacity: DEFAULT_HUD_OPACITY,
         };
         let (backend_available, dispatched) = {
-            let guard = self
-                .bridge
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = lock_unpoisoned(&self.bridge);
             (
                 guard.is_backend_available(),
                 guard.dispatch(toast.clone(), opts),
@@ -229,10 +198,7 @@ impl CompanionHudManager {
     }
 
     pub fn shutdown(&self) {
-        self.bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .shutdown();
+        lock_unpoisoned(&self.bridge).shutdown();
     }
 }
 
@@ -241,7 +207,7 @@ pub async fn post_companion_hud_test(
     State(state): State<Arc<AppState>>,
     Json(body): Json<HudTestRequest>,
 ) -> Json<HudTestResponse> {
-    Json(state.companion.dispatch_hud_test(body.corner.as_deref()))
+    Json(state.companion.hud.dispatch_test(body.corner.as_deref()))
 }
 
 #[cfg(test)]

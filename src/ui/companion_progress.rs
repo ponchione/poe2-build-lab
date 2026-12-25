@@ -46,9 +46,7 @@ fn broadcast_level_up(
 pub fn report_unmatched_character(state: &AppState, message: String) {
     warn!(target: "poe2lab::companion", "{message}");
     state.companion.set_last_error(Some(message));
-    state
-        .companion
-        .broadcast_json("companion_state", &state.companion.status_snapshot());
+    state.companion.broadcast_status();
 }
 
 /// Whether the active profile already has its in-game name bound, so an event for another name

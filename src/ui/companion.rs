@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -15,7 +15,7 @@ use crate::copilot::{
 };
 use crate::eval::UpstreamPins;
 
-use super::companion_hud::{CompanionHudManager, HudTestResponse};
+use super::companion_hud::CompanionHudManager;
 pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionRequest};
 use super::companion_types::CompanionInner;
 pub use super::companion_types::{
@@ -23,6 +23,7 @@ pub use super::companion_types::{
     PendingShareCode, PendingTreeResync,
 };
 use super::hot_reload::generate_boot_id;
+use super::lock_unpoisoned;
 use super::upstream::UpstreamManager;
 
 const SSE_BROADCAST_CAPACITY: usize = 128;
@@ -37,10 +38,10 @@ pub struct CompanionState {
     auto_install_build: AtomicBool,
     client_log_enabled: AtomicBool,
     stop_flag: Arc<AtomicBool>,
-    pub(super) inner: Mutex<CompanionInner>,
+    inner: Mutex<CompanionInner>,
     events_tx: broadcast::Sender<CompanionSseEvent>,
     upstream: Arc<UpstreamManager>,
-    hud: CompanionHudManager,
+    pub(super) hud: CompanionHudManager,
     screenshot_watcher: Mutex<DeathScreenshotWatcher>,
     shutdown_tx: watch::Sender<bool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -98,12 +99,8 @@ impl CompanionState {
         self.client_log_enabled.load(Ordering::Relaxed)
     }
 
-    fn with_inner<R>(&self, f: impl FnOnce(&CompanionInner) -> R) -> Option<R> {
-        self.inner.lock().ok().map(|g| f(&g))
-    }
-
-    fn with_inner_mut<R>(&self, f: impl FnOnce(&mut CompanionInner) -> R) -> Option<R> {
-        self.inner.lock().ok().map(|mut g| f(&mut g))
+    pub(super) fn inner(&self) -> MutexGuard<'_, CompanionInner> {
+        lock_unpoisoned(&self.inner)
     }
 
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
@@ -124,8 +121,11 @@ impl CompanionState {
         self.hud.enable_companion_defaults();
     }
 
-    pub fn register_thread(&self, handle: JoinHandle<()>) {
-        if let Ok(mut guard) = self.threads.lock() {
+    /// Runs `run` on a named background thread that shutdown waits for.
+    pub(super) fn spawn_thread(&self, name: &str, run: impl FnOnce() + Send + 'static) {
+        if let Ok(handle) = thread::Builder::new().name(name.to_string()).spawn(run)
+            && let Ok(mut guard) = self.threads.lock()
+        {
             guard.push(handle);
         }
     }
@@ -145,15 +145,7 @@ impl CompanionState {
     }
 
     pub async fn wait_for_shutdown(&self) {
-        let mut rx = self.shutdown_tx.subscribe();
-        if *rx.borrow() {
-            return;
-        }
-        while rx.changed().await.is_ok() {
-            if *rx.borrow() {
-                return;
-            }
-        }
+        let _ = self.subscribe_shutdown().wait_for(|stop| *stop).await;
     }
 
     pub fn join_background_threads(&self) {
@@ -173,27 +165,12 @@ impl CompanionState {
         self.hud.dispatch_toast(toast)
     }
 
-    pub fn dispatch_hud_zone_event(
-        &self,
-        prev: Option<&CompanionZone>,
-        zone: &CompanionZone,
-    ) -> bool {
-        self.hud.dispatch_zone_event(prev, zone)
-    }
-
-    pub fn dispatch_hud_test(&self, corner: Option<&str>) -> HudTestResponse {
-        self.hud.dispatch_test(corner)
-    }
-
     pub fn replace_hud_bridge(&self, bridge: HudOverlayBridge) {
         self.hud.replace_bridge(bridge);
     }
 
     pub fn status_snapshot(&self) -> CompanionStatus {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.inner();
         CompanionStatus {
             companion_mode: self.companion_mode.load(Ordering::Relaxed),
             watch_enabled: self.watch_enabled.load(Ordering::Relaxed),
@@ -244,10 +221,7 @@ impl CompanionState {
             "updated companion settings"
         );
         {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.inner();
             if req.clear_pending_share_code == Some(true) {
                 guard.pending_share_code = None;
             }
@@ -261,39 +235,43 @@ impl CompanionState {
     }
 
     pub fn set_client_log_attached(&self, path: Option<String>, attached: bool) {
-        self.with_inner_mut(|g| g.set_client_log_attached(path, attached));
+        let mut inner = self.inner();
+        inner.client_txt_path = path;
+        inner.client_log_attached = attached;
+        if attached {
+            inner.client_log_missing_logged = false;
+        }
     }
 
     pub fn log_client_txt_missing_once(&self, explicit_path: Option<&str>) {
-        if self.with_inner_mut(|g| g.mark_client_log_missing_once()) == Some(true) {
+        let logged = std::mem::replace(&mut self.inner().client_log_missing_logged, true);
+        if !logged {
             warn!(target: "poe2lab::companion", explicit_path = explicit_path.unwrap_or(""), "Client.txt not found; polling for discovery");
         }
     }
 
     pub fn log_clipboard_warning(&self, msg: &str) {
-        if let Some(first) = self.with_inner_mut(|g| g.note_clipboard_warning(msg)) {
-            if first {
-                warn!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
-            } else {
-                debug!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
-            }
+        let last = self.inner().last_clipboard_warning.replace(msg.to_string());
+        if last.as_deref() == Some(msg) {
+            debug!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
+        } else {
+            warn!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
         }
     }
 
     pub fn clear_clipboard_warning(&self) {
-        self.with_inner_mut(|g| g.last_clipboard_warning = None);
+        self.inner().last_clipboard_warning = None;
     }
 
-    pub fn set_current_zone(&self, zone: CompanionZone) {
-        self.with_inner_mut(|g| g.current_zone = Some(zone));
-    }
-
-    pub fn clear_current_zone(&self) {
-        self.with_inner_mut(|g| g.current_zone = None);
+    pub fn set_current_zone(&self, zone: Option<CompanionZone>) {
+        self.inner().current_zone = zone;
     }
 
     pub fn update_current_zone_name(&self, area_name: String) -> Option<CompanionZone> {
-        self.with_inner_mut(|g| g.update_zone_name(area_name))?
+        let mut inner = self.inner();
+        let zone = inner.current_zone.as_mut()?;
+        zone.area_name = Some(area_name);
+        Some(zone.clone())
     }
 
     pub fn update_current_zone_loading(
@@ -301,21 +279,25 @@ impl CompanionState {
         area_name: String,
         duration_ms: u64,
     ) -> Option<CompanionZone> {
-        self.with_inner_mut(|g| g.update_zone_loading(area_name, duration_ms))?
+        let mut inner = self.inner();
+        let zone = inner.current_zone.as_mut()?;
+        if zone.area_name.is_none() && !area_name.trim().is_empty() {
+            zone.area_name = Some(area_name);
+        }
+        zone.loading_duration_ms = Some(duration_ms);
+        Some(zone.clone())
     }
 
     pub fn should_auto_install_milestone(&self, slug: &str, milestone: &str) -> bool {
-        self.with_inner(|g| {
-            g.last_auto_install_milestones.get(slug).map(String::as_str) != Some(milestone)
-        })
-        .unwrap_or(false)
+        let inner = self.inner();
+        let last = inner.last_auto_install_milestones.get(slug);
+        last.map(String::as_str) != Some(milestone)
     }
 
     pub fn note_auto_install_milestone(&self, slug: &str, milestone: &str) {
-        self.with_inner_mut(|g| {
-            g.last_auto_install_milestones
-                .insert(slug.to_string(), milestone.to_string());
-        });
+        self.inner()
+            .last_auto_install_milestones
+            .insert(slug.to_string(), milestone.to_string());
     }
 
     pub fn arm_death_screenshot_watch(
@@ -348,36 +330,44 @@ impl CompanionState {
     }
 
     pub fn current_zone(&self) -> Option<CompanionZone> {
-        self.with_inner(|g| g.current_zone.clone())?
+        self.inner().current_zone.clone()
     }
 
-    pub fn set_pending_share_code(&self, pending: PendingShareCode) {
-        self.with_inner_mut(|g| g.pending_share_code = Some(pending));
+    pub fn set_pending_share_code(&self, pending: Option<PendingShareCode>) {
+        self.inner().pending_share_code = pending;
     }
 
     pub fn pending_share_code(&self) -> Option<PendingShareCode> {
-        self.with_inner(|g| g.pending_share_code.clone())?
-    }
-
-    pub fn clear_pending_share_code(&self) {
-        self.with_inner_mut(|g| g.pending_share_code = None);
+        self.inner().pending_share_code.clone()
     }
 
     pub fn record_auto_install(&self, event: BuildAutoInstallEvent) {
-        self.with_inner_mut(|g| g.last_auto_install = Some(event.clone()));
+        self.inner().last_auto_install = Some(event.clone());
         self.broadcast_json("build_auto_installed", &event);
     }
 
     pub fn set_last_error(&self, err: Option<String>) {
-        self.with_inner_mut(|g| g.last_error = err);
+        self.inner().last_error = err;
     }
 
     pub fn remember_ign_class(&self, character_name: &str, class_name: &str) {
-        self.with_inner_mut(|g| g.remember_ign_class(character_name, class_name));
+        let name = character_name.trim().to_ascii_lowercase();
+        let class = class_name.trim();
+        if !name.is_empty() && !class.is_empty() {
+            self.inner()
+                .known_ign_classes
+                .insert(name, class.to_string());
+        }
     }
 
     pub fn lookup_ign_class(&self, character_name: &str) -> Option<String> {
-        self.with_inner(|g| g.lookup_ign_class(character_name))?
+        let name = character_name.trim().to_ascii_lowercase();
+        self.inner().known_ign_classes.get(&name).cloned()
+    }
+
+    /// Sends open pages the current [`CompanionStatus`].
+    pub fn broadcast_status(&self) {
+        self.broadcast_json("companion_state", &self.status_snapshot());
     }
 
     pub fn broadcast_json<T: Serialize>(&self, event_name: &str, payload: &T) {

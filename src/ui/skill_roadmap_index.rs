@@ -4,6 +4,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::character::validate::non_empty_trimmed;
+use crate::copilot::gem_db::{DbGemLevel1, GemFamilyField, gem_attr, is_spirit_gem, rounded_u32};
 use crate::db::{IndexDb, ReadonlyDbCache, SkillStatSetInfo};
 
 use super::skill_roadmap_meta::GemMeta;
@@ -22,27 +23,13 @@ struct LeanStatSet {
     granted_effect_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum GemFamilyField {
-    Single(String),
-    List(Vec<String>),
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct LeanGemLevel1 {
-    #[serde(rename = "spiritReservationFlat")]
-    spirit_reservation_flat: Option<f64>,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct LeanGemMetaJson {
     is_support: bool,
     color: u64,
     tier: Option<f64>,
-    level_1: Option<LeanGemLevel1>,
+    level_1: Option<DbGemLevel1>,
     tag_string: Option<String>,
     gem_type: Option<String>,
     gem_family: Option<GemFamilyField>,
@@ -86,47 +73,12 @@ impl GemMetaDbIndex {
         for (db_id, pob_id, kind, name, raw_json) in iter.flatten() {
             let parsed = serde_json::from_str::<LeanGemMetaJson>(&raw_json).unwrap_or_default();
             let is_support = kind == "support" || parsed.is_support;
-            let attr = match parsed.color {
-                1 => "str",
-                2 => "dex",
-                3 => "int",
-                _ => "neutral",
-            }
-            .to_string();
-            let tier = parsed.tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
             let (primary_ge_id, stat_sets) = if is_support {
                 (None, Vec::new())
             } else {
                 extract_lean_stat_sets(&db_id, &parsed)
             };
-            let spirit_cost = parsed
-                .level_1
-                .as_ref()
-                .and_then(|l| l.spirit_reservation_flat)
-                .map(|v| v.round().max(0.0) as u32)
-                .unwrap_or(0);
-            let tag_str = parsed
-                .tag_string
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let gem_type = parsed
-                .gem_type
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let is_spirit = spirit_cost > 0
-                || (!is_support
-                    && (tag_str.contains("persistent")
-                        || tag_str.contains("herald")
-                        || (gem_type == "buff" && tag_str.contains("aura"))));
-            let gem_family = parsed
-                .gem_family
-                .and_then(|f| match f {
-                    GemFamilyField::Single(s) => Some(s),
-                    GemFamilyField::List(mut v) => v.drain(..).next(),
-                })
-                .and_then(|s| non_empty_trimmed(Some(&s)).map(ToOwned::to_owned));
+            let spirit_cost = parsed.level_1.as_ref().map_or(0, DbGemLevel1::spirit_cost);
 
             let idx = idx_data.rows.len();
             idx_data.by_id.entry(db_id.clone()).or_insert(idx);
@@ -151,11 +103,16 @@ impl GemMetaDbIndex {
                 canonical_id: db_id,
                 name,
                 is_support,
-                attr,
-                tier,
+                attr: gem_attr(parsed.color),
+                tier: rounded_u32(parsed.tier),
                 spirit_cost,
-                is_spirit,
-                gem_family,
+                is_spirit: is_spirit_gem(
+                    spirit_cost,
+                    is_support,
+                    parsed.tag_string.as_deref(),
+                    parsed.gem_type.as_deref(),
+                ),
+                gem_family: parsed.gem_family.and_then(GemFamilyField::into_name),
                 primary_ge_id,
                 stat_sets,
             });
@@ -222,8 +179,4 @@ fn extract_lean_stat_sets(
         sets.push(SkillStatSetInfo { index: idx, label });
     }
     (primary_ge_id, sets)
-}
-
-pub(crate) fn prewarm_gem_meta_index(db: &IndexDb) {
-    let _ = load_or_cache_gem_meta_index(db);
 }

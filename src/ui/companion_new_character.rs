@@ -13,7 +13,7 @@ use crate::character::{
     create_character, load_character, update_character,
 };
 use crate::config::WorkspacePaths;
-use crate::copilot::{DEFAULT_HUD_DURATION_MS, HudToastKind, HudToastMessage, HudTone};
+use crate::copilot::{HudToastKind, HudToastMessage, HudTone};
 
 use super::api::{ApiError, AppState, run_blocking};
 use super::companion_progress::handle_companion_level_up;
@@ -41,11 +41,7 @@ pub(super) fn offer_new_character(
         timestamp: timestamp.to_string(),
     };
     let (offered, first_offer) = {
-        let mut guard = state
-            .companion
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = state.companion.inner();
         let first_offer = guard
             .pending_new_character
             .as_ref()
@@ -56,19 +52,16 @@ pub(super) fn offer_new_character(
         info!(target: "poe2lab::companion", character = %character_name, class = %class_name, level, "offered untracked character");
         if first_offer {
             state.companion.dispatch_hud_toast(HudToastMessage {
-                kind: HudToastKind::Info,
-                tone: HudTone::Info,
-                title: format!("New character: {character_name}"),
                 subtitle: Some(format!("Lv {level} {class_name} has no profile")),
                 metrics: vec!["Track it from the workbench banner".to_string()],
-                warnings: Vec::new(),
-                duration_ms: DEFAULT_HUD_DURATION_MS,
-                chime: None,
+                ..HudToastMessage::new(
+                    HudToastKind::Info,
+                    HudTone::Info,
+                    format!("New character: {character_name}"),
+                )
             });
         }
-        state
-            .companion
-            .broadcast_json("companion_state", &state.companion.status_snapshot());
+        state.companion.broadcast_status();
     }
 }
 
@@ -90,11 +83,7 @@ fn track_pending_new_character(
     character_name: &str,
 ) -> Result<CharacterProfile, ApiError> {
     let (offer, zone_milestone) = {
-        let guard = state
-            .companion
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = state.companion.inner();
         let offer = guard
             .pending_new_character
             .clone()
@@ -139,7 +128,7 @@ fn track_pending_new_character(
                 ..Default::default()
             },
         )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        .map_err(ApiError::bad_request)?;
         update_character(
             &state.paths,
             &created.slug,
@@ -152,16 +141,11 @@ fn track_pending_new_character(
     };
     info!(target: "poe2lab::companion", slug = %slug, character = %offer.character_name, "tracking new character from Client.txt");
     state.invalidate_character_caches(&slug);
-    {
-        let mut guard = state
-            .companion
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.pending_new_character.as_ref() == Some(&offer) {
-            guard.pending_new_character = None;
-        }
-    }
+    state
+        .companion
+        .inner()
+        .pending_new_character
+        .take_if(|pending| *pending == offer);
     handle_companion_level_up(
         state,
         offer.timestamp,
@@ -169,9 +153,7 @@ fn track_pending_new_character(
         offer.class_name,
         offer.level,
     );
-    state
-        .companion
-        .broadcast_json("companion_state", &state.companion.status_snapshot());
+    state.companion.broadcast_status();
     Ok(load_character(&state.paths, &slug)?)
 }
 

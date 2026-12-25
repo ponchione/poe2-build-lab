@@ -3,13 +3,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::character::validate::non_empty_trimmed;
+use crate::copilot::gem_db::{DbGemLevel1, gem_attr, is_spirit_gem, rounded_u32};
 use crate::db::{IndexDb, ReadonlyDbCache};
-
-#[derive(Deserialize)]
-struct LeanLevel1 {
-    #[serde(rename = "spiritReservationFlat", default)]
-    spirit_reservation_flat: Option<f64>,
-}
 
 #[derive(Deserialize)]
 struct LeanStatSetLines {
@@ -36,7 +32,7 @@ struct LeanCatalogGemJson {
     req_dex: f64,
     req_int: f64,
     description: Option<String>,
-    level_1: Option<LeanLevel1>,
+    level_1: Option<DbGemLevel1>,
     stat_sets: Vec<LeanStatSetLines>,
 }
 
@@ -104,41 +100,26 @@ impl OptionalGemCatalog {
                 let Ok(parsed) = serde_json::from_str::<LeanCatalogGemJson>(&raw_json) else {
                     continue;
                 };
-                if parsed.is_support || parsed.hidden || parsed.legacy {
+                if parsed.is_support
+                    || parsed.hidden
+                    || parsed.legacy
+                    || parsed.from_tree
+                    || parsed.unique_triggered
+                {
                     continue;
                 }
-                let tier = parsed.tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
-                if parsed.from_tree || parsed.unique_triggered {
-                    continue;
-                }
-                let spirit_cost = parsed
-                    .level_1
-                    .as_ref()
-                    .and_then(|l| l.spirit_reservation_flat)
-                    .map(|v| v.round().max(0.0) as u32)
-                    .unwrap_or(0);
-                let tag_str = parsed
-                    .tag_string
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let spirit_cost = parsed.level_1.as_ref().map_or(0, DbGemLevel1::spirit_cost);
+                let is_spirit = is_spirit_gem(
+                    spirit_cost,
+                    false,
+                    parsed.tag_string.as_deref(),
+                    parsed.gem_type.as_deref(),
+                );
                 let gem_type = parsed
                     .gem_type
-                    .as_deref()
-                    .unwrap_or("")
+                    .unwrap_or_default()
                     .trim()
                     .to_ascii_lowercase();
-                let is_spirit = spirit_cost > 0
-                    || tag_str.contains("persistent")
-                    || tag_str.contains("herald")
-                    || (gem_type == "buff" && tag_str.contains("aura"));
-                let attr = match parsed.color {
-                    1 => "str",
-                    2 => "dex",
-                    3 => "int",
-                    _ => "neutral",
-                }
-                .to_string();
                 let description = parsed.description.unwrap_or_default().trim().to_string();
                 let summary_sentence = first_sentence(&description);
                 let mut blob = String::with_capacity(description.len() + name.len() + 128);
@@ -152,24 +133,6 @@ impl OptionalGemCatalog {
                         }
                     }
                 }
-                let tags: BTreeSet<String> = parsed
-                    .tags
-                    .into_iter()
-                    .map(|t| t.trim().to_ascii_lowercase())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                let skill_types: BTreeSet<String> = parsed
-                    .skill_types
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let weapon_types: BTreeSet<String> = parsed
-                    .weapon_types
-                    .into_iter()
-                    .map(|w| w.trim().to_string())
-                    .filter(|w| !w.is_empty())
-                    .collect();
                 let name_lower = name.to_ascii_lowercase();
                 let idx = gems.len();
                 by_id.entry(id.to_ascii_lowercase()).or_insert(idx);
@@ -183,12 +146,15 @@ impl OptionalGemCatalog {
                     id,
                     name,
                     name_lower,
-                    attr,
-                    tier,
+                    attr: gem_attr(parsed.color),
+                    tier: rounded_u32(parsed.tier),
                     gem_type,
-                    weapon_types,
-                    skill_types,
-                    tags,
+                    weapon_types: trimmed_set(&parsed.weapon_types),
+                    skill_types: trimmed_set(&parsed.skill_types),
+                    tags: trimmed_set(&parsed.tags)
+                        .iter()
+                        .map(|t| t.to_ascii_lowercase())
+                        .collect(),
                     req_str: parsed.req_str,
                     req_dex: parsed.req_dex,
                     req_int: parsed.req_int,
@@ -281,6 +247,14 @@ impl OptionalGemCatalog {
     }
 }
 
+fn trimmed_set(values: &[String]) -> BTreeSet<String> {
+    values
+        .iter()
+        .filter_map(|v| non_empty_trimmed(Some(v)))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn normalize_item_class(raw: &str) -> &str {
     match raw.trim() {
         "Staves" | "Quarterstaves" => "Staff",
@@ -294,10 +268,6 @@ pub(crate) fn load_or_cache_optional_catalog(db: &IndexDb) -> Arc<OptionalGemCat
     CACHE
         .get_or_load(db, |db| Ok(OptionalGemCatalog::load(db)))
         .expect("infallible optional catalog load")
-}
-
-pub(crate) fn prewarm_optional_catalog(db: &IndexDb) {
-    let _ = load_or_cache_optional_catalog(db);
 }
 
 const MECH_NEEDLES: &[(&str, &[&str])] = &[

@@ -8,10 +8,10 @@ use crate::character::{
     node_attribute_choice, node_pool, normalize_confirmed_attributes, parse_attr_short,
     retain_tree_maps_for_allocated, save_character,
 };
-use crate::tree::{PassiveGraph, validate_tree_inferred};
+use crate::tree::PassiveGraph;
 
 use super::api::{ApiError, AppState, OverviewResponse, UnconfirmedAttribute};
-use super::live_ops::{finish_live_edit, load_live_edit_target, validate_live_xml_with_pob};
+use super::live_ops::LiveEdit;
 use super::live_routes::{LiveAttributesRequest, LiveTreeResyncRequest};
 
 pub(super) fn unconfirmed_attributes(
@@ -99,12 +99,9 @@ pub(crate) fn confirm_live_attributes_sync(
             "provide at least one attribute choice to confirm".to_string(),
         ));
     }
-    let live_guard = state.lock_live_writes();
-    let (clean_slug, _, live_path, ms_ctx) = load_live_edit_target(state, slug)?;
+    let edit = LiveEdit::open(state, slug)?;
     let res = state.resources();
-    let mut candidate_spec =
-        BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    ms_ctx.strip_milestone_env_config(&mut candidate_spec.config);
+    let mut spec = edit.read_spec()?;
 
     let mut confirmed_ids = Vec::with_capacity(body.choices.len());
     for choice in &body.choices {
@@ -120,7 +117,7 @@ pub(crate) fn confirm_live_attributes_sync(
                 choice.node_id
             )));
         }
-        let Some(pool) = node_pool(&candidate_spec, choice.node_id) else {
+        let Some(pool) = node_pool(&spec, choice.node_id) else {
             return Err(ApiError::BadRequest(format!(
                 "passive node {} is not allocated on the live tree",
                 choice.node_id
@@ -133,7 +130,7 @@ pub(crate) fn confirm_live_attributes_sync(
             )));
         };
         apply_live_tree_toggle(
-            &mut candidate_spec,
+            &mut spec,
             None,
             &res.graph,
             LiveTreeToggleParams {
@@ -144,41 +141,30 @@ pub(crate) fn confirm_live_attributes_sync(
                 variant_effect_id: None,
             },
         )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        .map_err(ApiError::bad_request)?;
         confirmed_ids.push(choice.node_id);
     }
 
-    let (_, validation) = validate_tree_inferred(&res.graph, &candidate_spec, &ms_ctx, false);
-    if !validation.legal {
-        let summary = validation
-            .violations
-            .first()
-            .map(|v| v.message.clone())
-            .unwrap_or_else(|| "Live passive tree failed 8-rule legality check".to_string());
-        return Err(ApiError::TreeIllegal {
-            message: summary,
-            violations: validation.violations,
-        });
-    }
+    edit.require_legal_tree(&res.graph, &spec)?;
+    edit.validate(&spec, "live attribute picks")?;
+    update_confirmed_attributes(state, &edit.slug, &confirmed_ids, &[], &spec, &res.graph)?;
+    let event = json!({ "kind": "attributes", "count": confirmed_ids.len() });
+    edit.finish(&spec, body.milestone.as_deref(), event)
+}
 
-    validate_live_xml_with_pob(state, &candidate_spec, &ms_ctx, "live attribute picks")?;
-    let count = confirmed_ids.len();
-    update_confirmed_attributes(
-        state,
-        &clean_slug,
-        &confirmed_ids,
-        &[],
-        &candidate_spec,
-        &res.graph,
-    )?;
-    finish_live_edit(
-        state,
-        live_guard,
-        &clean_slug,
-        &candidate_spec,
-        body.milestone.as_deref(),
-        json!({ "slug": clean_slug, "kind": "attributes", "count": count }),
-    )
+/// The share code sent with a request, else the one last copied from PoB2.
+pub(super) fn share_code_or_pending(
+    state: &AppState,
+    code: Option<&str>,
+) -> Result<String, ApiError> {
+    non_empty_trimmed(code)
+        .map(ToOwned::to_owned)
+        .or_else(|| state.companion.pending_share_code().map(|p| p.code))
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "no PoB2 share code provided and no pending share code detected".to_string(),
+            )
+        })
 }
 
 pub(crate) fn resync_live_tree_sync(
@@ -186,65 +172,37 @@ pub(crate) fn resync_live_tree_sync(
     slug: &str,
     body: LiveTreeResyncRequest,
 ) -> Result<OverviewResponse, ApiError> {
-    let live_guard = state.lock_live_writes();
-    let (clean_slug, profile, live_path, ms_ctx) = load_live_edit_target(state, slug)?;
-    let resolved_code = non_empty_trimmed(body.code.as_deref())
-        .map(ToOwned::to_owned)
-        .or_else(|| state.companion.pending_share_code().map(|p| p.code))
-        .ok_or_else(|| {
-            ApiError::BadRequest(
-                "no PoB2 share code provided and no pending share code detected".to_string(),
-            )
-        })?;
-    let decoded = load_snapshot_buildspec(
-        &resolved_code,
-        Some(&profile.current_milestone),
-        &state.paths,
-    )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let edit = LiveEdit::open(state, slug)?;
+    let code = share_code_or_pending(state, body.code.as_deref())?;
+    let live_milestone = Some(edit.profile.current_milestone.as_str());
+    let decoded = load_snapshot_buildspec(&code, live_milestone, &state.paths)
+        .map_err(ApiError::bad_request)?
+        .spec;
     if !decoded
-        .spec
         .character
         .class
-        .eq_ignore_ascii_case(&profile.class)
+        .eq_ignore_ascii_case(&edit.profile.class)
     {
         return Err(ApiError::BadRequest(format!(
             "PoB2 code is for class '{}', expected '{}'",
-            decoded.spec.character.class, profile.class
+            decoded.character.class, edit.profile.class
         )));
     }
     let res = state.resources();
-    let mut candidate_spec =
-        BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    ms_ctx.strip_milestone_env_config(&mut candidate_spec.config);
-    let live_jewels = std::mem::take(&mut candidate_spec.tree.jewels);
-    candidate_spec.tree = decoded.spec.tree;
-    candidate_spec.tree.jewels = live_jewels;
-    retain_tree_maps_for_allocated(&mut candidate_spec);
-    candidate_spec.character.ascendancy = decoded.spec.character.ascendancy;
+    let mut spec = edit.read_spec()?;
+    let live_jewels = std::mem::take(&mut spec.tree.jewels);
+    spec.tree = decoded.tree;
+    spec.tree.jewels = live_jewels;
+    retain_tree_maps_for_allocated(&mut spec);
+    spec.character.ascendancy = decoded.character.ascendancy;
 
-    let (_, validation) = validate_tree_inferred(&res.graph, &candidate_spec, &ms_ctx, false);
-    if !validation.legal {
-        let summary = validation
-            .violations
-            .first()
-            .map(|v| v.message.clone())
-            .unwrap_or_else(|| "Resynced passive tree failed 8-rule legality check".to_string());
-        return Err(ApiError::TreeIllegal {
-            message: summary,
-            violations: validation.violations,
-        });
-    }
-
-    validate_live_xml_with_pob(state, &candidate_spec, &ms_ctx, "live tree resync")?;
-    replace_confirmed_attributes(state, &clean_slug, &candidate_spec, &res.graph)?;
-    state.companion.clear_tree_resync_for(&clean_slug);
-    finish_live_edit(
-        state,
-        live_guard,
-        &clean_slug,
-        &candidate_spec,
+    edit.require_legal_tree(&res.graph, &spec)?;
+    edit.validate(&spec, "live tree resync")?;
+    replace_confirmed_attributes(state, &edit.slug, &spec, &res.graph)?;
+    state.companion.clear_tree_resync_for(&edit.slug);
+    edit.finish(
+        &spec,
         body.milestone.as_deref(),
-        json!({ "slug": clean_slug, "kind": "tree_resync" }),
+        json!({ "kind": "tree_resync" }),
     )
 }

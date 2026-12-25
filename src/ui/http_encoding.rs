@@ -8,9 +8,9 @@ use axum::response::{IntoResponse, Response};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-pub(crate) const MAX_COMPRESS_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_COMPRESS_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MIN_COMPRESS_BYTES: usize = 512;
-pub(crate) const ASYNC_COMPRESS_THRESHOLD: usize = 16 * 1024;
+const ASYNC_COMPRESS_THRESHOLD: usize = 16 * 1024;
 
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -30,6 +30,22 @@ pub(crate) fn gzip_fast(bytes: &[u8]) -> Option<Bytes> {
     encoder.write_all(bytes).ok()?;
     let out = encoder.finish().ok()?;
     Some(Bytes::from(out))
+}
+
+/// Gzips a body worth compressing, on a blocking thread when it is large.
+pub(crate) async fn gzip_if_smaller(raw: &Bytes) -> Option<Bytes> {
+    let gzip = match raw.len() {
+        ..MIN_COMPRESS_BYTES => None,
+        MIN_COMPRESS_BYTES..ASYNC_COMPRESS_THRESHOLD => gzip_fast(raw),
+        _ => {
+            let raw = raw.clone();
+            tokio::task::spawn_blocking(move || gzip_fast(&raw))
+                .await
+                .ok()
+                .flatten()
+        }
+    };
+    gzip.filter(|gz| gz.len() < raw.len())
 }
 
 pub(crate) fn is_compressible_mime(ct: &str) -> bool {
@@ -102,19 +118,7 @@ pub(crate) async fn gzip_response_middleware(req: Request, next: Next) -> Respon
     let Ok(raw) = to_bytes(body, MAX_COMPRESS_BODY_BYTES).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    if raw.len() < MIN_COMPRESS_BYTES {
-        return Response::from_parts(parts, Body::from(raw));
-    }
-    let gz_opt = if raw.len() >= ASYNC_COMPRESS_THRESHOLD {
-        let raw_for_task = raw.clone();
-        tokio::task::spawn_blocking(move || gzip_fast(&raw_for_task))
-            .await
-            .ok()
-            .flatten()
-    } else {
-        gzip_fast(&raw)
-    };
-    let Some(gz) = gz_opt.filter(|g| g.len() < raw.len()) else {
+    let Some(gz) = gzip_if_smaller(&raw).await else {
         return Response::from_parts(parts, Body::from(raw));
     };
     parts

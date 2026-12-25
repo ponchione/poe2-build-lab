@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::UNIX_EPOCH;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -12,69 +11,90 @@ use axum::response::{IntoResponse, Response};
 mod encoding;
 
 pub(crate) use self::encoding::{
-    ASYNC_COMPRESS_THRESHOLD, MIN_COMPRESS_BYTES, accepts_gzip, api_no_cache_middleware,
-    content_weak_etag, etag_matches, fnv1a_64, gzip_fast, gzip_response_middleware,
-    is_compressible_mime,
+    MIN_COMPRESS_BYTES, accepts_gzip, api_no_cache_middleware, content_weak_etag, etag_matches,
+    fnv1a_64, gzip_fast, gzip_if_smaller, gzip_response_middleware, is_compressible_mime,
 };
+use crate::ui::api::api_pool::FileSig;
 
 const MAX_TREE_ASSETS_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_WEB_STATIC_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
+/// A response body with its optional gzip copy, ready to send.
 #[derive(Clone)]
-struct CachedTreeAsset {
-    raw: Bytes,
-    gzip: Option<Bytes>,
-    content_type: &'static str,
-    etag: String,
+pub(crate) struct CachedFile {
+    pub(crate) raw: Bytes,
+    pub(crate) gzip: Option<Bytes>,
+    pub(crate) content_type: &'static str,
+    pub(crate) etag: String,
 }
 
-impl CachedTreeAsset {
+impl CachedFile {
     fn approx_bytes(&self) -> usize {
         self.raw.len() + self.gzip.as_ref().map_or(0, Bytes::len)
     }
 }
 
-#[derive(Clone)]
-struct CachedWebFile {
-    len: u64,
-    mtime_secs: u64,
-    mtime_nanos: u32,
-    etag: String,
-    content_type: &'static str,
-    raw: Bytes,
-    gzip: Option<Bytes>,
+/// Files by path with their total size, emptied when the next file would exceed `max_bytes`.
+struct FileCache {
+    max_bytes: usize,
+    entries: RwLock<(usize, HashMap<String, CachedFile>)>,
 }
 
-impl CachedWebFile {
-    fn approx_bytes(&self) -> usize {
-        self.raw.len() + self.gzip.as_ref().map_or(0, Bytes::len)
+impl FileCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            entries: RwLock::new((0, HashMap::new())),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<CachedFile> {
+        self.entries.read().ok()?.1.get(key).cloned()
+    }
+
+    fn insert(&self, key: String, file: CachedFile) {
+        let file_bytes = file.approx_bytes();
+        if file_bytes <= self.max_bytes
+            && let Ok(mut guard) = self.entries.write()
+        {
+            if guard.0.saturating_add(file_bytes) > self.max_bytes {
+                *guard = (0, HashMap::new());
+            }
+            if let Some(prev) = guard.1.insert(key, file) {
+                guard.0 = guard.0.saturating_sub(prev.approx_bytes());
+            }
+            guard.0 = guard.0.saturating_add(file_bytes);
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.entries.write() {
+            *guard = (0, HashMap::new());
+        }
     }
 }
 
 pub(crate) struct WebStaticCache {
     pub(crate) dir: PathBuf,
-    cache: RwLock<(usize, HashMap<String, CachedWebFile>)>,
+    cache: FileCache,
 }
 
 impl WebStaticCache {
     pub(crate) fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            cache: RwLock::new((0, HashMap::new())),
+            cache: FileCache::new(MAX_WEB_STATIC_CACHE_BYTES),
         }
     }
 
     pub(crate) fn clear(&self) {
-        if let Ok(mut guard) = self.cache.write() {
-            guard.0 = 0;
-            guard.1.clear();
-        }
+        self.cache.clear();
     }
 }
 
 pub(crate) struct TreeAssetsState {
     pub(crate) dir: PathBuf,
-    cache: RwLock<(usize, HashMap<String, CachedTreeAsset>)>,
+    cache: FileCache,
     json_cache: Arc<WebStaticCache>,
 }
 
@@ -83,16 +103,13 @@ impl TreeAssetsState {
         let json_cache = Arc::new(WebStaticCache::new(dir.clone()));
         Self {
             dir,
-            cache: RwLock::new((0, HashMap::new())),
+            cache: FileCache::new(MAX_TREE_ASSETS_CACHE_BYTES),
             json_cache,
         }
     }
 
     pub(crate) fn clear(&self) {
-        if let Ok(mut guard) = self.cache.write() {
-            guard.0 = 0;
-            guard.1.clear();
-        }
+        self.cache.clear();
         self.json_cache.clear();
     }
 }
@@ -146,72 +163,42 @@ fn content_type_for_path(path: &str) -> &'static str {
     }
 }
 
-fn insert_bounded_bytes<V: Clone>(
-    cache: &RwLock<(usize, HashMap<String, V>)>,
-    max_bytes: usize,
-    key: String,
-    built: V,
-    entry_bytes: usize,
-    approx_bytes: impl Fn(&V) -> usize,
-) {
-    if entry_bytes <= max_bytes
-        && let Ok(mut guard) = cache.write()
-    {
-        if guard.0.saturating_add(entry_bytes) > max_bytes {
-            guard.0 = 0;
-            guard.1.clear();
-        }
-        if let Some(prev) = guard.1.insert(key, built) {
-            guard.0 = guard.0.saturating_sub(approx_bytes(&prev));
-        }
-        guard.0 = guard.0.saturating_add(entry_bytes);
-    }
-}
-
+/// Answers 304 when the client already has `file`, else sends its gzip or raw body.
 pub(crate) fn build_cached_response(
     headers: &HeaderMap,
-    raw: &Bytes,
-    gzip: Option<&Bytes>,
-    content_type: &'static str,
-    etag: &str,
-    cache_ctrl: HeaderValue,
+    file: &CachedFile,
+    cache_control: &'static str,
 ) -> Response {
-    let etag_val = HeaderValue::from_str(etag).ok();
-    if etag_matches(headers, etag) {
-        let mut res = StatusCode::NOT_MODIFIED.into_response();
-        res.headers_mut().insert(header::CACHE_CONTROL, cache_ctrl);
-        if let Some(v) = etag_val {
-            res.headers_mut().insert(header::ETAG, v);
-        }
+    let etag = file.etag.as_str();
+    let mut res = if etag_matches(headers, etag) {
+        not_modified(etag, cache_control)
+    } else {
+        let gzip = file.gzip.as_ref().filter(|_| accepts_gzip(headers));
+        let mut res = (
+            [
+                (header::CONTENT_TYPE, file.content_type),
+                (header::CACHE_CONTROL, cache_control),
+                (header::ETAG, etag),
+            ],
+            gzip.unwrap_or(&file.raw).clone(),
+        )
+            .into_response();
         if gzip.is_some() {
             res.headers_mut()
-                .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         }
-        return res;
-    }
-
-    let use_gzip = accepts_gzip(headers) && gzip.is_some();
-    let body = if use_gzip {
-        gzip.unwrap().clone()
-    } else {
-        raw.clone()
+        res
     };
-    let mut res = (StatusCode::OK, body).into_response();
-    res.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    res.headers_mut().insert(header::CACHE_CONTROL, cache_ctrl);
-    if let Some(v) = etag_val {
-        res.headers_mut().insert(header::ETAG, v);
-    }
-    if gzip.is_some() {
+    if file.gzip.is_some() {
         res.headers_mut()
             .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }
-    if use_gzip {
-        res.headers_mut()
-            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
     res
+}
+
+fn not_modified(etag: &str, cache_control: &'static str) -> Response {
+    let headers = [(header::CACHE_CONTROL, cache_control), (header::ETAG, etag)];
+    (StatusCode::NOT_MODIFIED, headers).into_response()
 }
 
 pub(crate) async fn serve_tree_asset(
@@ -223,67 +210,39 @@ pub(crate) async fn serve_tree_asset(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let cached = assets
-        .cache
-        .read()
-        .ok()
-        .and_then(|guard| guard.1.get(&key).cloned());
-    let entry = match cached {
-        Some(existing) => existing,
+    let file = match assets.cache.get(&key) {
+        Some(hit) => hit,
         None => {
-            let full = assets.dir.join(&rel);
-            let Ok(bytes) = tokio::fs::read(&full).await else {
+            let Ok(bytes) = tokio::fs::read(assets.dir.join(&rel)).await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
             let content_type = content_type_for_path(&key);
             let built = tokio::task::spawn_blocking(move || {
-                let bytes = if content_type.starts_with("application/json")
-                    && let Some(compacted) = compact_if_texturepacker_manifest(&bytes)
-                {
-                    compacted
-                } else {
-                    bytes
-                };
-                let etag = content_weak_etag(&bytes);
-                let gzip = if content_type.starts_with("application/json")
-                    && bytes.len() >= MIN_COMPRESS_BYTES
-                {
-                    gzip_fast(&bytes).filter(|gz| gz.len() < bytes.len())
-                } else {
-                    None
-                };
-                CachedTreeAsset {
-                    raw: Bytes::from(bytes),
+                let is_json = content_type.starts_with("application/json");
+                let raw = is_json
+                    .then(|| compact_if_texturepacker_manifest(&bytes))
+                    .flatten()
+                    .unwrap_or(bytes);
+                let gzip = (is_json && raw.len() >= MIN_COMPRESS_BYTES)
+                    .then(|| gzip_fast(&raw))
+                    .flatten()
+                    .filter(|gz| gz.len() < raw.len());
+                CachedFile {
+                    etag: content_weak_etag(&raw),
+                    raw: Bytes::from(raw),
                     gzip,
                     content_type,
-                    etag,
                 }
             })
             .await;
             let Ok(built) = built else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
-            let entry_bytes = built.approx_bytes();
-            insert_bounded_bytes(
-                &assets.cache,
-                MAX_TREE_ASSETS_CACHE_BYTES,
-                key,
-                built.clone(),
-                entry_bytes,
-                CachedTreeAsset::approx_bytes,
-            );
+            assets.cache.insert(key, built.clone());
             built
         }
     };
-
-    build_cached_response(
-        &headers,
-        &entry.raw,
-        entry.gzip.as_ref(),
-        entry.content_type,
-        &entry.etag,
-        HeaderValue::from_static("public, max-age=86400"),
-    )
+    build_cached_response(&headers, &file, "public, max-age=86400")
 }
 
 pub(crate) async fn serve_game_asset(
@@ -317,85 +276,43 @@ pub(crate) async fn serve_web_static(
     if !meta.is_file() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let len = meta.len();
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    let FileSig {
+        len,
+        mtime_secs,
+        mtime_nanos,
+        ..
+    } = FileSig::from_metadata(&meta);
     let etag = if mtime_secs > 0 || mtime_nanos > 0 {
         format!("W/\"{len:x}-{mtime_secs:x}-{mtime_nanos:x}\"")
     } else {
         format!("W/\"{len:x}\"")
     };
-
-    let no_cache = HeaderValue::from_static("no-cache");
     if etag_matches(&headers, &etag) {
-        let mut res = StatusCode::NOT_MODIFIED.into_response();
-        res.headers_mut().insert(header::CACHE_CONTROL, no_cache);
-        if let Ok(v) = HeaderValue::from_str(&etag) {
-            res.headers_mut().insert(header::ETAG, v);
-        }
-        return res;
+        return not_modified(&etag, "no-cache");
     }
 
-    let cached = web_cache.cache.read().ok().and_then(|guard| {
-        let hit = guard.1.get(&key)?;
-        (hit.len == len && hit.mtime_secs == mtime_secs && hit.mtime_nanos == mtime_nanos)
-            .then(|| hit.clone())
-    });
-
-    let entry = match cached {
+    let file = match web_cache.cache.get(&key).filter(|hit| hit.etag == etag) {
         Some(hit) => hit,
         None => {
             let Ok(bytes) = tokio::fs::read(&full).await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            let content_type = content_type_for_path(&key);
-            let should_gz = is_compressible_mime(content_type) && bytes.len() >= MIN_COMPRESS_BYTES;
             let raw = Bytes::from(bytes);
-            let gzip = if should_gz {
-                let raw_clone = raw.clone();
-                if raw_clone.len() >= ASYNC_COMPRESS_THRESHOLD {
-                    tokio::task::spawn_blocking(move || gzip_fast(&raw_clone))
-                        .await
-                        .ok()
-                        .flatten()
-                        .filter(|g| g.len() < raw.len())
-                } else {
-                    gzip_fast(&raw_clone).filter(|g| g.len() < raw.len())
-                }
+            let content_type = content_type_for_path(&key);
+            let gzip = if is_compressible_mime(content_type) {
+                gzip_if_smaller(&raw).await
             } else {
                 None
             };
-            let built = CachedWebFile {
-                len,
-                mtime_secs,
-                mtime_nanos,
-                etag,
-                content_type,
+            let built = CachedFile {
                 raw,
                 gzip,
+                content_type,
+                etag,
             };
-            let entry_bytes = built.approx_bytes();
-            insert_bounded_bytes(
-                &web_cache.cache,
-                MAX_WEB_STATIC_CACHE_BYTES,
-                key,
-                built.clone(),
-                entry_bytes,
-                CachedWebFile::approx_bytes,
-            );
+            web_cache.cache.insert(key, built.clone());
             built
         }
     };
-
-    build_cached_response(
-        &headers,
-        &entry.raw,
-        entry.gzip.as_ref(),
-        entry.content_type,
-        &entry.etag,
-        no_cache,
-    )
+    build_cached_response(&headers, &file, "no-cache")
 }

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 
 use crate::buildspec::{BuildSpec, GemSpec, SkillGroup};
+use crate::character::validate::non_empty_trimmed;
 use crate::db::{IndexDb, SkillStatSetInfo};
 
 use super::skill_roadmap_index::load_or_cache_gem_meta_index;
@@ -164,19 +165,11 @@ pub(crate) struct LiveSkillIndex {
     pub(crate) active_supports: HashMap<String, Vec<ResolvedSupport>>,
 }
 
-pub(crate) fn gem_identity_key(gem: &GemSpec) -> String {
-    if !gem.id.trim().is_empty() {
-        gem.id.trim().to_string()
-    } else if let Some(sid) = gem
-        .skill_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        sid.to_string()
-    } else {
-        gem.name_spec.clone().unwrap_or_default().trim().to_string()
-    }
+fn gem_identity_key(gem: &GemSpec) -> &str {
+    non_empty_trimmed(Some(&gem.id))
+        .or_else(|| non_empty_trimmed(gem.skill_id.as_deref()))
+        .or_else(|| non_empty_trimmed(gem.name_spec.as_deref()))
+        .unwrap_or("")
 }
 
 pub(crate) fn canonical_gem_key(
@@ -216,33 +209,17 @@ pub(crate) fn lookup_gem_meta(
     cache: &mut HashMap<String, GemMeta>,
 ) -> GemMeta {
     let key = gem_identity_key(gem);
-    if let Some(hit) = cache.get(&key) {
+    if let Some(hit) = cache.get(key) {
         return hit.clone();
     }
-    let explicit_name = gem
-        .name_spec
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    let meta = if !key.is_empty()
-        && let Some(found) = load_or_cache_gem_meta_index(db).lookup(&key)
-    {
-        let mut cloned = found.clone();
-        cloned.name = explicit_name.unwrap_or_else(|| {
-            if cloned.name.trim().is_empty() {
-                prettify_gem_id(&key)
-            } else {
-                cloned.name
-            }
-        });
-        cloned
-    } else {
+    let found = (!key.is_empty())
+        .then(|| load_or_cache_gem_meta_index(db).lookup(key).cloned())
+        .flatten();
+    let mut meta = found.unwrap_or_else(|| {
         let lower = key.to_ascii_lowercase();
         GemMeta {
-            canonical_id: key.clone(),
-            name: explicit_name.unwrap_or_else(|| prettify_gem_id(&key)),
+            canonical_id: key.to_string(),
+            name: String::new(),
             is_support: lower.contains("supportgem") || lower.ends_with("support"),
             attr: "neutral".to_string(),
             tier: 0,
@@ -252,9 +229,14 @@ pub(crate) fn lookup_gem_meta(
             primary_ge_id: None,
             stat_sets: Vec::new(),
         }
-    };
+    });
+    if let Some(name) = non_empty_trimmed(gem.name_spec.as_deref()) {
+        meta.name = name.to_string();
+    } else if meta.name.trim().is_empty() {
+        meta.name = prettify_gem_id(key);
+    }
 
-    cache.insert(key, meta.clone());
+    cache.insert(key.to_string(), meta.clone());
     meta
 }
 
@@ -277,6 +259,34 @@ pub(crate) fn pick_primary_active_gem<'a>(
         .or_else(|| group.gems.iter().find(|g| g.enabled))
 }
 
+/// The enabled supports linked to `active`, each with its index in the group.
+pub(crate) fn linked_supports<'a>(
+    group: &'a SkillGroup,
+    active: &GemSpec,
+    db: &IndexDb,
+    cache: &mut HashMap<String, GemMeta>,
+) -> Vec<(usize, &'a GemSpec, GemMeta)> {
+    group
+        .gems
+        .iter()
+        .enumerate()
+        .filter(|(_, gem)| gem.enabled && !std::ptr::eq(*gem, active))
+        .map(|(idx, gem)| (idx, gem, lookup_gem_meta(gem, db, cache)))
+        .filter(|(_, _, meta)| meta.is_support)
+        .collect()
+}
+
+/// The weapon sets a group runs in, in order; set 1 when it names none.
+pub(crate) fn group_weapon_sets(group: &SkillGroup) -> Vec<u8> {
+    if group.sets.is_empty() {
+        return vec![1];
+    }
+    let mut sets = group.sets.clone();
+    sets.sort_unstable();
+    sets.dedup();
+    sets
+}
+
 pub(crate) fn resolve_group(
     group: &SkillGroup,
     current_group_lookup: &HashMap<String, usize>,
@@ -292,30 +302,16 @@ pub(crate) fn resolve_group(
         "aura" | "herald" | "persistent" | "spirit_buff" | "aura_reservation"
     );
 
-    let mut supports = Vec::new();
-    for gem in &group.gems {
-        if !gem.enabled || std::ptr::eq(gem, active) {
-            continue;
-        }
-        let gm = lookup_gem_meta(gem, db, cache);
-        if gm.is_support {
-            supports.push(ResolvedSupport {
-                key: gm.canonical_id,
-                name: gm.name,
-                attr: gm.attr,
-                tier: gm.tier,
-                gem_family: gm.gem_family,
-            });
-        }
-    }
-
-    let mut sets = if group.sets.is_empty() {
-        vec![1]
-    } else {
-        group.sets.clone()
-    };
-    sets.sort_unstable();
-    sets.dedup();
+    let supports = linked_supports(group, active, db, cache)
+        .into_iter()
+        .map(|(_, _, meta)| ResolvedSupport {
+            key: meta.canonical_id,
+            name: meta.name,
+            attr: meta.attr,
+            tier: meta.tier,
+            gem_family: meta.gem_family,
+        })
+        .collect();
 
     Some(ResolvedGroup {
         group_index: current_group_lookup.get(&active_key).copied(),
@@ -329,7 +325,7 @@ pub(crate) fn resolve_group(
         is_spirit: active_meta.is_spirit || role_is_spirit,
         role: group.role.trim().to_string(),
         full_dps: group.full_dps,
-        sets,
+        sets: group_weapon_sets(group),
         supports,
     })
 }

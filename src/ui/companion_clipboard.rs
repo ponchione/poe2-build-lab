@@ -15,9 +15,8 @@ use crate::copilot::{
 };
 
 use super::api::{
-    ApiError, AppState, ItemEvalRequest, ItemEvalUiResponse, api_error_message,
-    lock_scan_supervisor, resolve_live_spec, resolve_planned_spec, resolve_ui_milestone_spec,
-    run_blocking_json,
+    ApiError, AppState, ItemEvalRequest, ItemEvalUiResponse, lock_scan_supervisor,
+    resolve_live_spec, resolve_planned_spec, resolve_ui_milestone_spec, run_blocking_json,
 };
 use super::companion_hud::build_clipboard_insight_hud_toast;
 use super::item_scan::evaluate_and_record_item_sync;
@@ -41,28 +40,18 @@ pub fn evaluate_clipboard_insight_sync(
     payload: ClipboardPayload,
 ) -> Result<ClipboardInsight, ApiError> {
     let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
-    let effective_milestone = profile.current_milestone.clone();
+    let milestone = profile.current_milestone.as_str();
     let res = state.resources();
-    let live =
-        BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let live = BuildSpec::from_file(&live_path).map_err(ApiError::bad_request)?;
     let planned = match resolve_planned_spec(&state.paths, &clean_slug) {
         Ok((_, _, planned_path)) => {
-            resolve_ui_milestone_spec(
-                &state.paths,
-                &res,
-                &profile,
-                &planned_path,
-                "planned",
-                &effective_milestone,
-            )?
-            .spec
+            resolve_ui_milestone_spec(state, &res, &profile, &planned_path, "planned", milestone)?
+                .spec
         }
         Err(ApiError::NotFound(_)) => live.clone(),
         Err(err) => return Err(err),
     };
-    let live_spec = Some(live);
     let build_input = live_path.display().to_string();
-    let eval_ms = Some(effective_milestone.as_str());
 
     let detail = match payload {
         ClipboardPayload::PrecursorTablet(raw) => {
@@ -70,7 +59,7 @@ pub fn evaluate_clipboard_insight_sync(
         }
         ClipboardPayload::UncutGem(raw) => {
             let db = res.db_pool.checkout()?;
-            let report = evaluate_uncut_gem_clipboard(&db, &planned, live_spec.as_ref(), &raw);
+            let report = evaluate_uncut_gem_clipboard(&db, &planned, Some(&live), &raw);
             ClipboardInsightPayload::UncutGem(report)
         }
         ClipboardPayload::Gem(raw) => {
@@ -80,15 +69,9 @@ pub fn evaluate_clipboard_insight_sync(
                 .transpose()?;
             let sup_ctx = sup_guard
                 .as_deref_mut()
-                .map(|sup| (sup, build_input.as_str(), eval_ms));
-            let report = evaluate_cut_gem_clipboard(
-                &state.paths,
-                &db,
-                &planned,
-                live_spec.as_ref(),
-                &raw,
-                sup_ctx,
-            );
+                .map(|sup| (sup, build_input.as_str(), Some(milestone)));
+            let report =
+                evaluate_cut_gem_clipboard(&state.paths, &db, &planned, Some(&live), &raw, sup_ctx);
             ClipboardInsightPayload::Gem(Box::new(report))
         }
         ClipboardPayload::Waystone(raw) => {
@@ -97,28 +80,26 @@ pub fn evaluate_clipboard_insight_sync(
                 &state.paths,
                 &mut sup,
                 &build_input,
-                eval_ms,
+                Some(milestone),
                 &raw,
             )
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+            .map_err(ApiError::bad_request)?;
             ClipboardInsightPayload::Waystone(Box::new(report))
         }
         ClipboardPayload::Socketable(raw) => {
             let db = res.db_pool.checkout()?;
             let mut sup = lock_scan_supervisor(state)?;
-            let mut session = state.item_eval_session.lock().map_err(|_| {
-                ApiError::Internal(anyhow::anyhow!("item_eval_session mutex poisoned"))
-            })?;
+            let mut session = state.lock_item_session()?;
             let report = evaluate_socketable_with_session(
                 &state.paths,
                 &db,
                 &mut sup,
                 &mut session,
                 &build_input,
-                eval_ms,
+                Some(milestone),
                 &raw,
             )
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+            .map_err(ApiError::bad_request)?;
             ClipboardInsightPayload::Socketable(Box::new(report))
         }
         ClipboardPayload::Poe2Item(_)
@@ -132,7 +113,7 @@ pub fn evaluate_clipboard_insight_sync(
     };
     Ok(build_clipboard_insight(
         Some(clean_slug),
-        Some(effective_milestone),
+        Some(milestone.to_string()),
         detail,
     ))
 }
@@ -188,7 +169,7 @@ pub fn handle_companion_clipboard_insight(state: &AppState, payload: ClipboardPa
             publish_companion_insight(state, insight);
         }
         Err(err) => {
-            let msg = api_error_message(&err);
+            let msg = err.message();
             warn!(slug = %slug, error = %msg, "companion clipboard insight evaluation failed");
         }
     }

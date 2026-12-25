@@ -1,6 +1,7 @@
+use crate::character::validate::non_empty_trimmed;
 use crate::copilot::{
-    ClipboardInsight, ClipboardInsightPayload, DEFAULT_HUD_DURATION_MS, GemKind, HudChime,
-    HudToastKind, HudToastMessage, HudTone, InsightSeverity, QuestZoneAlert,
+    ClipboardInsight, ClipboardInsightPayload, GemKind, HudChime, HudToastKind, HudToastMessage,
+    HudTone, InsightSeverity, QuestZoneAlert,
 };
 
 const QUEST_HUD_DURATION_MS: u32 = 6500;
@@ -57,14 +58,11 @@ pub fn build_clipboard_insight_hud_toast(insight: &ClipboardInsight) -> HudToast
     }
 
     HudToastMessage {
-        kind,
-        tone,
-        title: insight.headline.clone(),
         subtitle: Some(insight.kind.replace('_', " ")),
         metrics,
         warnings,
-        duration_ms: DEFAULT_HUD_DURATION_MS,
         chime,
+        ..HudToastMessage::new(kind, tone, insight.headline.as_str())
     }
 }
 
@@ -76,51 +74,36 @@ pub fn build_quest_zone_hud_toast(alert: &QuestZoneAlert) -> HudToastMessage {
         .take(3)
         .map(|r| format!("{} — {}", r.entry.info, r.entry.summary_label()))
         .collect();
-    if let Some(hint) = alert
-        .dialogue_hint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        metrics.push(hint.to_string());
-    }
+    metrics.extend(non_empty_trimmed(alert.dialogue_hint.as_deref()).map(str::to_string));
     HudToastMessage {
-        kind: HudToastKind::ZoneQuest,
-        tone: HudTone::Warn,
-        title: format!("Quest Reward: {}", alert.area_name),
         subtitle: Some(format!("Act {} · Unclaimed Permanent Reward", alert.act)),
         metrics,
-        warnings: Vec::new(),
         duration_ms: QUEST_HUD_DURATION_MS,
         chime: Some(HudChime::Quest),
+        ..HudToastMessage::new(
+            HudToastKind::ZoneQuest,
+            HudTone::Warn,
+            format!("Quest Reward: {}", alert.area_name),
+        )
     }
 }
 
 /// Format a HUD card for an item or gem that is, or was just saved as, part of the live sheet.
 pub fn build_saved_hud_toast(title: String, subtitle: String) -> HudToastMessage {
     HudToastMessage {
-        kind: HudToastKind::Info,
-        tone: HudTone::Info,
-        title,
         subtitle: Some(subtitle),
-        metrics: Vec::new(),
-        warnings: Vec::new(),
         duration_ms: SAVED_HUD_DURATION_MS,
-        chime: None,
+        ..HudToastMessage::new(HudToastKind::Info, HudTone::Info, title)
     }
 }
 
 /// Format a HUD card when a copied item could not be judged or saved.
 pub fn build_item_failed_hud_toast(title: &str, error: &str) -> HudToastMessage {
     HudToastMessage {
-        kind: HudToastKind::Info,
-        tone: HudTone::Bad,
-        title: title.to_string(),
         subtitle: Some(error.to_string()),
-        metrics: Vec::new(),
-        warnings: Vec::new(),
         duration_ms: SAVED_HUD_DURATION_MS,
         chime: Some(HudChime::Warning),
+        ..HudToastMessage::new(HudToastKind::Info, HudTone::Bad, title)
     }
 }
 

@@ -205,7 +205,7 @@ fn normalize_opt_log_path(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
-fn discover_git_common_dir(anchor: &Path) -> Option<PathBuf> {
+pub(crate) fn discover_git_common_dir(anchor: &Path) -> Option<PathBuf> {
     let out = Command::new("git")
         .args([
             "-C",

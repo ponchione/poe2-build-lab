@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 
 use crate::character::validate::non_empty_trimmed;
@@ -56,6 +56,7 @@ use self::api_pool::IndexDbPool;
 use super::companion::CompanionState;
 use super::geometry::TreeGeometryCache;
 use super::item_scan::evaluate_and_record_item_sync;
+use super::lock_unpoisoned;
 use super::server::http_cache::{TreeAssetsState, WebStaticCache, build_cached_response};
 use super::tree_assets::{RawSkilltreeExport, TreeVisualCatalog};
 
@@ -74,15 +75,20 @@ pub struct LoadedGameResources {
     pub(crate) db_pool: Arc<IndexDbPool>,
 }
 
+fn existing_db_path(paths: &WorkspacePaths) -> Result<PathBuf> {
+    let db_path = default_db_path(paths);
+    if !db_path.is_file() {
+        bail!(
+            "mechanics index not found at {}; run `poe2lab ingest` first",
+            db_path.display()
+        );
+    }
+    Ok(db_path)
+}
+
 impl LoadedGameResources {
     pub fn load(paths: &WorkspacePaths) -> Result<Self> {
-        let db_path = default_db_path(paths);
-        if !db_path.is_file() {
-            bail!(
-                "mechanics index not found at {}; run `poe2lab ingest` first",
-                db_path.display()
-            );
-        }
+        let db_path = existing_db_path(paths)?;
         let data_path = skilltree_data_path(paths);
 
         let data_bytes = fs::read(&data_path)
@@ -187,13 +193,7 @@ impl AppState {
         boot_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self> {
-        let db_path = default_db_path(&paths);
-        if !db_path.is_file() {
-            bail!(
-                "mechanics index not found at {}; run `poe2lab ingest` first",
-                db_path.display()
-            );
-        }
+        existing_db_path(&paths)?;
         let spawn_worker =
             || PobSupervisor::spawn_background(paths.clone(), boot_timeout, request_timeout);
         let supervisor = spawn_worker();
@@ -242,17 +242,19 @@ impl AppState {
     /// Serializes read-modify-write cycles of `live.toml` and live profile fields across the UI,
     /// clipboard, and `Client.txt` threads, so a slow edit never overwrites a concurrent one.
     pub(crate) fn lock_live_writes(&self) -> MutexGuard<'_, ()> {
-        self.live_write
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock_unpoisoned(&self.live_write)
     }
 
     /// The `Client.txt` session that decides which character owns log lines naming none (zone
     /// entries, passive allocations); see [`ClientLogSession`].
     pub(crate) fn log_session(&self) -> MutexGuard<'_, ClientLogSession> {
-        self.log_session
+        lock_unpoisoned(&self.log_session)
+    }
+
+    pub(crate) fn lock_item_session(&self) -> Result<MutexGuard<'_, ItemEvalSession>> {
+        self.item_eval_session
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map_err(|_| anyhow::anyhow!("item_eval_session mutex poisoned"))
     }
 
     pub fn resources(&self) -> Arc<LoadedGameResources> {
@@ -345,7 +347,7 @@ pub(crate) fn ensure_character_exists(
     paths: &WorkspacePaths,
     slug: &str,
 ) -> Result<(String, PathBuf), ApiError> {
-    let clean = validate_slug(slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let clean = validate_slug(slug.trim()).map_err(ApiError::bad_request)?;
     let dir = character_dir(paths, &clean)?;
     if !dir.join("character.toml").is_file() {
         return Err(ApiError::NotFound(format!("character '{clean}' not found")));
@@ -396,33 +398,18 @@ pub async fn get_characters(
 
 pub async fn post_character(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<CreateCharacterRequest>,
+    Json(mut body): Json<CreateCharacterOptions>,
 ) -> Result<(StatusCode, Json<CharacterProfile>), ApiError> {
     let created = run_blocking("create character", move || {
-        let clean_slug =
-            validate_slug(body.slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let clean_slug = validate_slug(body.slug.trim()).map_err(ApiError::bad_request)?;
         if character_dir(&state.paths, &clean_slug)?.exists() {
             return Err(ApiError::Conflict(format!(
                 "character '{clean_slug}' already exists"
             )));
         }
-        let opts = CreateCharacterOptions {
-            slug: clean_slug,
-            display_name: body.display_name,
-            class: body.class,
-            ascendancy: body.ascendancy,
-            league: body.league,
-            current_level: body.current_level,
-            current_milestone: body.current_milestone,
-            guardrail_profile: body.guardrail_profile,
-            from: body.from,
-            tags: body.tags,
-            notes: body.notes,
-            activate: body.activate,
-        };
+        body.slug = clean_slug;
         let _guard = state.builds_gate.begin_internal_write();
-        let created = create_character(&state.paths, opts)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let created = create_character(&state.paths, body).map_err(ApiError::bad_request)?;
         state.overview_cache.invalidate_slug(&created.slug);
         Ok(created)
     })
@@ -437,8 +424,7 @@ pub async fn post_active_character(
     run_blocking_json("set active character", move || {
         let (slug, _) = ensure_character_exists(&state.paths, &body.slug)?;
         let _guard = state.builds_gate.begin_internal_write();
-        let profile = set_active_character(&state.paths, &slug)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let profile = set_active_character(&state.paths, &slug).map_err(ApiError::bad_request)?;
         Ok(SetActiveResponse {
             active_slug: slug,
             character: profile,
@@ -471,8 +457,8 @@ pub async fn patch_character(
             notes: body.notes.map(non_empty),
         };
         let _guard = state.builds_gate.begin_internal_write();
-        let updated = update_character(&state.paths, &clean_slug, opts)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let updated =
+            update_character(&state.paths, &clean_slug, opts).map_err(ApiError::bad_request)?;
         let asc_arg = sync_asc_flag.then_some(updated.ascendancy.as_deref());
         let _ = sync_live_spec_profile_fields(
             &state.paths,
@@ -497,12 +483,12 @@ pub async fn get_tree_geometry(
         let res = state.resources();
         res.geometry_cache
             .get_encoded_if_cached(&res.graph, cls, query.ascendancy.as_deref())
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
+            .map_err(ApiError::bad_request)?
     } else {
         None
     };
 
-    let (raw_bytes, gz_bytes, etag) = if let Some(hit) = fast_hit {
+    let geometry = if let Some(hit) = fast_hit {
         hit
     } else {
         run_blocking("geometry", move || {
@@ -518,23 +504,14 @@ pub async fn get_tree_geometry(
                 }
             };
             let res = state.resources();
-            let (_, raw, gz, etag) = res
-                .geometry_cache
+            res.geometry_cache
                 .get_or_build_encoded(&res.graph, &class_name, asc_opt.as_deref())
-                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-            Ok((raw, gz, etag))
+                .map_err(ApiError::bad_request)
         })
         .await?
     };
 
-    Ok(build_cached_response(
-        &headers,
-        &raw_bytes,
-        Some(&gz_bytes),
-        "application/json",
-        &etag,
-        HeaderValue::from_static("no-cache"),
-    ))
+    Ok(build_cached_response(&headers, &geometry, "no-cache"))
 }
 
 pub async fn get_overview(
@@ -617,8 +594,7 @@ pub(crate) fn resolve_live_spec(
     let (clean_slug, profile) = resolve_character(&state.paths, slug)?;
     let _guard = (!live_spec_file_path(&state.paths, &clean_slug)?.is_file())
         .then(|| state.builds_gate.begin_internal_write());
-    let live_path = live_spec_path(&state.paths, &profile)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let live_path = live_spec_path(&state.paths, &profile).map_err(ApiError::bad_request)?;
     Ok((clean_slug, profile, live_path))
 }
 
@@ -641,14 +617,4 @@ fn lock_ready(worker: &Mutex<PobSupervisor>) -> Result<MutexGuard<'_, PobSupervi
     sup.ensure_ready()
         .map_err(|e| anyhow::anyhow!("failed to boot persistent PoB2 worker: {e}"))?;
     Ok(sup)
-}
-
-pub(crate) fn api_error_message(err: &ApiError) -> String {
-    match err {
-        ApiError::BadRequest(msg)
-        | ApiError::NotFound(msg)
-        | ApiError::Conflict(msg)
-        | ApiError::TreeIllegal { message: msg, .. } => msg.clone(),
-        ApiError::Internal(e) => format!("{e:#}"),
-    }
 }

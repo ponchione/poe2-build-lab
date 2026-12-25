@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use anyhow::Result;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use serde_json::json;
 
 use crate::db::IndexDb;
 use crate::tree::TreeViolation;
@@ -40,77 +42,73 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-fn json_error_response(status: StatusCode, code: &'static str, message: String) -> Response {
-    let mut resp = (
-        status,
-        Json(serde_json::json!({ "error": message, "code": code })),
-    )
-        .into_response();
-    resp.extensions_mut()
-        .insert(LoggedApiError { code, message });
-    resp
+impl ApiError {
+    pub(crate) fn bad_request(err: impl Display) -> Self {
+        Self::BadRequest(format!("{err:#}"))
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::BadRequest(msg)
+            | Self::NotFound(msg)
+            | Self::Conflict(msg)
+            | Self::TreeIllegal { message: msg, .. } => msg.clone(),
+            Self::Internal(err) => format!("{err:#}"),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        match self {
-            Self::BadRequest(msg) => {
-                json_error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg)
-            }
-            Self::NotFound(msg) => json_error_response(StatusCode::NOT_FOUND, "NOT_FOUND", msg),
-            Self::Conflict(msg) => json_error_response(StatusCode::CONFLICT, "CONFLICT", msg),
-            Self::TreeIllegal {
-                message,
-                violations,
-            } => {
-                let mut resp = (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({ "error": message, "code": "TREE_ILLEGAL", "legal": false, "violations": violations })),
-                )
-                    .into_response();
-                resp.extensions_mut().insert(LoggedApiError {
-                    code: "TREE_ILLEGAL",
-                    message,
-                });
-                resp
-            }
-            Self::Internal(err) => json_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                format!("{err:#}"),
-            ),
+        let message = self.message();
+        let (status, code) = match &self {
+            Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+            Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
+            Self::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
+            Self::TreeIllegal { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "TREE_ILLEGAL"),
+            Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
+        };
+        let mut body = json!({ "error": message, "code": code });
+        if let Self::TreeIllegal { violations, .. } = self {
+            body["legal"] = json!(false);
+            body["violations"] = json!(violations);
         }
+        let mut resp = (status, Json(body)).into_response();
+        resp.extensions_mut()
+            .insert(LoggedApiError { code, message });
+        resp
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FileSig {
-    len: u64,
-    mtime_secs: u64,
-    mtime_nanos: u32,
+    pub(crate) len: u64,
+    pub(crate) mtime_secs: u64,
+    pub(crate) mtime_nanos: u32,
     #[cfg(unix)]
     ino: u64,
 }
 
+impl FileSig {
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+        Self {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            #[cfg(unix)]
+            ino: std::os::unix::fs::MetadataExt::ino(meta),
+        }
+    }
+}
+
 pub(crate) fn file_sig(path: &Path) -> Option<FileSig> {
     let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-    #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
-    Some(FileSig {
-        len: meta.len(),
-        mtime_secs,
-        mtime_nanos,
-        #[cfg(unix)]
-        ino,
-    })
+    meta.is_file().then(|| FileSig::from_metadata(&meta))
 }
 
 pub(super) fn sibling_overrides_sig(char_dir: &Path) -> u64 {

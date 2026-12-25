@@ -28,7 +28,7 @@ use super::item_scan::scan_copied;
 use super::upstream::spawn_startup_upstream_check;
 
 const CLIENT_LOG_REDISCOVER_INTERVAL: Duration = Duration::from_secs(5);
-const SLEEP_SLICE: Duration = Duration::from_millis(100);
+const SLEEP_SLICE: Duration = Duration::from_millis(50);
 
 /// Runtime options for background companion workers launched via `poe2lab ui --companion`.
 #[derive(Debug, Clone)]
@@ -63,37 +63,23 @@ pub fn start_companion_runtime(state: Arc<AppState>, config: CompanionRuntimeCon
         interval_ms: config.clipboard_interval_ms.max(50),
         foreground_gate: true,
     };
-    if let Ok(handle) = thread::Builder::new()
-        .name("poe2-clipboard".to_string())
-        .spawn(move || {
-            run_companion_clipboard_loop(&clip_cfg, clip_paused, clip_stop, |ev| {
-                handle_clipboard_event(&clip_state, ev);
-            });
-        })
-    {
-        state.companion.register_thread(handle);
-    }
+    state.companion.spawn_thread("poe2-clipboard", move || {
+        run_companion_clipboard_loop(&clip_cfg, clip_paused, clip_stop, |ev| {
+            handle_clipboard_event(&clip_state, ev);
+        });
+    });
 
     let log_state = Arc::clone(&state);
-    let explicit_client_txt = config.client_txt;
-    let poll_ms = config.client_log_poll_ms.max(50);
-    if let Ok(handle) = thread::Builder::new()
-        .name("poe2-client-log".to_string())
-        .spawn(move || {
-            run_client_log_loop(
-                log_state,
-                explicit_client_txt,
-                Duration::from_millis(poll_ms),
-            );
-        })
-    {
-        state.companion.register_thread(handle);
-    }
+    let poll_interval = Duration::from_millis(config.client_log_poll_ms.max(50));
+    state.companion.spawn_thread("poe2-client-log", move || {
+        run_client_log_loop(log_state, config.client_txt, poll_interval);
+    });
 
     spawn_startup_upstream_check(state);
 }
 
-fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+/// Sleeps for `total`, or until `stop` is set.
+pub(super) fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     let deadline = Instant::now() + total;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -118,19 +104,9 @@ fn run_client_log_loop(
         if !state.companion.client_log_enabled() {
             if tailer.take().is_some() {
                 state.companion.set_client_log_attached(None, false);
-                state
-                    .companion
-                    .broadcast_json("companion_state", &state.companion.status_snapshot());
+                state.companion.broadcast_status();
             }
-            if let Some(captured) = state.companion.poll_death_screenshot_capture(&state.paths) {
-                attach_captured_death_screenshot(&state, captured);
-            }
-
-            sleep_interruptible(&stop, poll_interval);
-            continue;
-        }
-
-        if tailer.is_none()
+        } else if tailer.is_none()
             && last_discovery.is_none_or(|t| t.elapsed() >= CLIENT_LOG_REDISCOVER_INTERVAL)
         {
             last_discovery = Some(Instant::now());
@@ -197,29 +173,17 @@ fn attach_client_log(
         state.companion.remember_ign_class(name, class_name);
     }
     if let (Some(area_id), Some(area_level)) = (recent.area_id.clone(), recent.area_level) {
-        let resolved = state.resources().world_areas.resolve(&area_id, area_level);
-        let zone = CompanionZone {
-            timestamp: recent
-                .last_event_timestamp
-                .clone()
-                .unwrap_or_else(utc_now_iso8601),
-            area_id: resolved.area_id.clone(),
-            area_name: resolved.area_name.or_else(|| recent.area_name.clone()),
-            area_level: resolved.area_level,
-            inferred_milestone: resolved
-                .inferred_milestone
-                .or_else(|| recent.inferred_milestone.clone()),
-            act: resolved.act,
-            zone_tag: Some(resolved.zone_tag),
-            is_town: resolved.is_town,
-            loading_duration_ms: None,
-        };
-        let area_label = zone
-            .area_name
-            .clone()
-            .unwrap_or_else(|| zone.area_id.clone());
-        state.companion.set_current_zone(zone.clone());
-        emit_quest_zone_alert_for_area(state, &zone.area_id, &area_label, zone.act);
+        let timestamp = recent.last_event_timestamp.clone();
+        let mut zone = CompanionZone::new(
+            timestamp.unwrap_or_else(utc_now_iso8601),
+            state.resources().world_areas.resolve(&area_id, area_level),
+        );
+        zone.area_name = zone.area_name.or_else(|| recent.area_name.clone());
+        zone.inferred_milestone = zone
+            .inferred_milestone
+            .or_else(|| recent.inferred_milestone.clone());
+        state.companion.set_current_zone(Some(zone.clone()));
+        emit_quest_zone_alert_for_area(state, &zone);
     }
     catch_up_character_from_recent_state(state, &recent);
 
@@ -227,9 +191,7 @@ fn attach_client_log(
     state
         .companion
         .set_client_log_attached(Some(path_str), true);
-    state
-        .companion
-        .broadcast_json("companion_state", &state.companion.status_snapshot());
+    state.companion.broadcast_status();
     Some(tailer)
 }
 
@@ -257,7 +219,9 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                     preview,
                     detected_at: utc_now_iso8601(),
                 };
-                state.companion.set_pending_share_code(pending.clone());
+                state
+                    .companion
+                    .set_pending_share_code(Some(pending.clone()));
                 state
                     .companion
                     .broadcast_json("share_code_detected", &pending);
@@ -289,26 +253,17 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             inferred_milestone,
         } => {
             let prev_zone = state.companion.current_zone();
-            let resolved = state.resources().world_areas.resolve(&area_id, area_level);
-            let zone = CompanionZone {
+            let mut zone = CompanionZone::new(
                 timestamp,
-                area_id: resolved.area_id,
-                area_name: resolved.area_name,
-                area_level: resolved.area_level,
-                inferred_milestone: resolved.inferred_milestone.or(inferred_milestone),
-                act: resolved.act,
-                zone_tag: Some(resolved.zone_tag),
-                is_town: resolved.is_town,
-                loading_duration_ms: None,
-            };
+                state.resources().world_areas.resolve(&area_id, area_level),
+            );
+            zone.inferred_milestone = zone.inferred_milestone.or(inferred_milestone);
             info!(target: "poe2lab::companion", area_id = %zone.area_id, area_level = zone.area_level, milestone = zone.inferred_milestone.as_deref().unwrap_or(""), "zone entered");
-            state.companion.set_current_zone(zone.clone());
-            state
-                .companion
-                .dispatch_hud_zone_event(prev_zone.as_ref(), &zone);
+            state.companion.set_current_zone(Some(zone.clone()));
+            let hud = &state.companion.hud;
+            hud.dispatch_zone_event(prev_zone.as_ref(), &zone);
             state.companion.broadcast_json("zone_entered", &zone);
-            let area_label = zone.area_name.as_deref().unwrap_or(zone.area_id.as_str());
-            emit_quest_zone_alert_for_area(state, &zone.area_id, area_label, zone.act);
+            emit_quest_zone_alert_for_area(state, &zone);
             if state.companion.auto_install_build()
                 && let Some(ms) = zone.inferred_milestone.as_deref()
                 && let Ok(Some(slug)) = get_active_character(&state.paths)
@@ -321,9 +276,8 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
         ClientLogEvent::SceneChanged { area_name, .. } => {
             let prev_zone = state.companion.current_zone();
             if let Some(zone) = state.companion.update_current_zone_name(area_name) {
-                state
-                    .companion
-                    .dispatch_hud_zone_event(prev_zone.as_ref(), &zone);
+                let hud = &state.companion.hud;
+                hud.dispatch_zone_event(prev_zone.as_ref(), &zone);
                 state.companion.broadcast_json("zone_entered", &zone);
             }
         }
@@ -340,10 +294,8 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             }
         }
         ClientLogEvent::LogFileOpened => {
-            state.companion.clear_current_zone();
-            state
-                .companion
-                .broadcast_json("companion_state", &state.companion.status_snapshot());
+            state.companion.set_current_zone(None);
+            state.companion.broadcast_status();
         }
         ClientLogEvent::NpcDialogue { speaker, .. } => {
             handle_npc_dialogue_for_quests(state, &speaker);

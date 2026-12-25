@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,18 +15,19 @@ use crate::export::{
     ExportOptions, FilterExportOptions, FilterExportReport, FilterStrictness, LiveBuildNotes,
     run_export_with_resources, run_filter_export_with_db,
 };
+use crate::guardrails::types::collect_allocated_passives;
 use crate::pob::PobSupervisor;
 
-use super::api::api_milestone::make_export_resources;
+use super::api::api_milestone::{installed_paths, make_export_resources};
 use super::api::api_optimizer::sensitivity_sync;
 use super::api::{
-    ApiError, AppState, LoadedGameResources, SensitivityRequest, api_error_message,
-    lock_ready_supervisor, resolve_effective_milestone, resolve_planned_spec,
-    resolve_ui_milestone_spec, run_blocking_json,
+    ApiError, AppState, LoadedGameResources, SensitivityRequest, lock_ready_supervisor,
+    resolve_effective_milestone, resolve_planned_spec, resolve_ui_milestone_spec,
+    run_blocking_json,
 };
 use super::companion::BuildAutoInstallEvent;
 use super::skill_roadmap::build_skill_roadmap_sync;
-use super::tree_progression::resolve_set0_leveling_order;
+use super::tree_progression::planned_set0_order;
 
 /// Request payload for `POST /api/characters/{slug}/export-filter`.
 #[derive(Debug, Default, Deserialize)]
@@ -60,14 +60,8 @@ fn export_filter_sync(
     let (clean_slug, profile, spec_path) = resolve_planned_spec(&state.paths, slug)?;
     let effective_ms = resolve_effective_milestone(body.milestone.as_deref(), &profile);
     let res = state.resources();
-    let resolved = resolve_ui_milestone_spec(
-        &state.paths,
-        &res,
-        &profile,
-        &spec_path,
-        "planned",
-        &effective_ms,
-    )?;
+    let resolved =
+        resolve_ui_milestone_spec(state, &res, &profile, &spec_path, "planned", &effective_ms)?;
     let out_dir = character_dir(&state.paths, &clean_slug)?.join("export");
     let opts = FilterExportOptions {
         out_dir: Some(out_dir),
@@ -90,7 +84,7 @@ fn export_filter_sync(
         &effective_ms,
         &opts,
     )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
+    .map_err(ApiError::bad_request)
 }
 
 /// Attach a newly captured `F8` screenshot to its `deaths.jsonl` entry.
@@ -149,72 +143,52 @@ pub fn trigger_companion_live_build_hot_reload(
         live_notes,
         ..Default::default()
     };
-    let event = match res.db_pool.checkout().and_then(|db| {
-        let mut sup = lock_ready_supervisor(state)
-            .map_err(|e| anyhow::anyhow!("{}", api_error_message(&e)))?;
-        let resources = make_export_resources(&res, &db);
+    let exported = res.db_pool.checkout().and_then(|db| {
+        let mut sup =
+            lock_ready_supervisor(state).map_err(|e| anyhow::anyhow!("{}", e.message()))?;
         run_export_with_resources(
             &state.paths,
             &spec_path.display().to_string(),
             &opts,
             false,
-            &resources,
+            &make_export_resources(&res, &db),
             &mut sup,
         )
-    }) {
+    });
+    let (installed_paths, error) = match exported {
         Ok(report) => {
             state
                 .companion
                 .note_auto_install_milestone(&clean_slug, current_milestone);
-            let installed_paths = report
-                .install
-                .map(|i| {
-                    i.installed_files
-                        .into_iter()
-                        .map(|f| f.destination_path)
-                        .collect()
-                })
-                .unwrap_or_default();
-            BuildAutoInstallEvent {
-                slug: clean_slug,
-                ok: true,
-                installed_paths,
-                error: None,
-            }
+            (installed_paths(report.install), None)
         }
         Err(err) => {
             let msg = format!("{err:#}");
             warn!(slug = %clean_slug, error = %msg, "live .build hot-reload install failed");
-            BuildAutoInstallEvent {
-                slug: clean_slug,
-                ok: false,
-                installed_paths: Vec::new(),
-                error: Some(api_error_message(&ApiError::BadRequest(msg))),
-            }
+            (Vec::new(), Some(msg))
         }
     };
-    state.companion.record_auto_install(event);
+    state.companion.record_auto_install(BuildAutoInstallEvent {
+        slug: clean_slug,
+        ok: error.is_none(),
+        installed_paths,
+        error,
+    });
 }
 
 fn collect_recent_survivability_gaps(char_dir: &Path) -> Vec<String> {
-    let deaths_path = char_dir.join("deaths.jsonl");
-    let Ok(entries) = read_death_entries(&deaths_path) else {
-        return Vec::new();
-    };
-    let mut gaps = Vec::new();
-    if let Some(latest) = entries.last() {
-        for fl in &latest.implicated_floors {
-            if fl.floor_passed == Some(false) {
-                let summary = fl.current_summary.as_deref().unwrap_or("below floor");
-                gaps.push(format!(
-                    "{} {} ({})",
-                    fl.layer, summary, fl.floor_requirement
-                ));
-            }
-        }
-    }
-    gaps.truncate(4);
-    gaps
+    let entries = read_death_entries(&char_dir.join("deaths.jsonl")).unwrap_or_default();
+    let floors = entries.last().map(|latest| &latest.implicated_floors);
+    floors
+        .into_iter()
+        .flatten()
+        .filter(|floor| floor.floor_passed == Some(false))
+        .take(4)
+        .map(|floor| {
+            let summary = floor.current_summary.as_deref().unwrap_or("below floor");
+            format!("{} {summary} ({})", floor.layer, floor.floor_requirement)
+        })
+        .collect()
 }
 
 fn build_live_notes_for_character(
@@ -226,23 +200,10 @@ fn build_live_notes_for_character(
     sup: Option<&mut PobSupervisor>,
 ) -> Option<LiveBuildNotes> {
     let spec = BuildSpec::from_file(spec_path).ok()?;
-    let live_alloc: BTreeSet<u32> = BuildSpec::from_file(&char_dir.join("live.toml"))
-        .ok()
-        .map(|ls| {
-            ls.tree
-                .nodes
-                .into_iter()
-                .chain(ls.tree.weapon_set_1)
-                .chain(ls.tree.weapon_set_2)
-                .chain(ls.tree.weapon_set_3)
-                .collect()
-        })
+    let live_alloc = BuildSpec::from_file(&char_dir.join("live.toml"))
+        .map(|live| collect_allocated_passives(&live, None))
         .unwrap_or_default();
-    let order = if spec.tree.allocation_order.is_empty() {
-        resolve_set0_leveling_order(&res.graph, &spec)
-    } else {
-        spec.tree.allocation_order.clone()
-    };
+    let order = planned_set0_order(&res.graph, &spec);
     let skip_est = if live_alloc.is_empty() {
         usize::from(current_level.saturating_sub(1))
     } else {

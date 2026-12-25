@@ -1,4 +1,3 @@
-use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -16,10 +15,7 @@ use crate::copilot::{
     parse_cut_gem_text,
 };
 
-use super::api::{
-    ApiError, AppState, ItemEvalUiResponse, api_error_message, lock_scan_supervisor,
-    resolve_live_spec,
-};
+use super::api::{ApiError, AppState, ItemEvalUiResponse, lock_scan_supervisor, resolve_live_spec};
 use super::companion_clipboard::handle_companion_clipboard_insight;
 use super::companion_hud::{
     build_item_failed_hud_toast, build_loot_eval_hud_toast, build_saved_hud_toast,
@@ -88,12 +84,7 @@ impl ScanMemory {
 }
 
 fn scan_memory<R>(state: &AppState, f: impl FnOnce(&mut ScanMemory) -> R) -> R {
-    let mut inner = state
-        .companion
-        .inner
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    f(&mut inner.scan)
+    f(&mut state.companion.inner().scan)
 }
 
 /// Handles an item or gem copied in game: the first copy is judged, and copying it again saves it
@@ -124,15 +115,13 @@ pub(super) fn scan_copied(state: &AppState, payload: ClipboardPayload) {
         }
         Ok(None) => {}
         Err(err) => {
-            let msg = api_error_message(&err);
+            let msg = err.message();
             warn!(target: "poe2lab::companion", slug = %slug, error = %msg, "copied item could not be read");
             state
                 .companion
                 .dispatch_hud_toast(build_item_failed_hud_toast("Couldn't use that copy", &msg));
             state.companion.set_last_error(Some(msg));
-            state
-                .companion
-                .broadcast_json("companion_state", &state.companion.status_snapshot());
+            state.companion.broadcast_status();
         }
     }
 }
@@ -141,8 +130,7 @@ fn scan_item(state: &AppState, slug: &str, raw: &str) -> Result<HudToastMessage,
     let text = stable_item_text(raw);
     let repeat = scan_memory(state, |memory| memory.take_repeat(&text));
     let (_, _, live_path) = resolve_live_spec(state, slug)?;
-    let live =
-        BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let live = BuildSpec::from_file(&live_path).map_err(ApiError::bad_request)?;
 
     if let Some(worn) = find_worn_item(&live, raw) {
         let name = display_name_from_header(raw);
@@ -252,8 +240,7 @@ pub(crate) fn evaluate_and_record_item_sync(
     let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
     let build_input = live_path.display().to_string();
 
-    let normalized =
-        normalize_raw_item_text(raw_text).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let normalized = normalize_raw_item_text(raw_text).map_err(ApiError::bad_request)?;
     let opts = ItemEvalOptions {
         slot: non_empty_trimmed(slot).map(ToOwned::to_owned),
         milestone: Some(profile.current_milestone.clone()),
@@ -261,10 +248,7 @@ pub(crate) fn evaluate_and_record_item_sync(
 
     let mut report = {
         let mut sup = lock_scan_supervisor(state)?;
-        let mut session = state
-            .item_eval_session
-            .lock()
-            .map_err(|_| ApiError::Internal(anyhow::anyhow!("item_eval_session mutex poisoned")))?;
+        let mut session = state.lock_item_session()?;
         evaluate_item_with_session(
             &state.paths,
             &mut sup,
@@ -274,7 +258,7 @@ pub(crate) fn evaluate_and_record_item_sync(
             ItemInputSource::Inline,
             &opts,
         )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
+        .map_err(ApiError::bad_request)?
     };
     flag_level_requirement(&mut report, profile.current_level);
 

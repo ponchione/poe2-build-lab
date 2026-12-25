@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::copilot::{Poe2DisplayConfigCheck, ShareCodePreview};
+use crate::copilot::{Poe2DisplayConfigCheck, ResolvedZone, ShareCodePreview};
 
 use super::companion::CompanionState;
 use super::item_scan::ScanMemory;
@@ -10,42 +10,55 @@ use super::upstream::UpstreamStatus;
 
 impl CompanionState {
     pub fn pending_tree_resync_for(&self, slug: &str) -> Option<PendingTreeResync> {
-        self.inner.lock().ok().and_then(|g| {
-            g.pending_tree_resync
-                .as_ref()
-                .filter(|p| p.slug == slug)
-                .cloned()
-        })
+        let inner = self.inner();
+        let pending = inner.pending_tree_resync.as_ref();
+        pending.filter(|p| p.slug == slug).cloned()
     }
 
-    pub fn offer_tree_resync(
-        &self,
-        slug: &str,
-        timestamp: &str,
-        passives: Vec<PendingPassive>,
-    ) -> Option<PendingTreeResync> {
-        self.inner
-            .lock()
-            .ok()
-            .map(|mut g| g.offer_tree_resync(slug, timestamp, passives))
+    pub fn offer_tree_resync(&self, slug: &str, timestamp: &str, passives: Vec<PendingPassive>) {
+        let mut inner = self.inner();
+        let Some(existing) = inner
+            .pending_tree_resync
+            .as_mut()
+            .filter(|p| p.slug == slug)
+        else {
+            inner.pending_tree_resync = Some(PendingTreeResync {
+                slug: slug.to_string(),
+                timestamp: timestamp.to_string(),
+                passives,
+            });
+            return;
+        };
+        existing.timestamp = timestamp.to_string();
+        for passive in passives {
+            match existing
+                .passives
+                .iter_mut()
+                .find(|e| e.node_id == passive.node_id)
+            {
+                Some(slot) => *slot = passive,
+                None => existing.passives.push(passive),
+            }
+        }
     }
 
-    pub fn clear_tree_resync_for(&self, slug: &str) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .is_some_and(|mut g| g.clear_tree_resync_for(slug))
+    pub fn clear_tree_resync_for(&self, slug: &str) {
+        self.inner().pending_tree_resync.take_if(|p| p.slug == slug);
     }
 
-    pub fn remove_placed_tree_resync_passives(
-        &self,
-        slug: &str,
-        placed_string_ids: &[String],
-    ) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .is_some_and(|mut g| g.remove_placed_tree_resync_passives(slug, placed_string_ids))
+    pub fn remove_placed_tree_resync_passives(&self, slug: &str, placed_string_ids: &[String]) {
+        let mut inner = self.inner();
+        let pending = inner.pending_tree_resync.as_mut();
+        if let Some(pending) = pending.filter(|p| p.slug == slug) {
+            pending.passives.retain(|p| {
+                !placed_string_ids
+                    .iter()
+                    .any(|sid| sid.eq_ignore_ascii_case(&p.string_id))
+            });
+            if pending.passives.is_empty() {
+                inner.pending_tree_resync = None;
+            }
+        }
     }
 }
 
@@ -68,32 +81,6 @@ pub(super) struct CompanionInner {
 }
 
 impl CompanionInner {
-    pub(super) fn update_zone_loading(
-        &mut self,
-        area_name: String,
-        duration_ms: u64,
-    ) -> Option<CompanionZone> {
-        let zone = self.current_zone.as_mut()?;
-        if zone.area_name.is_none() && !area_name.trim().is_empty() {
-            zone.area_name = Some(area_name);
-        }
-        zone.loading_duration_ms = Some(duration_ms);
-        Some(zone.clone())
-    }
-
-    pub(super) fn remember_ign_class(&mut self, character_name: &str, class_name: &str) {
-        let key = character_name.trim().to_ascii_lowercase();
-        let val = class_name.trim();
-        if !key.is_empty() && !val.is_empty() {
-            self.known_ign_classes.insert(key, val.to_string());
-        }
-    }
-
-    pub(super) fn lookup_ign_class(&self, character_name: &str) -> Option<String> {
-        let key = character_name.trim().to_ascii_lowercase();
-        self.known_ign_classes.get(&key).cloned()
-    }
-
     pub(super) fn offer_new_character(&mut self, offer: PendingNewCharacter) -> bool {
         let key = offer.character_name.trim().to_ascii_lowercase();
         if self.dismissed_new_characters.contains(&key)
@@ -110,106 +97,6 @@ impl CompanionInner {
             self.dismissed_new_characters
                 .insert(offer.character_name.trim().to_ascii_lowercase());
         }
-    }
-
-    pub(super) fn offer_tree_resync(
-        &mut self,
-        slug: &str,
-        timestamp: &str,
-        passives: Vec<PendingPassive>,
-    ) -> PendingTreeResync {
-        match self.pending_tree_resync.as_mut() {
-            Some(existing) if existing.slug == slug => {
-                existing.timestamp = timestamp.to_string();
-                for p in passives {
-                    if let Some(slot) = existing
-                        .passives
-                        .iter_mut()
-                        .find(|e| e.node_id == p.node_id)
-                    {
-                        *slot = p;
-                    } else {
-                        existing.passives.push(p);
-                    }
-                }
-                existing.clone()
-            }
-            _ => {
-                let next = PendingTreeResync {
-                    slug: slug.to_string(),
-                    timestamp: timestamp.to_string(),
-                    passives,
-                };
-                self.pending_tree_resync = Some(next.clone());
-                next
-            }
-        }
-    }
-
-    pub(super) fn clear_tree_resync_for(&mut self, slug: &str) -> bool {
-        if self
-            .pending_tree_resync
-            .as_ref()
-            .is_some_and(|p| p.slug == slug)
-        {
-            self.pending_tree_resync = None;
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn remove_placed_tree_resync_passives(
-        &mut self,
-        slug: &str,
-        placed_string_ids: &[String],
-    ) -> bool {
-        let Some(existing) = self.pending_tree_resync.as_mut() else {
-            return false;
-        };
-        if existing.slug != slug {
-            return false;
-        }
-        let before = existing.passives.len();
-        existing.passives.retain(|p| {
-            !placed_string_ids
-                .iter()
-                .any(|sid| sid.eq_ignore_ascii_case(&p.string_id))
-        });
-        let changed = existing.passives.len() != before;
-        if existing.passives.is_empty() {
-            self.pending_tree_resync = None;
-        }
-        changed
-    }
-
-    pub(super) fn set_client_log_attached(&mut self, path: Option<String>, attached: bool) {
-        self.client_txt_path = path;
-        self.client_log_attached = attached;
-        if attached {
-            self.client_log_missing_logged = false;
-        }
-    }
-
-    pub(super) fn mark_client_log_missing_once(&mut self) -> bool {
-        if self.client_log_missing_logged {
-            return false;
-        }
-        self.client_log_missing_logged = true;
-        true
-    }
-
-    pub(super) fn note_clipboard_warning(&mut self, msg: &str) -> bool {
-        if self.last_clipboard_warning.as_deref() == Some(msg) {
-            return false;
-        }
-        self.last_clipboard_warning = Some(msg.to_string());
-        true
-    }
-
-    pub(super) fn update_zone_name(&mut self, area_name: String) -> Option<CompanionZone> {
-        let zone = self.current_zone.as_mut()?;
-        zone.area_name = Some(area_name);
-        Some(zone.clone())
     }
 }
 
@@ -230,6 +117,26 @@ pub struct CompanionZone {
     pub is_town: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loading_duration_ms: Option<u64>,
+}
+
+impl CompanionZone {
+    pub(super) fn new(timestamp: String, resolved: ResolvedZone) -> Self {
+        Self {
+            timestamp,
+            area_id: resolved.area_id,
+            area_name: resolved.area_name,
+            area_level: resolved.area_level,
+            inferred_milestone: resolved.inferred_milestone,
+            act: resolved.act,
+            zone_tag: Some(resolved.zone_tag),
+            is_town: resolved.is_town,
+            loading_duration_ms: None,
+        }
+    }
+
+    pub(super) fn label(&self) -> &str {
+        self.area_name.as_deref().unwrap_or(&self.area_id)
+    }
 }
 
 /// Detected PoB2 share code awaiting explicit user confirmation before overwriting `live.toml`.

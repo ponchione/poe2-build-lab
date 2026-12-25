@@ -49,7 +49,8 @@ pub struct CharacterUseReport {
     pub character: CharacterProfile,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct CreateCharacterOptions {
     pub slug: String,
     pub display_name: Option<String>,

@@ -22,7 +22,7 @@ fn resolve_live_milestone_for_action(
     let milestone = profile.current_milestone.clone();
     let res = state.resources();
     let resolved =
-        resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "live", &milestone)?;
+        resolve_ui_milestone_spec(state, &res, &profile, &spec_path, "live", &milestone)?;
     Ok((res, resolved, milestone))
 }
 
@@ -110,7 +110,7 @@ pub(super) fn supports_sync(
         },
         &opts,
     )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
+    .map_err(ApiError::bad_request)
 }
 
 pub(crate) fn sensitivity_sync(
@@ -122,21 +122,15 @@ pub(crate) fn sensitivity_sync(
     let milestone = profile.current_milestone.clone();
     let res = state.resources();
     let mut live =
-        resolve_ui_milestone_spec(&state.paths, &res, &profile, &live_path, "live", &milestone)?;
+        resolve_ui_milestone_spec(state, &res, &profile, &live_path, "live", &milestone)?;
     live.spec.meta.profile = profile.guardrail_profile.clone();
     let plan = match resolve_planned_spec(&state.paths, slug) {
         Ok((_, _, path)) => Some(GearPlan {
             current: resolve_ui_milestone_spec(
-                &state.paths,
-                &res,
-                &profile,
-                &path,
-                "planned",
-                &milestone,
+                state, &res, &profile, &path, "planned", &milestone,
             )?
             .spec,
-            goal: BuildSpec::from_file(&path)
-                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?,
+            goal: BuildSpec::from_file(&path).map_err(ApiError::bad_request)?,
         }),
         Err(ApiError::NotFound(_)) => None,
         Err(err) => return Err(err),
@@ -160,5 +154,5 @@ pub(crate) fn sensitivity_sync(
         },
         &opts,
     )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
+    .map_err(ApiError::bad_request)
 }

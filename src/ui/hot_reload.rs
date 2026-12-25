@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -14,9 +13,9 @@ use crate::ingest::default_game_assets_dir;
 
 use super::api::AppState;
 use super::api::api_pool::{FileSig, file_sig};
+use super::companion_runtime::sleep_interruptible;
 
-const HOT_RELOAD_POLL_MS: u64 = 250;
-const HOT_RELOAD_SLEEP_STEP_MS: u64 = 50;
+const HOT_RELOAD_POLL: Duration = Duration::from_millis(250);
 
 static BOOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -157,31 +156,9 @@ fn diff_snapshots(
     prev: &BTreeMap<String, FileSig>,
     next: &BTreeMap<String, FileSig>,
 ) -> Vec<String> {
-    let mut changed = Vec::new();
-    for (k, v) in next {
-        if prev.get(k) != Some(v) {
-            changed.push(k.clone());
-        }
-    }
-    for k in prev.keys() {
-        if !next.contains_key(k) {
-            changed.push(k.clone());
-        }
-    }
-    changed
-}
-
-fn sleep_interruptible(stop_flag: &std::sync::atomic::AtomicBool, total_ms: u64) -> bool {
-    let mut slept = 0u64;
-    while slept < total_ms {
-        if stop_flag.load(Ordering::Relaxed) {
-            return false;
-        }
-        let step = HOT_RELOAD_SLEEP_STEP_MS.min(total_ms - slept);
-        thread::sleep(Duration::from_millis(step));
-        slept += step;
-    }
-    !stop_flag.load(Ordering::Relaxed)
+    let written = next.iter().filter(|(k, v)| prev.get(*k) != Some(v));
+    let removed = prev.iter().filter(|(k, _)| !next.contains_key(*k));
+    written.chain(removed).map(|(k, _)| k.clone()).collect()
 }
 
 /// Tracks server-initiated `builds/` mutations so the hot-reload file watcher only emits
@@ -238,9 +215,7 @@ impl HotReloadBuildsGate {
 
 impl Drop for InternalBuildWriteGuard {
     fn drop(&mut self) {
-        if let Ok(mut snap) = self.gate.snapshot.lock() {
-            *snap = snapshot_builds(&self.gate.builds_dir);
-        }
+        self.gate.reset_snapshot();
         self.gate.in_flight.fetch_sub(1, Ordering::Release);
     }
 }
@@ -255,71 +230,64 @@ pub(crate) fn start_hot_reload_watcher(state: Arc<AppState>) {
     state.builds_gate.reset_snapshot();
     let mut prev_assets = snapshot_assets_and_profiles(&state);
 
-    let state_bg = Arc::clone(&state);
-    let handle = thread::Builder::new()
-        .name("poe2lab-hot-reload".to_string())
-        .spawn(move || {
-            while sleep_interruptible(&stop_flag, HOT_RELOAD_POLL_MS) {
-                let next_web = snapshot_web(&web_dir);
-                let web_diff = diff_snapshots(&prev_web, &next_web);
-                if !web_diff.is_empty() {
-                    prev_web = next_web;
-                    state_bg.web_cache.clear();
-                    let kind = classify_web_changes(&web_diff);
-                    let rev = state_bg
-                        .companion
-                        .broadcast_hot_reload(kind, None, web_diff.clone());
-                    debug!(target: "poe2lab::hot_reload", kind, rev, ?web_diff, "web change detected");
-                }
-
-                let next_assets = snapshot_assets_and_profiles(&state_bg);
-                let asset_diff = diff_snapshots(&prev_assets, &next_assets);
-                if !asset_diff.is_empty() {
-                    prev_assets = next_assets;
-                    let needs_resource_reload = asset_diff
-                        .iter()
-                        .any(|p| p.starts_with("profiles/") || p == "skilltree/data.json");
-                    if needs_resource_reload
-                        && let Err(err) = state_bg.reload_static_resources()
-                    {
-                        warn!(target: "poe2lab::hot_reload", error = %err, "failed to reload static resources");
-                    }
-                    state_bg.clear_asset_caches();
-                    let rev = state_bg.companion.broadcast_hot_reload(
-                        "assets",
-                        None,
-                        asset_diff.clone(),
-                    );
-                    info!(target: "poe2lab::hot_reload", rev, ?asset_diff, "asset/profile change detected");
-                }
-
-                let build_diff = state_bg.builds_gate.poll_external_diff();
-                if !build_diff.is_empty() {
-                    let mut touched_slugs: BTreeSet<String> = BTreeSet::new();
-                    for rel in &build_diff {
-                        if let Some((slug, _)) = rel.split_once('/') {
-                            touched_slugs.insert(slug.to_string());
-                        }
-                    }
-                    for slug in &touched_slugs {
-                        state_bg.invalidate_overview_cache_slug(slug);
-                    }
-                    let single_slug = (touched_slugs.len() == 1)
-                        .then(|| touched_slugs.iter().next().cloned())
-                        .flatten();
-                    let rev = state_bg.companion.broadcast_hot_reload(
-                        "data",
-                        single_slug.clone(),
-                        build_diff.clone(),
-                    );
-                    debug!(target: "poe2lab::hot_reload", rev, slug = ?single_slug, ?build_diff, "build data change detected");
-                }
+    let companion = Arc::clone(&state.companion);
+    companion.spawn_thread("poe2lab-hot-reload", move || {
+        loop {
+            sleep_interruptible(&stop_flag, HOT_RELOAD_POLL);
+            if stop_flag.load(Ordering::Relaxed) {
+                return;
             }
-        });
+            let next_web = snapshot_web(&web_dir);
+            let web_diff = diff_snapshots(&prev_web, &next_web);
+            if !web_diff.is_empty() {
+                prev_web = next_web;
+                state.web_cache.clear();
+                let kind = classify_web_changes(&web_diff);
+                let rev = state
+                    .companion
+                    .broadcast_hot_reload(kind, None, web_diff.clone());
+                debug!(target: "poe2lab::hot_reload", kind, rev, ?web_diff, "web change detected");
+            }
 
-    if let Ok(h) = handle {
-        state.companion.register_thread(h);
-    }
+            let next_assets = snapshot_assets_and_profiles(&state);
+            let asset_diff = diff_snapshots(&prev_assets, &next_assets);
+            if !asset_diff.is_empty() {
+                prev_assets = next_assets;
+                let needs_resource_reload = asset_diff
+                    .iter()
+                    .any(|p| p.starts_with("profiles/") || p == "skilltree/data.json");
+                if needs_resource_reload && let Err(err) = state.reload_static_resources() {
+                    warn!(target: "poe2lab::hot_reload", error = %err, "failed to reload static resources");
+                }
+                state.clear_asset_caches();
+                let rev = state
+                    .companion
+                    .broadcast_hot_reload("assets", None, asset_diff.clone());
+                info!(target: "poe2lab::hot_reload", rev, ?asset_diff, "asset/profile change detected");
+            }
+
+            let build_diff = state.builds_gate.poll_external_diff();
+            if !build_diff.is_empty() {
+                let touched_slugs: BTreeSet<&str> = build_diff
+                    .iter()
+                    .filter_map(|rel| Some(rel.split_once('/')?.0))
+                    .collect();
+                for slug in &touched_slugs {
+                    state.invalidate_overview_cache_slug(slug);
+                }
+                let single_slug = touched_slugs
+                    .first()
+                    .filter(|_| touched_slugs.len() == 1)
+                    .map(|slug| slug.to_string());
+                let rev = state.companion.broadcast_hot_reload(
+                    "data",
+                    single_slug.clone(),
+                    build_diff.clone(),
+                );
+                debug!(target: "poe2lab::hot_reload", rev, slug = ?single_slug, ?build_diff, "build data change detected");
+            }
+        }
+    });
 }
 
 /// Prewarm passive tree geometry and process-wide read-only SQLite caches on a background thread.
@@ -343,8 +311,8 @@ pub fn prewarm_ui_caches(
                 .get_or_build_encoded(&res.graph, &class_name, asc_opt.as_deref());
     }
     if let Ok(db) = res.db_pool.checkout() {
-        super::skill_roadmap_index::prewarm_gem_meta_index(&db);
-        super::skill_roadmap_options_catalog::prewarm_optional_catalog(&db);
+        super::skill_roadmap_index::load_or_cache_gem_meta_index(&db);
+        super::skill_roadmap_options_catalog::load_or_cache_optional_catalog(&db);
         let _ = super::tree_progression_schedule::load_quest_point_grants(&db);
         let _ = crate::guardrails::db_cache::prewarm_readonly_caches(&db);
     }

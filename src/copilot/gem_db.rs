@@ -42,17 +42,63 @@ pub struct DbGemRecord {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum GemFamilyField {
+pub(crate) enum GemFamilyField {
     Single(String),
     List(Vec<String>),
 }
 
-#[derive(Deserialize)]
-struct DbGemLevel1 {
-    #[serde(rename = "spiritReservationFlat", default)]
+impl GemFamilyField {
+    pub(crate) fn into_name(self) -> Option<String> {
+        let name = match self {
+            Self::Single(name) => name,
+            Self::List(names) => names.into_iter().next()?,
+        };
+        non_empty_trimmed(Some(&name)).map(ToOwned::to_owned)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct DbGemLevel1 {
+    #[serde(rename = "spiritReservationFlat")]
     spirit_reservation_flat: Option<f64>,
-    #[serde(rename = "levelRequirement", default)]
+    #[serde(rename = "levelRequirement")]
     level_requirement: Option<f64>,
+}
+
+impl DbGemLevel1 {
+    pub(crate) fn spirit_cost(&self) -> u32 {
+        rounded_u32(self.spirit_reservation_flat)
+    }
+}
+
+pub(crate) fn rounded_u32(value: Option<f64>) -> u32 {
+    value.map_or(0, |v| v.round().max(0.0) as u32)
+}
+
+pub(crate) fn gem_attr(color: u64) -> String {
+    match color {
+        1 => "str",
+        2 => "dex",
+        3 => "int",
+        _ => "neutral",
+    }
+    .to_string()
+}
+
+pub(crate) fn is_spirit_gem(
+    spirit_cost: u32,
+    is_support: bool,
+    tag_string: Option<&str>,
+    gem_type: Option<&str>,
+) -> bool {
+    let tags = tag_string.unwrap_or("").to_ascii_lowercase();
+    let is_buff = gem_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("buff"));
+    spirit_cost > 0
+        || (!is_support
+            && (tags.contains("persistent")
+                || tags.contains("herald")
+                || (is_buff && tags.contains("aura"))))
 }
 
 #[derive(Default, Deserialize)]
@@ -118,7 +164,7 @@ pub fn lookup_gem_in_db(db: &IndexDb, key: &str) -> Option<DbGemRecord> {
     let mut best: Option<(i32, DbGemRecord)> = None;
     for (id, pob_id, kind, name, raw_json, cov_partial, cov_none) in rows.flatten() {
         let p: DbGemJson = serde_json::from_str(&raw_json).unwrap_or_default();
-        let tier = p.tier.map_or(0, |t| t.round().max(0.0) as u32);
+        let tier = rounded_u32(p.tier);
         let score = if id.eq_ignore_ascii_case(trimmed) || pob_id.eq_ignore_ascii_case(trimmed) {
             40
         } else {
@@ -152,39 +198,8 @@ fn build_db_gem_record(
     cov_none: i64,
 ) -> DbGemRecord {
     let is_support = kind == "support" || p.is_support;
-    let tier = p.tier.map_or(0, |t| t.round().max(0.0) as u32);
-    let attr = match p.color {
-        1 => "str",
-        2 => "dex",
-        3 => "int",
-        _ => "neutral",
-    }
-    .to_string();
-    let spirit_cost = p
-        .level_1
-        .as_ref()
-        .and_then(|l| l.spirit_reservation_flat)
-        .map_or(0, |v| v.round().max(0.0) as u32);
-    let req_level = p
-        .level_1
-        .as_ref()
-        .and_then(|l| l.level_requirement)
-        .map(|v| v.round().max(0.0) as u32)
-        .filter(|&v| v > 0);
-    let tag_str = p.tag_string.as_deref().unwrap_or("").to_ascii_lowercase();
-    let gem_type = p.gem_type.as_deref().unwrap_or("").to_ascii_lowercase();
-    let is_spirit = spirit_cost > 0
-        || (!is_support
-            && (tag_str.contains("persistent")
-                || tag_str.contains("herald")
-                || (gem_type == "buff" && tag_str.contains("aura"))));
-    let gem_family = p
-        .gem_family
-        .and_then(|f| match f {
-            GemFamilyField::Single(s) => Some(s.trim().to_string()),
-            GemFamilyField::List(v) => v.first().map(|s| s.trim().to_string()),
-        })
-        .filter(|s| !s.is_empty());
+    let level_1 = p.level_1.unwrap_or_default();
+    let spirit_cost = level_1.spirit_cost();
 
     DbGemRecord {
         canonical_id,
@@ -192,13 +207,18 @@ fn build_db_gem_record(
         variant_id: p.variant_id,
         name,
         is_support,
-        is_spirit,
+        is_spirit: is_spirit_gem(
+            spirit_cost,
+            is_support,
+            p.tag_string.as_deref(),
+            p.gem_type.as_deref(),
+        ),
         is_lineage: p.is_lineage,
-        tier,
-        attr,
+        tier: rounded_u32(p.tier),
+        attr: gem_attr(p.color),
         spirit_cost,
-        gem_family,
-        req_level,
+        gem_family: p.gem_family.and_then(GemFamilyField::into_name),
+        req_level: Some(rounded_u32(level_1.level_requirement)).filter(|&level| level > 0),
         tags: p.tags,
         skill_types: p.skill_types,
         minion_skill_types: p.minion_skill_types,
@@ -211,7 +231,7 @@ fn build_db_gem_record(
     }
 }
 
-pub(super) fn resolve_gem_cached(
+pub(crate) fn resolve_gem_cached(
     gem: &GemSpec,
     db: &IndexDb,
     cache: &mut HashMap<String, Option<DbGemRecord>>,

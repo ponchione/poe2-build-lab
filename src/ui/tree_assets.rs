@@ -113,11 +113,6 @@ impl TreeVisualCatalog {
         Ok(serde_json::from_slice(bytes)?)
     }
 
-    pub(crate) fn from_data_json_bytes(bytes: &[u8], graph: &PassiveGraph) -> Result<Self> {
-        let raw = Self::parse_raw(bytes)?;
-        Ok(Self::from_raw(&raw, graph))
-    }
-
     pub(crate) fn from_raw(raw: &RawSkilltreeExport, graph: &PassiveGraph) -> Self {
         let mut connections_by_pair: HashMap<(u32, u32), RawEdgeConnection> = HashMap::new();
         let mut node_icons = HashMap::new();

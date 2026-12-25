@@ -12,7 +12,7 @@ use super::api::LoadedGameResources;
 use super::skill_roadmap_acts::build_roadmap_acts;
 use super::skill_roadmap_loadout::build_loadouts;
 use super::skill_roadmap_meta::{
-    GemMeta, LiveSkillIndex, ResolvedGroup, build_live_index, canonical_gem_key, lookup_gem_meta,
+    GemMeta, LiveSkillIndex, ResolvedGroup, build_live_index, canonical_gem_key, linked_supports,
     pick_primary_active_gem, resolve_group,
 };
 use super::skill_roadmap_options::build_optional_acts;
@@ -36,18 +36,8 @@ pub fn build_skill_roadmap_sync(
     mut sup: Option<&mut PobSupervisor>,
 ) -> Result<SkillRoadmapView> {
     let planned_path = char_dir.join("spec.toml");
-    let base_spec = if planned_path.is_file() {
-        BuildSpec::from_file(&planned_path).unwrap_or_else(|_| loaded_spec.clone())
-    } else {
-        loaded_spec.clone()
-    };
-
-    let live_path = char_dir.join("live.toml");
-    let live_spec = live_path
-        .is_file()
-        .then(|| BuildSpec::from_file(&live_path).ok())
-        .flatten();
-    let has_live_spec = live_spec.is_some();
+    let base_spec = BuildSpec::from_file(&planned_path).unwrap_or_else(|_| loaded_spec.clone());
+    let live_spec = BuildSpec::from_file(&char_dir.join("live.toml")).ok();
 
     let base_target = normalize_milestone(&base_spec.meta.milestone, &res.milestones);
     let current_ms = normalize_milestone(effective_milestone, &res.milestones);
@@ -87,23 +77,14 @@ pub fn build_skill_roadmap_sync(
             &mut meta_cache,
         )?;
         prev_supports.clear();
-        for grp in &raw_skills {
-            if !grp.enabled {
-                continue;
-            }
+        for grp in raw_skills.iter().filter(|g| g.enabled) {
             if let Some(active) = pick_primary_active_gem(grp, &db, &mut meta_cache) {
                 let key = canonical_gem_key(active, &db, &mut meta_cache);
-                let sups: Vec<GemSpec> = grp
-                    .gems
-                    .iter()
-                    .filter(|g| {
-                        g.enabled
-                            && !std::ptr::eq(*g, active)
-                            && lookup_gem_meta(g, &db, &mut meta_cache).is_support
-                    })
-                    .cloned()
-                    .collect();
-                prev_supports.insert(key, sups);
+                let supports = linked_supports(grp, active, &db, &mut meta_cache);
+                prev_supports.insert(
+                    key,
+                    supports.into_iter().map(|(_, g, _)| g.clone()).collect(),
+                );
             }
         }
         let resolved: Vec<ResolvedGroup> = raw_skills
@@ -143,7 +124,7 @@ pub fn build_skill_roadmap_sync(
     Ok(SkillRoadmapView {
         current_milestone: current_ms,
         current_level,
-        has_live_spec,
+        has_live_spec: live_spec.is_some(),
         rank_order,
         jeweller_order,
         quality_order,
@@ -205,24 +186,19 @@ fn build_rank_order(
     live_index: Option<&LiveSkillIndex>,
 ) -> Vec<SkillRoadmapRankEntry> {
     let mut seen = BTreeSet::new();
-    let mut ordered: Vec<(u8, usize, SkillRoadmapRankEntry)> = Vec::new();
-    let mut seq = 0usize;
-
-    let mut push_group = |g: &ResolvedGroup, is_final: bool| {
-        if !seen.insert(g.active_key.clone()) {
-            return;
-        }
-        let is_main = g.group_index == Some(main_socket_group);
-        let (tier, park, note) = if is_final {
-            rank_tier_and_note(g, is_main, target_max_gem)
-        } else {
-            (5, true, format!("Park @ L{}", g.active_level))
-        };
-        let live_level = live_index.and_then(|li| li.active_levels.get(&g.active_key).copied());
-        ordered.push((
-            tier,
-            seq,
-            SkillRoadmapRankEntry {
+    let planned = final_groups.iter().map(|g| (g, true));
+    let earlier = stage_groups.iter().flat_map(|(_, _, groups)| groups);
+    let mut ordered: Vec<(u8, SkillRoadmapRankEntry)> = planned
+        .chain(earlier.map(|g| (g, false)))
+        .filter(|(g, _)| seen.insert(&g.active_key))
+        .map(|(g, is_final)| {
+            let is_main = g.group_index == Some(main_socket_group);
+            let (tier, park, note) = if is_final {
+                rank_tier_and_note(g, is_main, target_max_gem)
+            } else {
+                (5, true, format!("Park @ L{}", g.active_level))
+            };
+            let entry = SkillRoadmapRankEntry {
                 name: g.active_name.clone(),
                 gem_id: g.active_key.clone(),
                 attr: g.active_attr.clone(),
@@ -230,24 +206,14 @@ fn build_rank_order(
                 park,
                 note,
                 target_level: g.active_level,
-                live_level,
+                live_level: live_index.and_then(|li| li.active_levels.get(&g.active_key).copied()),
                 group_index: g.group_index,
-            },
-        ));
-        seq += 1;
-    };
-
-    for g in final_groups {
-        push_group(g, true);
-    }
-    for (_, _, groups) in stage_groups {
-        for g in groups {
-            push_group(g, false);
-        }
-    }
-
-    ordered.sort_by_key(|(tier, idx, _)| (*tier, *idx));
-    ordered.into_iter().map(|(_, _, entry)| entry).collect()
+            };
+            (tier, entry)
+        })
+        .collect();
+    ordered.sort_by_key(|(tier, _)| *tier);
+    ordered.into_iter().map(|(_, entry)| entry).collect()
 }
 
 fn build_jeweller_order(
@@ -280,20 +246,15 @@ fn build_quality_order(
         .iter()
         .map(|g| (g.active_key.as_str(), g.active_quality))
         .collect();
-    let mut out = Vec::new();
-    for entry in rank_order {
-        if entry.park {
-            continue;
-        }
-        let q = qual_map.get(entry.gem_id.as_str()).copied().unwrap_or(0);
-        if !has_explicit_q || q > 0 {
-            out.push(entry.name.clone());
-        }
-        if out.len() >= 4 {
-            break;
-        }
-    }
-    out
+    rank_order
+        .iter()
+        .filter(|entry| {
+            let quality = qual_map.get(entry.gem_id.as_str()).copied().unwrap_or(0);
+            !entry.park && (!has_explicit_q || quality > 0)
+        })
+        .take(4)
+        .map(|entry| entry.name.clone())
+        .collect()
 }
 
 #[cfg(test)]

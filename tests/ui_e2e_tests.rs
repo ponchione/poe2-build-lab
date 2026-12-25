@@ -1602,12 +1602,10 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
     let (_dir, paths) = create_temp_workspace();
     let log_path = paths.root.join("app.jsonl");
     let store = Arc::new(LogStore::new("ui", Some(log_path.clone())));
-    let state = Arc::new(
-        AppState::initialize(paths, Duration::from_secs(30), Duration::from_secs(30))
-            .expect("initialize AppState")
-            .with_log_store(store),
-    );
-    let srv = TestUiServer::from_state(state);
+    let mut state = AppState::initialize(paths, Duration::from_secs(30), Duration::from_secs(30))
+        .expect("initialize AppState");
+    state.log_store = store;
+    let srv = TestUiServer::from_state(Arc::new(state));
     let addr = srv.addr;
 
     let missing = http_get(addr, "/api/characters/no-such-char/overview");
@@ -1701,22 +1699,19 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
 #[test]
 fn audit_ui_geometry_base_ascendancy_id_variant_coverage_and_live_save_rejection() {
     let (_tempdir, paths) = create_temp_workspace();
-    let graph = poe2lab::tree::PassiveGraph::load_from_workspace(&paths).expect("load graph");
-    let db = poe2lab::db::IndexDb::open_readonly(&poe2lab::db::default_db_path(&paths))
-        .expect("open db");
-    let data_bytes = fs::read(paths.skilltree_dir().join("data.json")).expect("read data.json");
-    let cache = poe2lab::ui::TreeGeometryCache::load_from_data_json_bytes(&data_bytes, &graph, &db)
-        .expect("load geometry cache");
-    let witch3b = cache
-        .get_or_build(&graph, "Witch", Some("Witch3b"))
+    let res = poe2lab::ui::LoadedGameResources::load(&paths).expect("load game resources");
+    let witch3b = res
+        .geometry_cache
+        .get_or_build(&res.graph, "Witch", Some("Witch3b"))
         .expect("build Witch3b geometry");
     assert_eq!(
         witch3b.base_ascendancy_id.as_deref(),
         Some("Witch3"),
         "Abyssal Lich (Witch3b) must expose base_ascendancy_id=Witch3 for ascendancy zoom"
     );
-    let shadow_geom = cache
-        .get_or_build(&graph, "Shadow", Some("Shadow2"))
+    let shadow_geom = res
+        .geometry_cache
+        .get_or_build(&res.graph, "Shadow", Some("Shadow2"))
         .expect("build Shadow2 geometry");
     let variant_node = shadow_geom
         .nodes

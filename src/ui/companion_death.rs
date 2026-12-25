@@ -10,7 +10,7 @@ use crate::copilot::{
     default_death_log_path, record_death_with_resources,
 };
 
-use super::api::{ApiError, AppState, api_error_message, lock_ready_supervisor, resolve_live_spec};
+use super::api::{ApiError, AppState, lock_ready_supervisor, resolve_live_spec};
 use super::companion::CompanionZone;
 use super::companion_hud::build_death_hud_toast;
 use super::companion_progress::{active_profile_is_bound, report_unmatched_character};
@@ -77,7 +77,7 @@ pub fn auto_log_companion_death(
     let mut sup = lock_ready_supervisor(state)?;
     let _guard = state.builds_gate.begin_internal_write();
     record_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources, true)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
+        .map_err(ApiError::bad_request)
 }
 
 /// Handle a `Client.txt` `PlayerSlain` event: match character, auto-log to `deaths.jsonl`,
@@ -131,7 +131,7 @@ pub fn handle_companion_player_slain(state: &AppState, timestamp: String, charac
             Some(report.entry)
         }
         Err(err) => {
-            let msg = api_error_message(&err);
+            let msg = err.message();
             warn!(slug = %matched.slug, error = %msg, "auto death-log failed");
             state.companion.set_last_error(Some(msg));
             None

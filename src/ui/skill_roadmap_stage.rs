@@ -6,6 +6,7 @@ use serde::Serialize;
 use tracing::warn;
 
 use crate::buildspec::{BuildSpec, GemSpec, SkillGroup};
+use crate::character::validate::non_empty_trimmed;
 use crate::db::{IndexDb, SkillStatSetInfo};
 use crate::guardrails::{
     MilestoneProfile, MilestoneStageContext, derive_milestone_variant, fit_derived_spirit,
@@ -14,7 +15,8 @@ use crate::pob::PobSupervisor;
 
 use super::api::LoadedGameResources;
 use super::skill_roadmap_meta::{
-    GemMeta, canonical_gem_key, lookup_gem_meta, pick_primary_active_gem,
+    GemMeta, canonical_gem_key, group_weapon_sets, linked_supports, lookup_gem_meta,
+    pick_primary_active_gem,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,45 +65,26 @@ pub(crate) fn build_active_groups(
             .as_deref()
             .and_then(|ge| active.stat_set.get(ge).copied())
             .unwrap_or(1);
-        let mut supports = Vec::new();
-        for (gi, gem) in grp.gems.iter().enumerate() {
-            if !gem.enabled || std::ptr::eq(gem, active) {
-                continue;
-            }
-            let gm = lookup_gem_meta(gem, db, cache);
-            if gm.is_support {
-                supports.push(SkillRoadmapActiveSupport {
-                    gem_index: gi + 1,
-                    id: gm.canonical_id,
-                    name: gm.name,
-                    level: gem.level.max(1),
-                    attr: gm.attr,
-                    tier: gm.tier,
-                });
-            }
-        }
-        let mut sets = if grp.sets.is_empty() {
-            vec![1]
-        } else {
-            grp.sets.clone()
-        };
-        sets.sort_unstable();
-        sets.dedup();
-        let label = grp
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| active_meta.name.clone());
+        let supports = linked_supports(grp, active, db, cache)
+            .into_iter()
+            .map(|(gem_idx, gem, meta)| SkillRoadmapActiveSupport {
+                gem_index: gem_idx + 1,
+                id: meta.canonical_id,
+                name: meta.name,
+                level: gem.level.max(1),
+                attr: meta.attr,
+                tier: meta.tier,
+            })
+            .collect();
+        let label = non_empty_trimmed(grp.label.as_deref()).unwrap_or(&active_meta.name);
         out.push(SkillRoadmapActiveGroup {
             group_index: idx + 1,
-            label,
+            label: label.to_string(),
             active_id: active_meta.canonical_id,
             active_name: active_meta.name,
             active_level: active.level.max(1),
             attr: active_meta.attr,
-            sets,
+            sets: group_weapon_sets(grp),
             full_dps: grp.full_dps,
             active_stat_set,
             stat_sets: active_meta.stat_sets,

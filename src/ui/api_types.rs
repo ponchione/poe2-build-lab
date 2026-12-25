@@ -31,23 +31,6 @@ pub struct CharactersListResponse {
     pub characters: Vec<CharacterSummary>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct CreateCharacterRequest {
-    pub slug: String,
-    pub display_name: Option<String>,
-    pub class: Option<String>,
-    pub ascendancy: Option<String>,
-    pub league: Option<String>,
-    pub current_level: Option<u8>,
-    pub current_milestone: Option<String>,
-    pub guardrail_profile: Option<String>,
-    pub from: Option<String>,
-    pub tags: Vec<String>,
-    pub notes: Option<String>,
-    pub activate: bool,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct SetActiveRequest {
     pub slug: String,

@@ -1,8 +1,13 @@
+use std::collections::HashMap;
+
 use tracing::warn;
 
 use crate::buildspec::BuildSpec;
 use crate::character::CharacterProfile;
-use crate::copilot::{QuestTrackerView, lookup_gem_in_db};
+use crate::character::validate::non_empty_trimmed;
+use crate::copilot::QuestTrackerView;
+use crate::copilot::gem_db::resolve_gem_cached;
+use crate::db::IndexDb;
 use crate::pob::OutputScalar;
 
 use super::api::{
@@ -57,54 +62,13 @@ pub(super) fn live_spirit_gap(
             })
         })
         .collect();
-    let mut groups = Vec::new();
-    match res.db_pool.checkout() {
-        Ok(db) => {
-            for (idx, grp) in spec.skills.iter().enumerate() {
-                if !grp.enabled {
-                    continue;
-                }
-                let matched = grp.gems.iter().filter(|g| g.enabled).find_map(|g| {
-                    let key = if !g.id.trim().is_empty() {
-                        g.id.trim()
-                    } else if let Some(sid) = g
-                        .skill_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        sid
-                    } else {
-                        g.name_spec.as_deref().map(str::trim).unwrap_or("")
-                    };
-                    lookup_gem_in_db(&db, key)
-                        .or_else(|| {
-                            g.name_spec
-                                .as_deref()
-                                .and_then(|n| lookup_gem_in_db(&db, n))
-                        })
-                        .filter(|rec| rec.is_spirit && rec.spirit_cost > 0)
-                });
-                if let Some(rec) = matched {
-                    let label = grp
-                        .label
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&rec.name)
-                        .to_string();
-                    groups.push(SpiritGroupCandidate {
-                        group_index: idx + 1,
-                        label,
-                        spirit_cost: rec.spirit_cost,
-                    });
-                }
-            }
-        }
+    let groups = match res.db_pool.checkout() {
+        Ok(db) => spirit_groups(spec, &db),
         Err(err) => {
             warn!(error = %err, "failed to checkout poe2.db for live spirit gap");
+            Vec::new()
         }
-    }
+    };
     Some(LiveSpiritGap {
         spirit,
         reserved,
@@ -112,4 +76,27 @@ pub(super) fn live_spirit_gap(
         quests: quest_candidates,
         groups,
     })
+}
+
+/// The enabled skill groups whose gem reserves Spirit.
+fn spirit_groups(spec: &BuildSpec, db: &IndexDb) -> Vec<SpiritGroupCandidate> {
+    let mut cache = HashMap::new();
+    let mut groups = Vec::new();
+    for (idx, grp) in spec.skills.iter().enumerate().filter(|(_, g)| g.enabled) {
+        let spirit_gem = grp
+            .gems
+            .iter()
+            .filter(|gem| gem.enabled)
+            .filter_map(|gem| resolve_gem_cached(gem, db, &mut cache))
+            .find(|rec| rec.is_spirit && rec.spirit_cost > 0);
+        if let Some(rec) = spirit_gem {
+            let label = non_empty_trimmed(grp.label.as_deref()).unwrap_or(&rec.name);
+            groups.push(SpiritGroupCandidate {
+                group_index: idx + 1,
+                label: label.to_string(),
+                spirit_cost: rec.spirit_cost,
+            });
+        }
+    }
+    groups
 }

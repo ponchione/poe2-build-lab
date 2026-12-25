@@ -1,8 +1,8 @@
 use crate::buildspec::milestone_display_label;
 use crate::character::validate::non_empty_trimmed;
 use crate::copilot::{
-    DEFAULT_HUD_DURATION_MS, DeathLogEntry, FloorRelevance, HudChime, HudToastKind,
-    HudToastMessage, HudTone, ImplicatedFloor, ItemEvalReport, LootEvalRecord, LootEvalVerdict,
+    DeathLogEntry, FloorRelevance, HudChime, HudToastKind, HudToastMessage, HudTone,
+    ImplicatedFloor, ItemEvalReport, LootEvalRecord, LootEvalVerdict,
 };
 
 use super::companion::CompanionZone;
@@ -12,13 +12,10 @@ const ZONE_HUD_DURATION_MS: u32 = 4200;
 const LOOT_HUD_DURATION_MS: u32 = 8000;
 
 fn fmt_signed_pct(val: f64) -> String {
-    if !val.is_finite() {
-        return "—".to_string();
-    }
-    if val >= 0.0 {
-        format!("+{val:.1}%")
+    if val.is_finite() {
+        format!("{val:+.1}%")
     } else {
-        format!("{val:.1}%")
+        "—".to_string()
     }
 }
 
@@ -181,6 +178,11 @@ pub fn build_death_hud_toast(
     zone: Option<&CompanionZone>,
     entry: Option<&DeathLogEntry>,
 ) -> HudToastMessage {
+    let title = if entry.is_some() {
+        "Death Logged"
+    } else {
+        "Player Slain"
+    };
     let area = format_companion_death_source(zone, character_name);
     let mut metrics = Vec::new();
     let mut warnings = Vec::new();
@@ -217,18 +219,11 @@ pub fn build_death_hud_toast(
     }
 
     HudToastMessage {
-        kind: HudToastKind::Death,
-        tone: HudTone::Bad,
-        title: if entry.is_some() {
-            "Death Logged".to_string()
-        } else {
-            "Player Slain".to_string()
-        },
         subtitle: Some(area),
         metrics,
         warnings,
-        duration_ms: DEFAULT_HUD_DURATION_MS,
         chime: Some(HudChime::Warning),
+        ..HudToastMessage::new(HudToastKind::Death, HudTone::Bad, title)
     }
 }
 
@@ -290,9 +285,7 @@ pub fn build_zone_hud_toast(
     if !milestone_changed && !level_advanced && !notable && !allow_same_area_refresh {
         return None;
     }
-    let title = non_empty_trimmed(zone.area_name.as_deref())
-        .unwrap_or(zone.area_id.as_str())
-        .to_string();
+    let title = non_empty_trimmed(zone.area_name.as_deref()).unwrap_or(&zone.area_id);
     let ms_label = milestone_display_label(milestone);
     let subtitle = if milestone_changed {
         format!("Area Lv {} · Entered {ms_label}", zone.area_level)
@@ -300,14 +293,10 @@ pub fn build_zone_hud_toast(
         format!("Area Lv {} · {ms_label}", zone.area_level)
     };
     Some(HudToastMessage {
-        kind: HudToastKind::ZoneQuest,
-        tone: HudTone::Info,
-        title,
         subtitle: Some(subtitle),
-        metrics: Vec::new(),
-        warnings: Vec::new(),
         duration_ms: ZONE_HUD_DURATION_MS,
         chime: milestone_changed.then_some(HudChime::Quest),
+        ..HudToastMessage::new(HudToastKind::ZoneQuest, HudTone::Info, title)
     })
 }
 

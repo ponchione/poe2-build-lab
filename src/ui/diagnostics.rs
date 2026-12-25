@@ -25,13 +25,6 @@ pub(crate) fn default_ui_log_store() -> Arc<LogStore> {
     global_store().unwrap_or_else(|| Arc::new(LogStore::new("ui", None)))
 }
 
-impl AppState {
-    pub fn with_log_store(mut self, store: Arc<LogStore>) -> Self {
-        self.log_store = store;
-        self
-    }
-}
-
 const SLOW_HTTP_WARN_MS: u64 = 1_500;
 const MAX_CLIENT_EVENTS_PER_BATCH: usize = 50;
 const MAX_CLIENT_TEXT_LEN: usize = 2_000;

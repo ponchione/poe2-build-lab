@@ -178,21 +178,14 @@ pub async fn spawn_ui_server(state: Arc<AppState>, port: u16) -> Result<UiServer
         .context("failed to read bound socket address")?;
 
     let companion = Arc::clone(&state.companion);
-    let mut shutdown_rx = companion.subscribe_shutdown();
+    let mut shutdown = companion.subscribe_shutdown();
     start_hot_reload_watcher(Arc::clone(&state));
     let app = build_ui_router(state, web_dir);
 
     let task = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                if *shutdown_rx.borrow() {
-                    return;
-                }
-                while shutdown_rx.changed().await.is_ok() {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
+                let _ = shutdown.wait_for(|stop| *stop).await;
             })
             .await
             .context("axum UI server exited with error")?;
