@@ -15,6 +15,25 @@ export function drawCircularClippedSprite(ctx, sprite, cx, cy, radius) {
   ctx.restore();
 }
 
+/** Draws a round icon from the pre-masked atlas when it is built, else clips the raw sprite. */
+export function drawRoundIcon(ctx, maskedAtlas, sprite, cx, cy, radius) {
+  if (maskedAtlas) {
+    ctx.drawImage(maskedAtlas, sprite.x, sprite.y, sprite.w, sprite.h, cx - radius, cy - radius, radius * 2, radius * 2);
+  } else {
+    drawCircularClippedSprite(ctx, sprite, cx, cy, radius);
+  }
+}
+
+export function drawClassStartCrest(ctx, sx, sy, frameR, color) {
+  ctx.beginPath();
+  ctx.arc(sx, sy, frameR * 0.82, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(226, 188, 103, 0.14)';
+  ctx.fill();
+  ctx.lineWidth = Math.max(1.8, frameR * 0.14);
+  ctx.strokeStyle = color;
+  ctx.stroke();
+}
+
 export function strokeCircleRing(ctx, sx, sy, radius, color, lineWidth) {
   ctx.beginPath();
   ctx.arc(sx, sy, radius, 0, Math.PI * 2);
@@ -142,9 +161,6 @@ export function strokePreparedEdgeList(ctx, list, camX, camY, scale, halfW, half
 }
 
 export function drawBatchedSpritePass(ctx, batch, spriteStore) {
-  if (!batch || batch.length === 0) return;
-  const maskedDisabled = spriteStore.getMaskedAtlas('skills-disabled');
-  const maskedActive = spriteStore.getMaskedAtlas('skills');
   let curAlpha = 1;
   const setAlpha = (a) => {
     if (curAlpha !== a) {
@@ -153,19 +169,14 @@ export function drawBatchedSpritePass(ctx, batch, spriteStore) {
     }
   };
 
-  for (let pass = 0; pass < 2; pass += 1) {
-    const targetAtlas = pass === 0 ? 'skills-disabled' : 'skills';
-    const masked = pass === 0 ? maskedDisabled : maskedActive;
+  for (const targetAtlas of ['skills-disabled', 'skills']) {
+    const masked = spriteStore.getMaskedAtlas(targetAtlas);
     for (let i = 0; i < batch.length; i += 1) {
       const item = batch[i];
       const sp = item.iconSprite;
       if (!sp || item.iconR <= 0 || sp.atlasName !== targetAtlas) continue;
       setAlpha(item.dimmed ? 0.42 : 1);
-      if (masked) {
-        ctx.drawImage(masked, sp.x, sp.y, sp.w, sp.h, item.sx - item.iconR, item.sy - item.iconR, item.iconR * 2, item.iconR * 2);
-      } else {
-        drawCircularClippedSprite(ctx, sp, item.sx, item.sy, item.iconR);
-      }
+      drawRoundIcon(ctx, masked, sp, item.sx, item.sy, item.iconR);
     }
   }
 

@@ -1,6 +1,6 @@
 const FLASK_OR_CHARM_SLOT_RE = /^(Flask|Charm) \d$/;
 
-export function describeLiveUptime({ slot, item, overview } = {}) {
+function describeLiveUptime({ slot, item, overview } = {}) {
   if (!item || !FLASK_OR_CHARM_SLOT_RE.test(String(slot || ''))) {
     return null;
   }
@@ -22,8 +22,7 @@ export function describeLiveUptime({ slot, item, overview } = {}) {
   return { state, pct, minPct, profile };
 }
 
-export function formatLiveUptimeStatus(desc) {
-  if (!desc) return '';
+function formatLiveUptimeStatus(desc) {
   if (desc.state === 'off') {
     return 'Off on the live sheet: its effect is not counted.';
   }
@@ -36,8 +35,7 @@ export function formatLiveUptimeStatus(desc) {
   return 'On: backed by an uptime claim in live.toml.';
 }
 
-export function formatLiveUptimeHelp(desc) {
-  if (!desc) return '';
+function formatLiveUptimeHelp(desc) {
   const minText = desc.minPct != null ? `${desc.minPct}%` : 'the minimum';
   const profileText = desc.profile ? ` (${desc.profile} profile)` : '';
   return `Count it only if it runs at least ${minText} of fight time${profileText}. A claimed life or mana flask also counts as sustain in the resource checks.`;

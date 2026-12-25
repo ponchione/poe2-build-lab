@@ -82,15 +82,12 @@ export function createApiClient({
   bootstrap = null,
   fetchFn = globalThis.fetch?.bind(globalThis),
 } = {}) {
-  const requestJson = (url, options = {}) => fetchJson(fetchFn, url, options);
-
-  function requireWritable(actionName) {
-    if (mode === 'offline') {
-      throw new ApiError(`${actionName} is disabled in Offline Snapshot mode.`, {
-        status: 403,
-        code: 'OFFLINE_READ_ONLY',
-      });
+  /** `writes` names a request that changes or computes server state, which an offline snapshot refuses. */
+  async function requestJson(url, { writes = '', ...options }) {
+    if (writes && mode === 'offline') {
+      throw new ApiError(`${writes} is disabled in Offline Snapshot mode.`, { status: 403, code: 'OFFLINE_READ_ONLY' });
     }
+    return fetchJson(fetchFn, url, options);
   }
 
   return {
@@ -123,21 +120,15 @@ export function createApiClient({
     },
 
     async createCharacter(body) {
-      requireWritable('Creating a character');
-      return requestJson('/api/characters', { method: 'POST', body });
+      return requestJson('/api/characters', { method: 'POST', body, writes: 'Creating a character' });
     },
 
     async setActiveCharacter(slug) {
-      requireWritable('Switching active character');
-      return requestJson('/api/characters/active', { method: 'POST', body: { slug } });
+      return requestJson('/api/characters/active', { method: 'POST', body: { slug }, writes: 'Switching active character' });
     },
 
     async patchCharacter(slug, patch) {
-      requireWritable('Updating character metadata');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}`, {
-        method: 'PATCH',
-        body: patch,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}`, { method: 'PATCH', body: patch, writes: 'Updating character metadata' });
     },
 
     async getTreeGeometry(className, ascendancy = '') {
@@ -172,115 +163,59 @@ export function createApiClient({
     },
 
     async initLiveSpec(slug, body = {}) {
-      requireWritable('Initializing live character state');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/init`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/init`, { method: 'POST', body, writes: 'Initializing live character state' });
     },
 
     async equipLiveItem(slug, body = {}) {
-      requireWritable('Equipping item to live character');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/equip`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/equip`, { method: 'POST', body, writes: 'Equipping item to live character' });
     },
 
     async setLiveUptime(slug, body = {}) {
-      requireWritable('Setting flask or charm uptime');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/uptime`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/uptime`, { method: 'POST', body, writes: 'Setting flask or charm uptime' });
     },
 
     async saveLiveTree(slug, body = {}) {
-      requireWritable('Updating live passive tree');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/tree`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/tree`, { method: 'POST', body, writes: 'Updating live passive tree' });
     },
 
     async confirmLiveAttributes(slug, body = {}) {
-      requireWritable('Confirming live attribute picks');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/attributes`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/attributes`, { method: 'POST', body, writes: 'Confirming live attribute picks' });
     },
 
     async resyncLiveTree(slug, body = {}) {
-      requireWritable('Resyncing live passive tree');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/tree-resync`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/tree-resync`, { method: 'POST', body, writes: 'Resyncing live passive tree' });
     },
 
     async updateLiveSkills(slug, body = {}) {
-      requireWritable('Updating live skill gems');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/skills`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/skills`, { method: 'POST', body, writes: 'Updating live skill gems' });
     },
 
     async evalItem(slug, body) {
-      requireWritable('Item evaluation');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/item-eval`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/item-eval`, { method: 'POST', body, writes: 'Item evaluation' });
     },
 
     async inspectClipboard(slug, body) {
-      requireWritable('Clipboard inspection');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/clipboard-inspect`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/clipboard-inspect`, { method: 'POST', body, writes: 'Clipboard inspection' });
     },
 
     async rankSupports(slug, body = {}) {
-      requireWritable('Support ranking');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/supports`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/supports`, { method: 'POST', body, writes: 'Support ranking' });
     },
 
     async runSensitivity(slug, body = {}) {
-      requireWritable('Affix sensitivity probes');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/sensitivity`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/sensitivity`, { method: 'POST', body, writes: 'Affix sensitivity probes' });
     },
 
     async exportBuild(slug, body = {}) {
-      requireWritable('Exporting .build / PoB2 code');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/export`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/export`, { method: 'POST', body, writes: 'Exporting .build / PoB2 code' });
     },
 
     async exportFilter(slug, body = {}) {
-      requireWritable('Exporting build loot filter');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/export-filter`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/export-filter`, { method: 'POST', body, writes: 'Exporting build loot filter' });
     },
 
     async updateCharacterQuest(slug, body = {}) {
-      requireWritable('Updating campaign quest reward');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/quests`, {
-        method: 'POST',
-        body,
-      });
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/quests`, { method: 'POST', body, writes: 'Updating campaign quest reward' });
     },
   };
 }

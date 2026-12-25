@@ -38,113 +38,144 @@ function renderFindingsList(findings, heading = '') {
   return `${heading ? `<h3 class="subhead">${escapeHtml(heading)}</h3>` : ''}<ul class="findings-list">${items}</ul>`;
 }
 
+function renderCoverageIssues(label, issues, nameOf) {
+  if (!issues?.length) return '';
+  return `<h3 class="subhead">${label} Coverage Issues (${issues.length})</h3><ul class="compact-list">${issues.map((x) => `<li>${escapeHtml(nameOf(x))}: ${escapeHtml(formatCoverageIssues(x))}</li>`).join('')}</ul>`;
+}
+
+function renderKvGrid(pairs) {
+  return `<div class="kv-grid mono">${pairs.map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join('')}</div>`;
+}
+
+function renderCheckChips(chips) {
+  return `<div class="ailment-grid">${chips.map(({ ok, name, note }) => `<div class="ailment-chip ${ok ? 'ok' : 'fail'}"><strong>${escapeHtml(name)}</strong><span>${escapeHtml(note)}</span></div>`).join('')}</div>`;
+}
+
+const AUDIT_PASSES = [
+  {
+    num: 1,
+    title: 'Pass 1 · Model Coverage',
+    field: 'pass1_coverage',
+    summary: (p) => `${formatCountLabel(p.total_passives, 'passive')} · ${formatCountLabel(p.total_items, 'item')} · ${formatCountLabel(p.total_gems, 'gem')}`,
+    badge: (p) => (p.engine_unverified ? '<span class="badge badge-bad">UNVERIFIED</span>' : ''),
+    details: (p) => [
+      p.core_mechanics?.length ? renderCheckChips(p.core_mechanics.map((m) => ({ ok: m.verified, name: m.name || m.id, note: m.status || (m.verified ? 'Verified' : 'Unverified') }))) : '',
+      renderCoverageIssues('Passive', p.passive_issues, (x) => x.name || `#${x.node_id}`) || '<div class="panel-muted">All allocated passives parsed cleanly.</div>',
+      renderCoverageIssues('Item', p.item_issues, (x) => x.slot || x.name),
+      renderCoverageIssues('Gem', p.gem_issues, (x) => x.name),
+    ],
+  },
+  {
+    num: 2,
+    title: 'Pass 2 · Honest Config & Uptime',
+    field: 'pass2_config',
+    summary: (p) => `${formatCountLabel((p.claims || []).length, 'claim')} · min ${(p.headline_min_uptime * 100).toFixed(0)}%`,
+    badge: (p) => (p.has_burst_separation ? '<span class="badge badge-warn">Burst Split</span>' : ''),
+    details: (p) => [
+      p.unclaimed_config_keys?.length ? `<div class="alert alert-bad">Unclaimed config vars: <code>${p.unclaimed_config_keys.map(escapeHtml).join(', ')}</code></div>` : '',
+      (p.claims || []).length
+        ? `<table class="mini-table"><thead><tr><th scope="col">Var</th><th scope="col">Source</th><th scope="col">Uptime</th><th scope="col">Scope</th></tr></thead><tbody>${p.claims.map((c) => `<tr><td><code>${escapeHtml(c.var)}</code></td><td>${escapeHtml(c.source_kind)}: ${escapeHtml(c.source_id)}</td><td class="mono">${(c.uptime * 100).toFixed(0)}%</td><td><span class="badge badge-${c.included_in_headline ? 'good' : 'warn'}">${c.included_in_headline ? 'Headline' : 'Burst Only'}</span></td></tr>`).join('')}</tbody></table>`
+        : '<div class="panel-muted">Baseline config only (no conditional uptime claims).</div>',
+      p.conditional_reviews?.length ? `<h3 class="subhead">Conditional Reviews (${p.conditional_reviews.length})</h3><ul class="compact-list">${p.conditional_reviews.map((r) => `<li><strong>${escapeHtml(r.entity_name || r.entity_id || 'Entity')}</strong>: ${escapeHtml((r.matched_lines || []).join('; '))}</li>`).join('')}</ul>` : '',
+    ],
+  },
+  {
+    num: 3,
+    title: 'Pass 3 · Starter-Gear Gate',
+    field: 'pass3_starter_gear',
+    summary: (p) => `iLvl ${p.item_level} · ${formatCountLabel(p.affix_count, 'affix', 'affixes')} · ${p.kept_build_enabler || 'Rare only'}`,
+    details: (p) => [
+      p.metrics
+        ? renderKvGrid([
+            ['Starter DPS', formatCompactNumber(p.metrics.full_dps)],
+            ['Starter EHP', formatCompactNumber(p.metrics.total_ehp)],
+            ['Starter Phys Max', formatInteger(p.metrics.phys_max_hit)],
+            ['Starter Chaos Max', isInfiniteValue(p.metrics.chaos_max_hit) ? 'IMMUNE (CI)' : formatInteger(p.metrics.chaos_max_hit)],
+          ])
+        : '',
+      `<div class="panel-muted">Generated ${formatCountLabel((p.generated_items || []).length, 'deterministic milestone gear slot')} (${formatCountLabel(p.build_enablers_declared, 'build-enabler unique')} declared).</div>`,
+    ],
+  },
+  {
+    num: 4,
+    title: 'Pass 4 · Survivability & Ailments',
+    field: 'pass4_survivability',
+    summary: (p) => {
+      const answers = p.ailment_answers || [];
+      return `Recovery ${p.recovery?.recovery_pct_of_pool?.toFixed(1) || '—'}%/s · ${answers.filter((a) => a.answered).length}/${answers.length} ${answers.length === 1 ? 'ailment' : 'ailments'}`;
+    },
+    badge: (p) => (p.chaos_inoculation ? '<span class="badge badge-good">CI</span>' : ''),
+    details: ({ recovery, ailment_answers: answers }) => {
+      const perSecond = (...rates) => `${formatCompactNumber(rates.reduce((sum, rate) => sum + (rate || 0), 0))}/s`;
+      return [
+        renderKvGrid([
+          [`Life Regen${recovery?.life_recharge > 0 ? '/Rec' : ''}`, perSecond(recovery?.life_regen_recovery, recovery?.life_recharge)],
+          ['ES Regen/Rec', perSecond(recovery?.es_regen_recovery, recovery?.es_recharge)],
+          ['Leech (L/ES)', perSecond(recovery?.life_leech_rate, recovery?.es_leech_rate)],
+          ['Net Pool %/s', `${(recovery?.recovery_pct_of_pool || 0).toFixed(1)}%`],
+        ]),
+        answers?.length ? renderCheckChips(answers.map((a) => ({ ok: a.answered, name: a.ailment, note: a.answered ? a.source || 'Covered' : 'Missing answer' }))) : '',
+      ];
+    },
+  },
+  {
+    num: 5,
+    title: 'Pass 5 · Weapon-Set Swap & Resources',
+    field: 'pass5_resources',
+    summary: (p) => `WS ${(p.weapon_sets_checked || [1]).join('+')} · Max swap drop ${(p.max_ehp_swap_drop_pct || 0).toFixed(1)}%`,
+    details: (p) => (p.weapon_sets || []).map((ws) => {
+      const costsLife = ws.life_per_second_cost > 0;
+      const grid = renderKvGrid([
+        ['Spirit Free', `${formatInteger(ws.spirit_unreserved)} / ${formatInteger(ws.spirit)}`],
+        ['Mana Free', formatInteger(ws.mana_unreserved)],
+        [`Mana/s${costsLife ? ' · Life/s' : ''}`, `${ws.mana_per_second_cost?.toFixed(1)} vs ${ws.mana_regen_recovery?.toFixed(1)}${costsLife ? ` · ${ws.life_per_second_cost.toFixed(1)}L` : ''}`],
+        ['Swap EHP · Attrs', `${formatCompactNumber(ws.total_ehp)} · ${ws.attributes_met === false ? 'DEFICIT' : 'OK'}`],
+      ]);
+      return `<div class="ws-row"><div class="ws-row-head"><strong>Weapon Set ${ws.weapon_set}</strong><span class="badge badge-${ws.passed ? 'good' : 'bad'}">${ws.passed ? 'OK' : 'ISSUE'}</span></div>${grid}</div>`;
+    }),
+  },
+  {
+    num: 6,
+    title: 'Pass 6 · Playability & Clunk Budget',
+    field: 'pass6_playability',
+    summary: (p) => `${p.clear_buttons}/${p.max_clear_buttons} clear · ${p.active_combat_buttons}/${p.max_active_combat_buttons} active`,
+    details: (p) => [`<ul class="compact-list">${(p.skills || []).map((s) => `<li><strong>${escapeHtml(s.label)}</strong> <span class="badge badge-neutral">${escapeHtml(formatSkillRole(s.declared_role || s.classification))}</span>${s.is_persistent_gem ? ' <em>(Persistent)</em>' : ''}</li>`).join('')}</ul>`],
+  },
+];
+
+const PASS_STATUS = {
+  passed: { tone: 'good', glyph: '✓', statusText: 'PASS' },
+  failed: { tone: 'bad', glyph: '✕', statusText: 'FAIL' },
+  blocked: { tone: 'warn', glyph: '–', statusText: 'BLOCKED' },
+  missing: { tone: 'neutral', glyph: '·', statusText: 'N/A' },
+};
+
 function buildAuditPassEntries(audit, treeLegalityFailed) {
-  const p1 = audit.pass1_coverage;
-  const p2 = audit.pass2_config;
-  const p3 = audit.pass3_starter_gear;
-  const p4 = audit.pass4_survivability;
-  const p5 = audit.pass5_resources;
-  const p6 = audit.pass6_playability;
-
-  const rawDefs = [
-    {
-      num: 1,
-      title: 'Pass 1 · Model Coverage',
-      data: p1,
-      summary: p1 ? `${formatCountLabel(p1.total_passives, 'passive')} · ${formatCountLabel(p1.total_items, 'item')} · ${formatCountLabel(p1.total_gems, 'gem')}` : '',
-      extraBadge: p1?.engine_unverified ? `<span class="badge badge-bad">UNVERIFIED</span>` : '',
-      detailsHtml: p1
-        ? `${p1.core_mechanics?.length ? `<div class="ailment-grid">${p1.core_mechanics.map((m) => `<div class="ailment-chip ${m.verified ? 'ok' : 'fail'}"><strong>${escapeHtml(m.name || m.id)}</strong><span>${escapeHtml(m.status || (m.verified ? 'Verified' : 'Unverified'))}</span></div>`).join('')}</div>` : ''}${p1.passive_issues?.length ? `<h3 class="subhead">Passive Coverage Issues (${p1.passive_issues.length})</h3><ul class="compact-list">${p1.passive_issues.map((x) => `<li>${escapeHtml(x.name || `#${x.node_id}`)}: ${escapeHtml(formatCoverageIssues(x))}</li>`).join('')}</ul>` : '<div class="panel-muted">All allocated passives parsed cleanly.</div>'}${p1.item_issues?.length ? `<h3 class="subhead">Item Coverage Issues (${p1.item_issues.length})</h3><ul class="compact-list">${p1.item_issues.map((x) => `<li>${escapeHtml(x.slot || x.name)}: ${escapeHtml(formatCoverageIssues(x))}</li>`).join('')}</ul>` : ''}${p1.gem_issues?.length ? `<h3 class="subhead">Gem Coverage Issues (${p1.gem_issues.length})</h3><ul class="compact-list">${p1.gem_issues.map((x) => `<li>${escapeHtml(x.name)}: ${escapeHtml(formatCoverageIssues(x))}</li>`).join('')}</ul>` : ''}`
-        : '',
-    },
-    {
-      num: 2,
-      title: 'Pass 2 · Honest Config & Uptime',
-      data: p2,
-      summary: p2 ? `${formatCountLabel((p2.claims || []).length, 'claim')} · min ${(p2.headline_min_uptime * 100).toFixed(0)}%` : '',
-      extraBadge: p2?.has_burst_separation ? `<span class="badge badge-warn">Burst Split</span>` : '',
-      detailsHtml: p2
-        ? `${p2.unclaimed_config_keys?.length ? `<div class="alert alert-bad">Unclaimed config vars: <code>${p2.unclaimed_config_keys.map(escapeHtml).join(', ')}</code></div>` : ''}${(p2.claims || []).length ? `<table class="mini-table"><thead><tr><th scope="col">Var</th><th scope="col">Source</th><th scope="col">Uptime</th><th scope="col">Scope</th></tr></thead><tbody>${p2.claims.map((c) => `<tr><td><code>${escapeHtml(c.var)}</code></td><td>${escapeHtml(c.source_kind)}: ${escapeHtml(c.source_id)}</td><td class="mono">${(c.uptime * 100).toFixed(0)}%</td><td><span class="badge badge-${c.included_in_headline ? 'good' : 'warn'}">${c.included_in_headline ? 'Headline' : 'Burst Only'}</span></td></tr>`).join('')}</tbody></table>` : '<div class="panel-muted">Baseline config only (no conditional uptime claims).</div>'}${p2.conditional_reviews?.length ? `<h3 class="subhead">Conditional Reviews (${p2.conditional_reviews.length})</h3><ul class="compact-list">${p2.conditional_reviews.map((r) => `<li><strong>${escapeHtml(r.entity_name || r.entity_id || 'Entity')}</strong>: ${escapeHtml((r.matched_lines || []).join('; '))}</li>`).join('')}</ul>` : ''}`
-        : '',
-    },
-    {
-      num: 3,
-      title: 'Pass 3 · Starter-Gear Gate',
-      data: p3,
-      summary: p3 ? `iLvl ${p3.item_level} · ${formatCountLabel(p3.affix_count, 'affix', 'affixes')} · ${p3.kept_build_enabler || 'Rare only'}` : '',
-      extraBadge: '',
-      detailsHtml: p3
-        ? `${p3.metrics ? `<div class="kv-grid mono"><div><span>Starter DPS</span><strong>${formatCompactNumber(p3.metrics.full_dps)}</strong></div><div><span>Starter EHP</span><strong>${formatCompactNumber(p3.metrics.total_ehp)}</strong></div><div><span>Starter Phys Max</span><strong>${formatInteger(p3.metrics.phys_max_hit)}</strong></div><div><span>Starter Chaos Max</span><strong>${isInfiniteValue(p3.metrics.chaos_max_hit) ? 'IMMUNE (CI)' : formatInteger(p3.metrics.chaos_max_hit)}</strong></div></div>` : ''}<div class="panel-muted">Generated ${formatCountLabel((p3.generated_items || []).length, 'deterministic milestone gear slot')} (${formatCountLabel(p3.build_enablers_declared, 'build-enabler unique')} declared).</div>`
-        : '',
-    },
-    {
-      num: 4,
-      title: 'Pass 4 · Survivability & Ailments',
-      data: p4,
-      summary: p4 ? `Recovery ${p4.recovery?.recovery_pct_of_pool?.toFixed(1) || '—'}%/s · ${(p4.ailment_answers || []).filter((a) => a.answered).length}/${(p4.ailment_answers || []).length} ${(p4.ailment_answers || []).length === 1 ? 'ailment' : 'ailments'}` : '',
-      extraBadge: p4?.chaos_inoculation ? `<span class="badge badge-good">CI</span>` : '',
-      detailsHtml: p4
-        ? `<div class="kv-grid mono"><div><span>Life Regen${p4.recovery?.life_recharge > 0 ? '/Rec' : ''}</span><strong>${formatCompactNumber((p4.recovery?.life_regen_recovery || 0) + (p4.recovery?.life_recharge || 0))}/s</strong></div><div><span>ES Regen/Rec</span><strong>${formatCompactNumber((p4.recovery?.es_regen_recovery || 0) + (p4.recovery?.es_recharge || 0))}/s</strong></div><div><span>Leech (L/ES)</span><strong>${formatCompactNumber((p4.recovery?.life_leech_rate || 0) + (p4.recovery?.es_leech_rate || 0))}/s</strong></div><div><span>Net Pool %/s</span><strong>${(p4.recovery?.recovery_pct_of_pool || 0).toFixed(1)}%</strong></div></div>${(p4.ailment_answers || []).length ? `<div class="ailment-grid">${p4.ailment_answers.map((a) => `<div class="ailment-chip ${a.answered ? 'ok' : 'fail'}"><strong>${escapeHtml(a.ailment)}</strong><span>${a.answered ? escapeHtml(a.source || 'Covered') : 'Missing answer'}</span></div>`).join('')}</div>` : ''}`
-        : '',
-    },
-    {
-      num: 5,
-      title: 'Pass 5 · Weapon-Set Swap & Resources',
-      data: p5,
-      summary: p5 ? `WS ${(p5.weapon_sets_checked || [1]).join('+')} · Max swap drop ${(p5.max_ehp_swap_drop_pct || 0).toFixed(1)}%` : '',
-      extraBadge: '',
-      detailsHtml: p5
-        ? (p5.weapon_sets || [])
-            .map(
-              (ws) => `<div class="ws-row"><div class="ws-row-head"><strong>Weapon Set ${ws.weapon_set}</strong><span class="badge badge-${ws.passed ? 'good' : 'bad'}">${ws.passed ? 'OK' : 'ISSUE'}</span></div><div class="kv-grid mono"><div><span>Spirit Free</span><strong>${formatInteger(ws.spirit_unreserved)} / ${formatInteger(ws.spirit)}</strong></div><div><span>Mana Free</span><strong>${formatInteger(ws.mana_unreserved)}</strong></div><div><span>Mana/s${ws.life_per_second_cost > 0 ? ' · Life/s' : ''}</span><strong>${ws.mana_per_second_cost?.toFixed(1)} vs ${ws.mana_regen_recovery?.toFixed(1)}${ws.life_per_second_cost > 0 ? ` · ${ws.life_per_second_cost.toFixed(1)}L` : ''}</strong></div><div><span>Swap EHP · Attrs</span><strong>${formatCompactNumber(ws.total_ehp)} · ${ws.attributes_met === false ? 'DEFICIT' : 'OK'}</strong></div></div></div>`
-            )
-            .join('')
-        : '',
-    },
-    {
-      num: 6,
-      title: 'Pass 6 · Playability & Clunk Budget',
-      data: p6,
-      summary: p6 ? `${p6.clear_buttons}/${p6.max_clear_buttons} clear · ${p6.active_combat_buttons}/${p6.max_active_combat_buttons} active` : '',
-      extraBadge: '',
-      detailsHtml: p6
-        ? `<ul class="compact-list">${(p6.skills || []).map((s) => `<li><strong>${escapeHtml(s.label)}</strong> <span class="badge badge-neutral">${escapeHtml(formatSkillRole(s.declared_role || s.classification))}</span>${s.is_persistent_gem ? ' <em>(Persistent)</em>' : ''}</li>`).join('')}</ul>`
-        : '',
-    },
-  ];
-
   const findings = audit.findings || [];
-  return rawDefs.map((def) => {
-    const blocked = treeLegalityFailed || !def.data;
-    const passed = def.data ? Boolean(def.data.passed) : null;
-    const tone = blocked ? (treeLegalityFailed ? 'warn' : 'neutral') : passed ? 'good' : 'bad';
-    const glyph = blocked ? (treeLegalityFailed ? '–' : '·') : passed ? '✓' : '✕';
-    const statusText = blocked ? (treeLegalityFailed ? 'BLOCKED' : 'N/A') : passed ? 'PASS' : 'FAIL';
+  return AUDIT_PASSES.map(({ num, title, field, summary, badge, details }) => {
+    const data = audit[field];
+    const passed = data ? Boolean(data.passed) : null;
+    const status = treeLegalityFailed ? 'blocked' : !data ? 'missing' : passed ? 'passed' : 'failed';
     return {
-      ...def,
-      key: `p${def.num}`,
-      shortCode: `P${def.num}`,
-      blocked,
+      num,
+      title,
+      summary: data ? summary(data) : '',
+      extraBadge: data && badge ? badge(data) : '',
+      detailsHtml: data ? details(data).join('') : '',
+      key: `p${num}`,
+      shortCode: `P${num}`,
+      blocked: treeLegalityFailed || !data,
       passed,
-      tone,
-      glyph,
-      statusText,
-      findings: findings.filter((f) => Number(f.pass) === def.num),
+      ...PASS_STATUS[status],
+      findings: findings.filter((f) => Number(f.pass) === num),
     };
   });
 }
 
 function isTreeLegalityFailed(audit) {
-  const ranAnyPass = Boolean(
-    audit.pass1_coverage ||
-      audit.pass2_config ||
-      audit.pass3_starter_gear ||
-      audit.pass4_survivability ||
-      audit.pass5_resources ||
-      audit.pass6_playability
-  );
+  const ranAnyPass = AUDIT_PASSES.some(({ field }) => audit[field]);
   const hasPass0Findings = (audit.findings || []).some((f) => Number(f.pass) === 0);
-  return Boolean((audit.tree_legality && audit.tree_legality.legal === false) || (!ranAnyPass && hasPass0Findings));
+  return audit.tree_legality?.legal === false || (!ranAnyPass && hasPass0Findings);
 }
 
 function renderTreeLegalityBannerHtml(audit) {
@@ -264,17 +295,12 @@ export function renderAuditCard(audit, instanceId, activePassKey, open) {
   const evaluatedCount = entries.filter((e) => !e.blocked).length || 6;
   const passedCount = entries.filter((e) => e.passed === true).length;
 
-  let headerBadgeTone = 'good';
-  let headerBadgeText = `${passedCount}/${evaluatedCount} PASSED`;
-  if (treeLegalityFailed) {
-    headerBadgeTone = 'bad';
-    headerBadgeText = 'PASS 0 FAILED';
-  } else if (audit.engine_unverified) {
-    headerBadgeTone = 'bad';
-    headerBadgeText = 'UNVERIFIED';
-  } else if (!audit.passed) {
-    headerBadgeTone = 'bad';
-  }
+  const headerBadgeTone = treeLegalityFailed || audit.engine_unverified || !audit.passed ? 'bad' : 'good';
+  const headerBadgeText = treeLegalityFailed
+    ? 'PASS 0 FAILED'
+    : audit.engine_unverified
+      ? 'UNVERIFIED'
+      : `${passedCount}/${evaluatedCount} PASSED`;
 
   const pass0NoticeHtml =
     !treeLegalityFailed && pass0Findings.length

@@ -24,18 +24,7 @@ if [[ ! -f "${LOCK_FILE}" ]]; then
 fi
 
 read_lock() {
-  local section="$1"
-  local key="$2"
-  awk -v sec="[${section}]" -v k="${key}" '
-    $0 == sec { in_sec = 1; next }
-    /^\[/ { in_sec = 0 }
-    in_sec && $0 ~ "^" k "[[:space:]]*=" {
-      sub("^" k "[[:space:]]*=[[:space:]]*\"", "")
-      sub("\".*$", "")
-      print
-      exit
-    }
-  ' "${LOCK_FILE}"
+  sed -n "/^\[$1\]\$/,/^\[/s/^$2[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "${LOCK_FILE}"
 }
 
 LUAJIT_REV="$(read_lock luajit rev)"

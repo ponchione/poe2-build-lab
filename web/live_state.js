@@ -16,10 +16,22 @@ export function applySwitchRoleFallback(inputs) {
   }
 }
 
-export function bindRovingFocus(root, getItems, { onSelect = null } = {}) {
-  if (!root || (typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype)) {
-    return;
-  }
+/** Returns a function that shows `html` in a banner host, or hides the host when `html` is empty. */
+export function createBannerView(host) {
+  let lastHtml = '';
+  return (html) => {
+    if (!host) return;
+    host.classList.toggle('hidden', !html);
+    if (html !== lastHtml) { host.innerHTML = html; lastHtml = html; }
+  };
+}
+
+export function supportsFocusgroup() {
+  return typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype;
+}
+
+export function bindRovingFocus(root, getItems, { onSelect }) {
+  if (supportsFocusgroup()) return;
   root.addEventListener('keydown', (e) => {
     const items = getItems();
     const idx = items.indexOf(document.activeElement);
@@ -28,8 +40,7 @@ export function bindRovingFocus(root, getItems, { onSelect = null } = {}) {
     const next = resolveRovingIndex(idx, items.length, e.key, { rtl, wrap: true });
     if (next < 0) return;
     e.preventDefault();
-    if (onSelect) onSelect(items[next], next);
-    else items[next]?.focus?.();
+    onSelect(items[next]);
   });
 }
 

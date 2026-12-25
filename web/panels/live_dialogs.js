@@ -176,13 +176,6 @@ export function attachNativeModalBehavior(dialog, { resetReturnValue = true } = 
 }
 
 export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot, onSetUptime } = {}) {
-  if (!host) {
-    return {
-      openLiveInitDialog() {},
-      openSlotActionDialog() {},
-    };
-  }
-
   host.innerHTML = `
     <dialog id="live-init-dialog" class="modal-dialog" closedby="any" aria-labelledby="live-init-title">
       <div class="modal-header">

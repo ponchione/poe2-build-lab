@@ -2,6 +2,7 @@ import { NODE_COLORS, screenToWorld } from './core.js';
 import { drawProgressionStepBadges } from './tree-hud.js';
 import {
   drawBatchedSpritePass,
+  drawClassStartCrest,
   drawVectorFallbackNode,
   strokePreparedEdgeList,
 } from './tree-render-passes.js';
@@ -24,7 +25,7 @@ export function computeSceneBlit(sceneCam, cam) {
   return { x, y, w, h, k, covers: x <= 0 && y <= 0 && x + w >= cam.viewW && y + h >= cam.viewH };
 }
 
-export function drawBatchedTreeEdges(ctx, derived, cam, tl, br, spritesReady) {
+function drawBatchedTreeEdges(ctx, derived, cam, tl, br, spritesReady) {
   const { x: camX, y: camY, scale } = cam;
   const halfW = cam.viewW / 2;
   const halfH = cam.viewH / 2;
@@ -46,7 +47,7 @@ export function drawBatchedTreeEdges(ctx, derived, cam, tl, br, spritesReady) {
   }
 }
 
-export function resolveSceneLabelCandidate(
+function resolveSceneLabelCandidate(
   meta,
   alloc,
   sx,
@@ -94,8 +95,15 @@ export function resolveSceneLabelCandidate(
   };
 }
 
-export function drawPassiveLabelList(ctx, labelQueue) {
-  if (!labelQueue || labelQueue.length === 0) return;
+/** Adds circles stored flat as x, y, radius triples to the current path. */
+function traceCircles(ctx, coords) {
+  for (let i = 0; i < coords.length; i += 3) {
+    ctx.moveTo(coords[i] + coords[i + 2], coords[i + 1]);
+    ctx.arc(coords[i], coords[i + 1], coords[i + 2], 0, Math.PI * 2);
+  }
+}
+
+function drawPassiveLabelList(ctx, labelQueue) {
   labelQueue.sort((a, b) => b.priority - a.priority);
   ctx.font = '600 11px system-ui, -apple-system, sans-serif';
   ctx.textAlign = 'center';
@@ -184,14 +192,13 @@ export function createTreeSceneRenderer(spriteStore) {
     const halfW = cam.viewW / 2;
     const halfH = cam.viewH / 2;
     const lowDetail = scale < LOD_SCALE_THRESHOLD;
-    const geometry = prepared.geometry;
-    const activeAscendancy = geometry.ascendancy || '';
+    const activeAscendancy = prepared.geometry.ascendancy || '';
     const spritesVer = spriteStore.getVersion();
 
-    spriteStore.drawBackdrop(targetCtx, cam, dpr, geometry, prepared.startNode, prepared.visibleAscPlates);
+    spriteStore.drawBackdrop(targetCtx, cam, dpr, prepared);
 
     if (spritesReady && !lowDetail) {
-      spriteStore.drawDecorations(targetCtx, cam, geometry, derived.allocatedGroupIds, tl, br, prepared.visibleDecorations);
+      spriteStore.drawDecorations(targetCtx, cam, prepared.visibleDecorations, derived.allocatedGroupIds, tl, br);
     }
 
     drawBatchedTreeEdges(targetCtx, derived, cam, tl, br, spritesReady);
@@ -225,13 +232,7 @@ export function createTreeSceneRenderer(spriteStore) {
       let drewSprite = false;
       if (spritesReady) {
         if (meta.kind === 'class_start') {
-          targetCtx.beginPath();
-          targetCtx.arc(sx, sy, spriteFrameR * 0.82, 0, Math.PI * 2);
-          targetCtx.fillStyle = 'rgba(226, 188, 103, 0.14)';
-          targetCtx.fill();
-          targetCtx.lineWidth = Math.max(1.8, spriteFrameR * 0.14);
-          targetCtx.strokeStyle = NODE_COLORS.set0;
-          targetCtx.stroke();
+          drawClassStartCrest(targetCtx, sx, sy, spriteFrameR, NODE_COLORS.set0);
           drewSprite = true;
         } else {
           let resolved = alloc._spVer === spritesVer ? alloc._sp : undefined;
@@ -275,13 +276,7 @@ export function createTreeSceneRenderer(spriteStore) {
 
     if (lodSmallCoords.length > 0) {
       targetCtx.beginPath();
-      for (let i = 0; i < lodSmallCoords.length; i += 3) {
-        const lx = lodSmallCoords[i];
-        const ly = lodSmallCoords[i + 1];
-        const lr = lodSmallCoords[i + 2];
-        targetCtx.moveTo(lx + lr, ly);
-        targetCtx.arc(lx, ly, lr, 0, Math.PI * 2);
-      }
+      traceCircles(targetCtx, lodSmallCoords);
       targetCtx.fillStyle = '#17191a';
       targetCtx.fill();
       targetCtx.lineWidth = 1;
@@ -292,11 +287,7 @@ export function createTreeSceneRenderer(spriteStore) {
     if (futureCoords.length > 0) {
       targetCtx.save();
       targetCtx.beginPath();
-      for (let i = 0; i < futureCoords.length; i += 3) {
-        const fx = futureCoords[i], fy = futureCoords[i + 1], fr = futureCoords[i + 2];
-        targetCtx.moveTo(fx + fr, fy);
-        targetCtx.arc(fx, fy, fr, 0, Math.PI * 2);
-      }
+      traceCircles(targetCtx, futureCoords);
       targetCtx.setLineDash([4, 3]);
       targetCtx.lineWidth = 1.5;
       targetCtx.strokeStyle = 'rgba(226, 188, 103, 0.55)';
@@ -376,13 +367,11 @@ export function createTreeSceneRenderer(spriteStore) {
 
       const drewSprite =
         spritesReady &&
-        spriteStore.drawSpriteNode(ctx, meta.node, sx, sy, scale, alloc, {
+        spriteStore.drawSpriteNode(ctx, meta, sx, sy, scale, alloc, {
           isHovered,
           isSelected,
-          isSearchMatch,
           canAllocate: derived.canAllocateIds.has(nid),
           activeAscendancy,
-          dims: meta.dims,
         });
       if (!drewSprite) {
         drawVectorFallbackNode(ctx, meta.node, sx, sy, r, alloc, { isHovered, isSelected });
@@ -399,7 +388,7 @@ export function createTreeSceneRenderer(spriteStore) {
   function render(ctx, prepared, derived, cam, overlayState) {
     const { viewW, viewH } = cam;
     if (!prepared || !prepared.preparedNodes.length) {
-      spriteStore.drawBackdrop(ctx, cam, dpr, prepared?.geometry || null, null);
+      spriteStore.drawBackdrop(ctx, cam, dpr, prepared);
       ctx.fillStyle = '#92999d';
       ctx.font = '500 14px system-ui, sans-serif';
       ctx.textAlign = 'center';

@@ -3,7 +3,6 @@ import { appendAssetRevision } from './hot_reload.js';
 
 const GA_DEFAULT_STATE = {
   loaded: false,
-  available: false,
   mode: 'live',
   manifest: null,
   images: null,
@@ -44,12 +43,6 @@ function gaPrettifyId(raw) {
     .trim();
 }
 
-function gaHasAnyKey(obj) {
-  if (!obj || typeof obj !== 'object') return false;
-  for (const _ in obj) return true;
-  return false;
-}
-
 function gaEnsureCompactMap(stateField, manifestKey) {
   if (gaState[stateField]) return gaState[stateField];
   const map = new Map();
@@ -71,16 +64,7 @@ function gaEnsureSortedBaseKeys() {
 
 function gaIndexManifest(manifest, images, mode) {
   gaItemArtCache.clear();
-  gaState = {
-    loaded: true,
-    available: Boolean(manifest && (gaHasAnyKey(manifest.bases) || gaHasAnyKey(manifest.skills) || gaHasAnyKey(manifest.uniques))),
-    mode,
-    manifest: manifest || null,
-    images: images || null,
-    compactSkills: null,
-    compactSupports: null,
-    sortedBaseKeys: null,
-  };
+  gaState = { ...GA_DEFAULT_STATE, loaded: true, mode, manifest, images };
 }
 
 export function registerPortraitSpriteProvider(getter) {
@@ -107,11 +91,6 @@ export function onGameAssetsReady(cb) {
   if (typeof cb !== 'function') return () => {};
   gaListeners.add(cb);
   return () => gaListeners.delete(cb);
-}
-
-export function setGameAssetsForTest(payload, mode = 'offline') {
-  gaIndexManifest(payload?.manifest || payload || null, payload?.images || null, mode);
-  gaNotifyListeners();
 }
 
 export async function loadGameAssets({ mode = 'live', bootstrap = null, fetchFn, force = false } = {}) {
@@ -151,7 +130,7 @@ export function ensureGameAssetsLoaded({ mode = 'live', bootstrap = null } = {})
   return loadGameAssets({ mode, bootstrap });
 }
 
-export function resolveGameAssetUrl(relPath) {
+function resolveGameAssetUrl(relPath) {
   if (!relPath) return null;
   if (gaState.mode === 'offline') {
     return gaState.images?.[relPath] || null;
@@ -159,49 +138,30 @@ export function resolveGameAssetUrl(relPath) {
   return appendAssetRevision(`/game-assets/${relPath}`);
 }
 
+function gaArtOf(entry) {
+  const url = entry ? resolveGameAssetUrl(entry.icon) : null;
+  return url ? { url } : null;
+}
+
 export function resolveItemArt({ title = '', baseName = '', rarity = '', raw = '' } = {}) {
   const m = gaState.manifest;
   if (!m) return null;
-  const rar = gaNorm(rarity);
   const tKey = gaNorm(title);
   const bKey = gaNorm(baseName);
-  const cacheKey = tKey || bKey ? `${rar}|${tKey}|${bKey}` : '';
+  const cacheKey = tKey || bKey ? `${gaNorm(rarity)}|${tKey}|${bKey}` : '';
   if (cacheKey && gaItemArtCache.has(cacheKey)) return gaItemArtCache.get(cacheKey);
-  const remember = (res) => {
-    if (cacheKey) {
-      if (gaItemArtCache.size > 512) gaItemArtCache.clear();
-      gaItemArtCache.set(cacheKey, res);
-    }
-    return res;
-  };
 
-  if ((rar === 'unique' || rar === 'relic' || tKey) && tKey && m.uniques?.[tKey]) {
-    const u = m.uniques[tKey];
-    const bFallback = bKey ? m.bases?.[bKey] : null;
-    const url = resolveGameAssetUrl(u.icon);
-    if (url) return remember({ url, w: u.w || bFallback?.w || 1, h: u.h || bFallback?.h || 1, isUnique: true });
+  let art = gaArtOf(m.uniques?.[tKey]) || gaArtOf(m.bases?.[bKey]) || gaArtOf(m.bases?.[tKey]);
+  if (!art) {
+    const haystack = bKey || tKey || gaNorm(String(raw || '').split(/\r?\n/)[2] || '');
+    const partialKey = gaEnsureSortedBaseKeys().find((key) => haystack.includes(key) && gaArtOf(m.bases[key]));
+    art = gaArtOf(m.bases?.[partialKey]);
   }
-
-  for (const key of [bKey, tKey]) {
-    if (key && m.bases?.[key]) {
-      const b = m.bases[key];
-      const url = resolveGameAssetUrl(b.icon);
-      if (url) return remember({ url, w: b.w || 1, h: b.h || 1, isUnique: false });
-    }
+  if (cacheKey) {
+    if (gaItemArtCache.size > 512) gaItemArtCache.clear();
+    gaItemArtCache.set(cacheKey, art);
   }
-
-  const haystack = bKey || tKey || gaNorm(String(raw || '').split(/\r?\n/)[2] || '');
-  if (haystack) {
-    const sortedBaseKeys = gaEnsureSortedBaseKeys();
-    for (const candidate of sortedBaseKeys) {
-      if (haystack.includes(candidate)) {
-        const b = m.bases[candidate];
-        const url = resolveGameAssetUrl(b.icon);
-        if (url) return remember({ url, w: b.w || 1, h: b.h || 1, isUnique: false });
-      }
-    }
-  }
-  return remember(null);
+  return art;
 }
 
 export function resolveRuneIcon(runeName) {
@@ -310,16 +270,10 @@ export function renderItemThumbHtml({ title = '', baseName = '', rarity = '', sl
   return `<span class="item-thumb item-thumb-${size} item-thumb-fallback rarity-${escapeHtml(rar)}" aria-hidden="true">${renderSlotSilhouetteSvg(slotKind)}</span>`;
 }
 
-const ASC_INDEX_BY_ID = new Map([
-  ['1', 1], ['2', 2], ['3', 3],
-]);
-
 function gaPortraitFrameKey(className, ascendancyId) {
   const cls = String(className || '').trim();
   if (!cls) return null;
-  const asc = String(ascendancyId || '').trim();
-  const suffix = asc.match(/(\d+)$/)?.[1];
-  const idx = suffix && ASC_INDEX_BY_ID.has(suffix) ? ASC_INDEX_BY_ID.get(suffix) : 0;
+  const idx = String(ascendancyId || '').trim().match(/(?<!\d)[1-3]$/)?.[0] ?? 0;
   return {
     atlas: `background-${cls.toLowerCase()}`,
     frameKey: `class${cls}:Class${idx}`,

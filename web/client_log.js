@@ -111,8 +111,6 @@ export function createClientLogger({
   const recentKeys = new Map();
   let fetchLaterResult = null;
   let fetchLaterController = null;
-  let queuedTotal = 0;
-  let droppedDuplicates = 0;
 
   function scheduleBatch() {
     if (fetchLaterController) {
@@ -146,7 +144,6 @@ export function createClientLogger({
     const dedupeKey = `${level}|${kind}|${code || ''}|${message}`;
     const prevTs = recentKeys.get(dedupeKey);
     if (prevTs !== undefined && now - prevTs < dedupeWindowMs) {
-      droppedDuplicates += 1;
       return false;
     }
     recentKeys.set(dedupeKey, now);
@@ -181,14 +178,12 @@ export function createClientLogger({
     while (eventQueue.length > 1 && JSON.stringify({ events: eventQueue }).length > maxBatchBytes) {
       eventQueue.shift();
     }
-    queuedTotal += 1;
     scheduleBatch();
     return true;
   }
 
   return {
     isLive,
-    pageSessionId,
     report,
     reportApiError({ url, method, status, code, message } = {}) {
       const numericStatus = Number(status) || 0;
@@ -231,13 +226,6 @@ export function createClientLogger({
       }
       fetchLaterResult = null;
       eventQueue.length = 0;
-    },
-    getStats() {
-      return {
-        queuedTotal,
-        pendingCount: fetchLaterResult?.activated ? 0 : eventQueue.length,
-        droppedDuplicates,
-      };
     },
   };
 }

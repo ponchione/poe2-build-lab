@@ -1,5 +1,5 @@
 import { escapeHtml, readStorage, writeStorage } from './core.js';
-import { bindRovingFocus } from './live_state.js';
+import { bindRovingFocus, supportsFocusgroup } from './live_state.js';
 
 export function renderLoadingOverlay(emptyMount, message = 'Loading passive skill tree and PoB2 evaluation...') {
   if (!emptyMount) return;
@@ -71,7 +71,7 @@ export function applyWorkbenchLayoutDom({ workspaceGrid, layoutMode }) {
 export function bindWorkbenchTabList({ tablistEl, tabBtns, inspectorBody, getActiveTab, onSelectTab }) {
   tabBtns.forEach((btn) => btn.addEventListener('click', () => onSelectTab(btn.dataset.workbenchTab)));
   if (tablistEl) {
-    if ('focusGroup' in HTMLElement.prototype) {
+    if (supportsFocusgroup()) {
       tablistEl.addEventListener('focusin', (e) => {
         const tabName = e.target?.dataset?.workbenchTab;
         if (tabName && tabName !== getActiveTab()) onSelectTab(tabName);

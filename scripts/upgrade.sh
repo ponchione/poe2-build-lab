@@ -22,43 +22,11 @@ EOF
 }
 
 read_lock() {
-    local lock_file="$1"
-    local section="$2"
-    local key="$3"
-    awk -v sec="[${section}]" -v k="${key}" '
-        $0 == sec { in_sec = 1; next }
-        /^\[/ { in_sec = 0 }
-        in_sec && $0 ~ "^" k "[[:space:]]*=" {
-            sub("^" k "[[:space:]]*=[[:space:]]*\"", "")
-            sub("\".*$", "")
-            print
-            exit
-        }
-    ' "$lock_file"
-}
-
-run_with_timeout() {
-    local secs="$1"
-    shift
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "$secs" "$@"
-    else
-        "$@"
-    fi
+    sed -n "/^\[$2\]\$/,/^\[/s/^$3[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1"
 }
 
 file_sig() {
-    local p="$1"
-    if [[ -e "$p" ]]; then
-        stat -c '%i:%s:%Y' "$p" 2>/dev/null || true
-    fi
-}
-
-file_sha256() {
-    local p="$1"
-    if [[ -f "$p" ]]; then
-        sha256sum "$p" | awk '{print $1}'
-    fi
+    stat -c '%i:%s:%Y' "$1" 2>/dev/null || true
 }
 
 upgrade_py() {
@@ -279,7 +247,7 @@ PY
 
 ls_remote_head() {
     local out
-    out="$(run_with_timeout "${POE2LAB_NET_TIMEOUT_SECS:-8}" env GIT_TERMINAL_PROMPT=0 git ls-remote "$1" "refs/heads/$2" 2>/dev/null || true)"
+    out="$(timeout "${POE2LAB_NET_TIMEOUT_SECS:-8}" env GIT_TERMINAL_PROMPT=0 git ls-remote "$1" "refs/heads/$2" 2>/dev/null || true)"
     awk 'NR == 1 && $1 ~ /^[0-9a-fA-F]{7,}$/ { print $1; exit }' <<<"$out"
 }
 
@@ -332,7 +300,6 @@ main() {
         no_pull=1
     fi
 
-    ANY_UPDATED=0
     REPO_UPDATED="${POE2LAB_UPGRADE_REPO_UPDATED:-0}"
     VENDOR_UPDATED=0
     RUNTIME_UPDATED=0
@@ -342,7 +309,6 @@ main() {
     local stale_items=()
     local updated_items=()
     if ((REPO_UPDATED)); then
-        ANY_UPDATED=1
         updated_items+=("repo")
     fi
 
@@ -363,7 +329,7 @@ main() {
             echo "==> repo: skipping git pull (local tracked modifications present)"
         else
             local fetch_rc=0
-            run_with_timeout "$net_timeout" env GIT_TERMINAL_PROMPT=0 git fetch --quiet || fetch_rc=$?
+            timeout "$net_timeout" env GIT_TERMINAL_PROMPT=0 git fetch --quiet || fetch_rc=$?
             if ((fetch_rc != 0)); then
                 echo "==> repo: remote unreachable; continuing with local checkout"
             else
@@ -387,7 +353,7 @@ main() {
                         stale_items+=("repo")
                     else
                         local self_before self_after saved_lock=""
-                        self_before="$(file_sha256 "$root/scripts/upgrade.sh")"
+                        self_before="$(sha256sum "$root/scripts/upgrade.sh")"
                         if ((vendor_lock_only)); then
                             saved_lock="$(mktemp)"
                             cp "$root/vendor.lock" "$saved_lock"
@@ -400,9 +366,8 @@ main() {
                                 rm -f "$saved_lock"
                             fi
                             REPO_UPDATED=1
-                            ANY_UPDATED=1
                             updated_items+=("repo")
-                            self_after="$(file_sha256 "$root/scripts/upgrade.sh")"
+                            self_after="$(sha256sum "$root/scripts/upgrade.sh")"
                             if [[ "$self_before" != "$self_after" ]]; then
                                 exec env POE2LAB_UPGRADE_REPO_UPDATED=1 "$root/scripts/upgrade.sh" --no-pull ${orig_args[@]+"${orig_args[@]}"}
                             fi
@@ -433,7 +398,7 @@ main() {
     luajit_rev="$(read_lock "$lock_file" luajit rev)"
     luautf8_rev="$(read_lock "$lock_file" luautf8 rev)"
 
-    local pob2_cur="" tree_cur="" vendor_stale=0
+    local pob2_cur="" tree_cur=""
     if [[ -d "$root/vendor/PathOfBuilding-PoE2/.git" ]]; then
         pob2_cur="$(git -C "$root/vendor/PathOfBuilding-PoE2" rev-parse HEAD 2>/dev/null || true)"
     fi
@@ -441,10 +406,6 @@ main() {
         tree_cur="$(git -C "$root/vendor/poe2-skilltree-export" rev-parse HEAD 2>/dev/null || true)"
     fi
     if [[ "$pob2_cur" != "$POB2_REV" || "$tree_cur" != "$SKILLTREE_REV" ]]; then
-        vendor_stale=1
-    fi
-
-    if ((vendor_stale)); then
         if ((check_only)); then
             echo "==> vendor: stale (expected pob2=${POB2_REV:0:7} tree=${SKILLTREE_REV:0:7})"
             stale_items+=("vendor")
@@ -452,20 +413,14 @@ main() {
             echo "==> vendor: syncing pinned repositories..."
             "$root/scripts/sync-upstream.sh"
             VENDOR_UPDATED=1
-            ANY_UPDATED=1
             updated_items+=("vendor")
         fi
     fi
 
-    local runtime_stale=0
     local manifest="$root/.runtime/manifest.json"
-    if [[ ! -x "$root/.runtime/bin/luajit" || ! -f "$root/.runtime/lib/lua-utf8.so" || ! -f "$manifest" ]]; then
-        runtime_stale=1
-    elif ! grep -q "\"luajit_rev\": \"${luajit_rev}\"" "$manifest" || ! grep -q "\"luautf8_rev\": \"${luautf8_rev}\"" "$manifest"; then
-        runtime_stale=1
-    fi
-
-    if ((runtime_stale)); then
+    if [[ ! -x "$root/.runtime/bin/luajit" || ! -f "$root/.runtime/lib/lua-utf8.so" || ! -f "$manifest" ]] \
+        || ! grep -q "\"luajit_rev\": \"${luajit_rev}\"" "$manifest" \
+        || ! grep -q "\"luautf8_rev\": \"${luautf8_rev}\"" "$manifest"; then
         if ((check_only)); then
             echo "==> runtime: stale or missing (.runtime/)"
             stale_items+=("runtime")
@@ -473,23 +428,21 @@ main() {
             echo "==> runtime: building pinned LuaJIT + lua-utf8..."
             "$root/scripts/setup-luajit.sh"
             RUNTIME_UPDATED=1
-            ANY_UPDATED=1
             updated_items+=("runtime")
         fi
     fi
 
     BIN_PATH="$root/target/${profile}/poe2lab"
     local build_stamp="$root/target/${profile}/.upgrade-build.stamp"
+    local check_mode="check-refresh"
+    ((check_only)) && check_mode="check"
     local bin_reason="" bin_rc=0
-    if ((check_only)); then
-        bin_reason="$(upgrade_py bin "$root" "$BIN_PATH" "$build_stamp" check 2>&1)" || bin_rc=$?
-        if ((bin_rc != 0)); then
+    bin_reason="$(upgrade_py bin "$root" "$BIN_PATH" "$build_stamp" "$check_mode" 2>&1)" || bin_rc=$?
+    if ((bin_rc != 0)); then
+        if ((check_only)); then
             echo "==> binary: stale (${bin_reason})"
             stale_items+=("binary")
-        fi
-    else
-        bin_reason="$(upgrade_py bin "$root" "$BIN_PATH" "$build_stamp" check-refresh 2>&1)" || bin_rc=$?
-        if ((bin_rc != 0)); then
+        else
             local before_sig after_sig
             before_sig="$(file_sig "$BIN_PATH")"
             echo "==> binary: building ${profile} poe2lab (${bin_reason})..."
@@ -502,7 +455,6 @@ main() {
             upgrade_py bin "$root" "$BIN_PATH" "$build_stamp" write
             if [[ "$before_sig" != "$after_sig" ]]; then
                 BINARY_UPDATED=1
-                ANY_UPDATED=1
                 updated_items+=("binary")
             fi
         fi
@@ -536,7 +488,6 @@ main() {
                     UPSTREAM_BUMPED=1
                     VENDOR_UPDATED=1
                     DB_UPDATED=1
-                    ANY_UPDATED=1
                     updated_items+=("upstream")
                     upgrade_py db "$root" "$root/data/.upgrade-ingest.stamp" write
                 else
@@ -553,10 +504,8 @@ main() {
     if ((force_ingest)); then
         db_reason="forced"
         db_rc=2
-    elif ((check_only)); then
-        db_reason="$(upgrade_py db "$root" "$db_stamp" check 2>&1)" || db_rc=$?
     else
-        db_reason="$(upgrade_py db "$root" "$db_stamp" check-refresh 2>&1)" || db_rc=$?
+        db_reason="$(upgrade_py db "$root" "$db_stamp" "$check_mode" 2>&1)" || db_rc=$?
     fi
 
     if ((db_rc != 0)); then
@@ -568,11 +517,11 @@ main() {
             "$BIN_PATH" --root "$root" ingest --json >/dev/null
             upgrade_py db "$root" "$db_stamp" write
             DB_UPDATED=1
-            ANY_UPDATED=1
             updated_items+=("db")
         fi
     fi
 
+    ANY_UPDATED=$((${#updated_items[@]} > 0))
     write_status "$status_file"
 
     if ((check_only)); then

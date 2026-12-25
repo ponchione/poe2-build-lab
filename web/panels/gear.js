@@ -3,24 +3,18 @@ import { onGameAssetsReady } from '../game_assets.js';
 import { renderGearCardsHtml } from './gear_paperdoll.js';
 import { bindFilterStrictness, renderFilterLegendHtml, renderFilterStrictnessHtml } from './header_export.js';
 import { renderGearDetailHtml, renderGearTargetsHtml, renderStageToggleHtml } from './gear_targets.js';
-import { wirePaperdollTooltips } from './item_tooltip.js';
+import { TIP_META_PREFIXES, TIP_PROPERTY_PREFIXES, TIP_STATUS_EXACT, wirePaperdollTooltips } from './item_tooltip.js';
 import { renderItemTesterDrawerHtml, renderStatPriorityHtml } from './skills_gear_reports.js';
 
-const GEAR_HEADER_PREFIXES = [
-  'Item Class:', 'Rarity:', 'Requires:', 'LevelReq:', 'Item Level:', 'Quality:', 'Implicits:', 'Sockets:',
-  'Unique ID:', 'Variant:', 'Selected Variant:', 'Has Alt Variant:', 'Prefix:', 'Suffix:', 'Crafted:', 'League:',
-  'ArmourData:', 'Radius:', 'Limited to:', 'Note:', 'Energy Shield:', 'Armour:', 'Evasion:', 'Block Chance:',
-  'Physical Damage:', 'Elemental Damage:', 'Chaos Damage:', 'Critical Hit Chance:', 'Attacks per Second:',
-  'Weapon Range:', 'Spirit:', 'Charm Slots:', 'Lasts ', 'Consumes ', 'Currently has ', 'Recovers ', 'Stack Size:',
-];
-const GEAR_EXACT_HEADERS = new Set(['Corrupted', 'Mirrored', 'Split', 'Unidentified']);
+const GEAR_HEADER_PREFIXES = [...TIP_PROPERTY_PREFIXES, ...TIP_META_PREFIXES, 'Requires:', 'LevelReq:', 'Item Level:', 'Sockets:'];
+const GEAR_CARD_TAGS = ['enchant', 'implicit', 'rune', 'crafted', 'fractured'];
 
 export function extractGearCardModLines(raw, parsed = parseRawItemHeader(raw), maxLines = 6) {
   return String(raw || '')
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => {
-      if (!l || l === '--------' || GEAR_EXACT_HEADERS.has(l)) return false;
+      if (!l || l === '--------' || TIP_STATUS_EXACT.has(l)) return false;
       if (l === parsed.title || l === parsed.baseName) return false;
       return !GEAR_HEADER_PREFIXES.some((prefix) => l.startsWith(prefix));
     })
@@ -28,9 +22,7 @@ export function extractGearCardModLines(raw, parsed = parseRawItemHeader(raw), m
       const tags = [];
       const cleaned = l.replace(/\{([^}]+)\}\s*/g, (_, tag) => {
         const lower = tag.trim().toLowerCase();
-        if (lower === 'enchant' || lower === 'implicit' || lower === 'rune' || lower === 'crafted' || lower === 'fractured') {
-          tags.push(lower);
-        }
+        if (GEAR_CARD_TAGS.includes(lower)) tags.push(lower);
         return '';
       }).trim();
       if (!cleaned) return '';

@@ -1,25 +1,21 @@
-import { ZONE_TAG_BADGES } from '../companion_api.js';
+import { describeZone } from '../companion_api.js';
 import { MILESTONE_LABELS } from '../milestones.js';
 
 export function formatLiveZonePill(zone) {
-  if (!zone) return null;
-  const label = String(zone.area_name || zone.area_id || '').trim();
-  if (!label) return null;
-  const tag = ZONE_TAG_BADGES[String(zone.zone_tag || '').toLowerCase()] || '';
-  const levelPart = zone.area_level != null && Number(zone.area_level) > 0 ? `Lv ${zone.area_level}` : '';
-  const parts = [label];
-  if (levelPart) parts.push(levelPart);
-  if (tag) parts.push(tag);
-  const titleParts = [label];
-  if (zone.act) titleParts.push(`Act ${zone.act}`);
-  if (levelPart) titleParts.push(levelPart);
-  if (zone.area_id && zone.area_id !== label) titleParts.push(zone.area_id);
-  if (zone.loading_duration_ms != null) {
-    titleParts.push(`Load ${(Number(zone.loading_duration_ms) / 1000).toFixed(2)}s`);
-  }
+  const described = describeZone(zone);
+  if (!described) return null;
+  const { label, tag } = described;
+  const level = Number(zone.area_level) > 0 ? `Lv ${zone.area_level}` : '';
+  const titleParts = [
+    label,
+    zone.act ? `Act ${zone.act}` : '',
+    level,
+    zone.area_id === label ? '' : zone.area_id,
+    zone.loading_duration_ms != null ? `Load ${(Number(zone.loading_duration_ms) / 1000).toFixed(2)}s` : '',
+  ];
   return {
-    text: parts.join(' · '),
-    title: titleParts.join(' · '),
+    text: [label, level, tag].filter(Boolean).join(' · '),
+    title: titleParts.filter(Boolean).join(' · '),
     tone: tag === 'Pinnacle' || tag === 'Conqueror' ? 'gold' : tag === 'Hideout' || zone.is_town ? 'neutral' : 'info',
   };
 }
@@ -32,9 +28,7 @@ export function formatQuestZoneToast(alert) {
   const stat = String(first.stat || '').trim();
   const extra = alert.rewards.length > 1 ? ` (+${alert.rewards.length - 1} more)` : '';
   const hint = alert.dialogue_hint ? ` · ${alert.dialogue_hint}` : '';
-  return stat
-    ? `Permanent Reward in ${area}: ${info} (${stat})${extra}${hint}`
-    : `Permanent Reward in ${area}: ${info}${extra}${hint}`;
+  return `Permanent Reward in ${area}: ${info}${stat ? ` (${stat})` : ''}${extra}${hint}`;
 }
 
 export function createCompanionZoneCoordinator({

@@ -126,7 +126,7 @@ function renderPlanDetailHtml(target) {
     ${affixes.length ? `<div><h4>Affixes</h4><ul class="gear-affixes">${affixes.map((l) => `<li class="is-wanted"><span>${escapeHtml(l)}</span></li>`).join('')}</ul></div>` : ''}`;
 }
 
-export function resolveSelectedSlot(report, selectedSlot) {
+function resolveSelectedSlot(report, selectedSlot) {
   const targets = report?.gear_targets || [];
   return targets.some((t) => t.slot === selectedSlot) || !targets.length ? selectedSlot || DEFAULT_SLOTS[0] : targets[0].slot;
 }

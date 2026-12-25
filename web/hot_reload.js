@@ -54,7 +54,7 @@ export function consumeHotReloadViewState(
   }
 }
 
-export function swapStylesheetHref(rev, doc = globalThis.document) {
+function swapStylesheetHref(rev, doc = globalThis.document) {
   if (!doc?.querySelectorAll || !doc?.createElement) return false;
   const links = Array.from(doc.querySelectorAll('link[rel="stylesheet"]'));
   const target = links.find((el) => {
@@ -89,7 +89,7 @@ export function swapStylesheetHref(rev, doc = globalThis.document) {
   return true;
 }
 
-export async function triggerHotPageReload({
+async function triggerHotPageReload({
   windowObj = globalThis.window,
   saveState = null,
 } = {}) {

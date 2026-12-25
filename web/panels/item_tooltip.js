@@ -1,23 +1,21 @@
 import { escapeHtml, parseRawItemHeader } from '../core.js';
 import { resolveItemArt, resolveRuneIcon } from '../game_assets.js';
 
-const TIP_PROPERTY_PREFIXES = [
+export const TIP_PROPERTY_PREFIXES = [
   'Item Class:', 'Quality:', 'Physical Damage:', 'Elemental Damage:', 'Chaos Damage:',
   'Critical Hit Chance:', 'Attacks per Second:', 'Weapon Range:', 'Armour:', 'Evasion:',
   'Energy Shield:', 'Block Chance:', 'Spirit:', 'Charm Slots:', 'Lasts ', 'Consumes ',
   'Currently has ', 'Recovers ', 'Radius:', 'Limited to:',
 ];
 
-const TIP_META_PREFIXES = [
+export const TIP_META_PREFIXES = [
   'Rarity:', 'Unique ID:', 'Variant:', 'Selected Variant:', 'Has Alt Variant:',
   'Prefix:', 'Suffix:', 'Crafted:', 'League:', 'ArmourData:', 'Note:', 'Implicits:',
   'Stack Size:',
 ];
 
-const TIP_STATUS_EXACT = new Set(['Corrupted', 'Mirrored', 'Split', 'Unidentified']);
+export const TIP_STATUS_EXACT = new Set(['Corrupted', 'Mirrored', 'Split', 'Unidentified']);
 
-let tipPopoverHintChecked = false;
-let tipSupportsPopoverHint = false;
 let tipGlobalListenersInstalled = false;
 const tipOwnedTriggers = new WeakSet();
 const tipKeydownWiredContainers = new WeakSet();
@@ -105,20 +103,15 @@ export function parseDetailedPoeItem(raw, slotRunes = []) {
       implicits.push(cleaned);
     } else if (tags.includes('rune')) {
       runeMods.push(cleaned);
-    } else if (tags.includes('fractured')) {
-      explicits.push({ text: cleaned, kind: 'fractured' });
-    } else if (tags.includes('crafted')) {
-      explicits.push({ text: cleaned, kind: 'crafted' });
     } else {
-      explicits.push({ text: cleaned, kind: 'explicit' });
+      explicits.push({ text: cleaned, kind: ['fractured', 'crafted'].find((tag) => tags.includes(tag)) || 'explicit' });
     }
   }
 
-  const effectiveSockets = Math.max(socketCount, slotRunes.length);
   return {
     ...parsed,
     itemLevel,
-    socketCount: effectiveSockets,
+    socketCount: Math.max(socketCount, slotRunes.length),
     runes: slotRunes,
     properties,
     requirements,
@@ -130,37 +123,22 @@ export function parseDetailedPoeItem(raw, slotRunes = []) {
   };
 }
 
-export function renderPoeItemTooltipHtml(item, { slotLabel = '', slotRunes = [], hasCovIssue = false, detailed = null, art: providedArt = undefined } = {}) {
-  const d = detailed || parseDetailedPoeItem(item?.raw || '', slotRunes);
-  const rar = (d.rarity || 'Normal').toLowerCase();
-  const art = providedArt !== undefined ? providedArt : resolveItemArt({ title: d.title, baseName: d.baseName, rarity: d.rarity, raw: item?.raw });
+function tipSection(modifier, rows) {
+  return rows.length ? `<div class="poe-tip-section poe-tip-${modifier}">${rows.join('')}</div>` : '';
+}
 
-  const propsHtml = d.properties.length
-    ? `<div class="poe-tip-section poe-tip-props">${d.properties
-        .map((p) => {
-          const colon = p.indexOf(':');
-          if (colon > 0) {
-            return `<div><span class="poe-tip-label">${escapeHtml(p.slice(0, colon + 1))}</span> <span class="poe-tip-val">${escapeHtml(p.slice(colon + 1).trim())}</span></div>`;
-          }
-          return `<div>${escapeHtml(p)}</div>`;
-        })
-        .join('')}</div>`
-    : '';
+const tipRow = (text) => `<div>${escapeHtml(text)}</div>`;
 
-  const reqParts = [];
-  if (d.itemLevel) reqParts.push(`Item Level ${d.itemLevel}`);
-  for (const r of d.requirements) reqParts.push(r);
-  const reqHtml = reqParts.length
-    ? `<div class="poe-tip-section poe-tip-req">${reqParts.map(escapeHtml).join(' · ')}</div>`
-    : '';
+function tipPropertyRow(line) {
+  const colon = line.indexOf(':');
+  if (colon <= 0) return tipRow(line);
+  return `<div><span class="poe-tip-label">${escapeHtml(line.slice(0, colon + 1))}</span> <span class="poe-tip-val">${escapeHtml(line.slice(colon + 1).trim())}</span></div>`;
+}
 
-  const enchHtml = d.enchants.length
-    ? `<div class="poe-tip-section poe-tip-enchant">${d.enchants.map((m) => `<div>${escapeHtml(m)}</div>`).join('')}</div>`
-    : '';
-
-  const impHtml = d.implicits.length
-    ? `<div class="poe-tip-section poe-tip-implicit">${d.implicits.map((m) => `<div>${escapeHtml(m)}</div>`).join('')}</div>`
-    : '';
+export function renderPoeItemTooltipHtml(item, { slotLabel = '', slotRunes = [] } = {}) {
+  const d = parseDetailedPoeItem(item.raw, slotRunes);
+  const art = resolveItemArt({ title: d.title, baseName: d.baseName, rarity: d.rarity, raw: item.raw });
+  const requirements = [...(d.itemLevel ? [`Item Level ${d.itemLevel}`] : []), ...d.requirements].map(escapeHtml).join(' · ');
 
   const runesSectionHtml =
     d.runes.length || d.runeMods.length
@@ -175,21 +153,13 @@ export function renderPoeItemTooltipHtml(item, { slotLabel = '', slotRunes = [],
         </div>`
       : '';
 
-  const expHtml = d.explicits.length
-    ? `<div class="poe-tip-section poe-tip-mods">${d.explicits
-        .map((m) => `<div class="poe-mod-${m.kind}">${escapeHtml(m.text)}</div>`)
-        .join('')}</div>`
-    : '';
-
   const flags = [];
-  if (item?.build_enabler) flags.push(`<span class="badge badge-gold">Build Enabler</span>`);
-  if (item?.active === false) flags.push(`<span class="badge badge-neutral">Inactive</span>`);
-  if (hasCovIssue) flags.push(`<span class="badge badge-warn">Partial PoB2</span>`);
+  if (item.build_enabler) flags.push(`<span class="badge badge-gold">Build Enabler</span>`);
+  if (item.active === false) flags.push(`<span class="badge badge-neutral">Inactive</span>`);
   for (const st of d.statuses) flags.push(`<span class="badge badge-bad">${escapeHtml(st)}</span>`);
-  const footHtml = flags.length ? `<div class="poe-tip-section poe-tip-flags">${flags.join('')}</div>` : '';
 
   return `
-    <div class="poe-item-tooltip rarity-${escapeHtml(rar)}">
+    <div class="poe-item-tooltip rarity-${escapeHtml((d.rarity || 'Normal').toLowerCase())}">
       <div class="poe-tip-head">
         <div class="poe-tip-titles">
           ${slotLabel ? `<div class="poe-tip-slot">${escapeHtml(slotLabel)}</div>` : ''}
@@ -198,29 +168,21 @@ export function renderPoeItemTooltipHtml(item, { slotLabel = '', slotRunes = [],
         </div>
         ${art?.url ? `<img class="poe-tip-art" src="${escapeHtml(art.url)}" alt="" loading="lazy" decoding="async" />` : ''}
       </div>
-      ${propsHtml}
-      ${reqHtml}
-      ${enchHtml}
-      ${impHtml}
+      ${tipSection('props', d.properties.map(tipPropertyRow))}
+      ${tipSection('req', requirements ? [requirements] : [])}
+      ${tipSection('enchant', d.enchants.map(tipRow))}
+      ${tipSection('implicit', d.implicits.map(tipRow))}
       ${runesSectionHtml}
-      ${expHtml}
-      ${footHtml}
+      ${tipSection('mods', d.explicits.map((m) => `<div class="poe-mod-${m.kind}">${escapeHtml(m.text)}</div>`))}
+      ${tipSection('flags', flags)}
     </div>
   `;
 }
 
-function detectPopoverHintSupport() {
-  if (tipPopoverHintChecked) return tipSupportsPopoverHint;
-  tipPopoverHintChecked = true;
-  if (typeof document === 'undefined') return false;
-  try {
-    const probe = document.createElement('div');
-    probe.popover = 'hint';
-    tipSupportsPopoverHint = probe.popover === 'hint';
-  } catch {
-    tipSupportsPopoverHint = false;
-  }
-  return tipSupportsPopoverHint;
+function supportsPopoverHint() {
+  const probe = document.createElement('div');
+  probe.popover = 'hint';
+  return probe.popover === 'hint';
 }
 
 function positionTooltipNearAnchor(trigger, tip) {
@@ -254,7 +216,7 @@ function installGlobalTooltipSync() {
   if (tipGlobalListenersInstalled || typeof document === 'undefined') return;
   tipGlobalListenersInstalled = true;
 
-  if (!detectPopoverHintSupport()) {
+  if (!supportsPopoverHint()) {
     document.addEventListener(
       'beforetoggle',
       (e) => {

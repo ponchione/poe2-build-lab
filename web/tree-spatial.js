@@ -12,6 +12,7 @@ import {
 } from './milestones.js';
 import { resolveActiveEdgeColor } from './tree-render-passes.js';
 import {
+  NOTABLE_ICON_KINDS,
   filterVisibleAscendancyPlates,
   resolveNodeSpriteDimensions,
 } from './tree-sprite-spec.js';
@@ -146,11 +147,7 @@ export function prepareTreeGeometry(geometry) {
       x: node.x,
       y: node.y,
       kind: node.kind,
-      isMajor:
-        node.kind === 'notable' ||
-        node.kind === 'variant' ||
-        node.kind === 'choice' ||
-        node.kind === 'choice_option',
+      isMajor: NOTABLE_ICON_KINDS.has(node.kind),
       dims: resolveNodeSpriteDimensions(node),
       spec: getNodeVisualSpec(node.kind),
       cleanName,
@@ -174,20 +171,10 @@ export function prepareTreeGeometry(geometry) {
     if (!fromNode || !toNode) continue;
     const isCrossAsc = Boolean(fromNode.ascendancy_id) !== Boolean(toNode.ascendancy_id);
     const arc = computeOrbitArcGeometry(fromNode, toNode, edge);
-    const arcGeom =
-      arc.type === 'arc'
-        ? {
-            type: 'arc',
-            cx: arc.cx,
-            cy: arc.cy,
-            radius: arc.radius,
-            startAngle: arc.startAngle,
-            endAngle: arc.endAngle,
-            anticlockwise: arc.anticlockwise,
-            startX: arc.cx + Math.cos(arc.startAngle) * arc.radius,
-            startY: arc.cy + Math.sin(arc.startAngle) * arc.radius,
-          }
-        : { type: 'line' };
+    if (arc.type === 'arc') {
+      arc.startX = arc.cx + Math.cos(arc.startAngle) * arc.radius;
+      arc.startY = arc.cy + Math.sin(arc.startAngle) * arc.radius;
+    }
     preparedEdges.push({
       fromId: fromNode.id,
       toId: toNode.id,
@@ -200,7 +187,7 @@ export function prepareTreeGeometry(geometry) {
       minY: fromNode.y < toNode.y ? fromNode.y : toNode.y,
       maxY: fromNode.y > toNode.y ? fromNode.y : toNode.y,
       isCrossAsc,
-      arc: arcGeom,
+      arc,
     });
   }
 
@@ -292,18 +279,12 @@ export function buildDerivedAllocState(prepared, overview, { progressionStepById
   const activeEdgeBuckets = new Map();
   let newInActCount = 0;
 
-  if (!prepared) {
-    return {
-      viewState, allocById, allocatedGroupIds, canAllocateIds,
-      unallocEdges, futureEdges, activeEdgeBuckets, newInActCount,
-    };
-  }
+  const { preparedNodes = [], preparedEdges = [], geometry } = prepared || {};
+  const classStartId = geometry?.class_start_node_id;
+  const ascStartId = geometry?.ascendancy_start_node_id;
 
-  const classStartId = prepared.geometry.class_start_node_id;
-  const ascStartId = prepared.geometry.ascendancy_start_node_id;
-
-  for (let i = 0; i < prepared.preparedNodes.length; i += 1) {
-    const node = prepared.preparedNodes[i].node;
+  for (let i = 0; i < preparedNodes.length; i += 1) {
+    const node = preparedNodes[i].node;
     const alloc = resolveNodeAllocation(node.id, viewState, { classStartId, ascStartId });
     const progStep = progressionStepById?.get(node.id) || null;
     const firstMs = firstMilestoneByNode.get(node.id) || progStep?.milestone || null;
@@ -323,8 +304,8 @@ export function buildDerivedAllocState(prepared, overview, { progressionStepById
     if (alloc.allocated && node.group_id != null) allocatedGroupIds.add(node.group_id);
   }
 
-  for (let i = 0; i < prepared.preparedEdges.length; i += 1) {
-    const pe = prepared.preparedEdges[i];
+  for (let i = 0; i < preparedEdges.length; i += 1) {
+    const pe = preparedEdges[i];
     const aFrom = allocById.get(pe.fromId);
     const aTo = allocById.get(pe.toId);
     if (aFrom?.allocated && !aTo?.allocated) canAllocateIds.add(pe.toId);

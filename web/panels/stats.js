@@ -27,7 +27,7 @@ export function formatMaxHitRatioMeta(entry) {
   return { label: `${ratioText} vs hit`, title };
 }
 
-function renderBarRow(label, current, floor, ratioMeta = null, passedOverride = null, isImmune = false) {
+function renderBarRow(label, current, floor, ratioMeta, passed, isImmune) {
   const fl = Number(floor || 0);
   if (isImmune || isInfiniteValue(current)) {
     return `
@@ -45,10 +45,7 @@ function renderBarRow(label, current, floor, ratioMeta = null, passedOverride = 
   }
   const val = Number(current || 0);
   const ratio = fl > 0 ? Math.min(100, (val / fl) * 100) : 100;
-  const passed = passedOverride !== null ? passedOverride : val >= fl;
   const statusTone = passed ? 'good' : val >= fl * 0.8 ? 'warn' : 'bad';
-  const ratioLabel = typeof ratioMeta === 'string' ? ratioMeta : ratioMeta?.label || '';
-  const ratioTitle = typeof ratioMeta === 'object' && ratioMeta?.title ? ` title="${escapeHtml(ratioMeta.title)}"` : '';
   return `
     <div class="bar-row">
       <div class="bar-head">
@@ -56,7 +53,7 @@ function renderBarRow(label, current, floor, ratioMeta = null, passedOverride = 
         <span class="bar-values mono">
           <strong class="tone-${statusTone}">${formatInteger(val)}</strong>
           <span class="muted">/ ${formatInteger(fl)}</span>
-          ${ratioLabel ? `<span class="ratio-tag"${ratioTitle}>${escapeHtml(ratioLabel)}</span>` : ''}
+          ${ratioMeta.label ? `<span class="ratio-tag" title="${escapeHtml(ratioMeta.title)}">${escapeHtml(ratioMeta.label)}</span>` : ''}
         </span>
       </div>
       <div class="bar-track"><div class="bar-fill tone-${statusTone}" style="width:${ratio.toFixed(1)}%"></div></div>

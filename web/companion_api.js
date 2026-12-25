@@ -68,7 +68,6 @@ export function applyCompanionSseEvent(prevState, eventName, payload) {
     case 'loot_eval':
     case 'live_updated':
       return { ...base, last_error: null };
-    case 'level_up':
     default:
       return base;
   }
@@ -102,18 +101,21 @@ export function getCompanionIndicator(status, connectionState = 'connecting', mo
   return { dotClass: 'status-idle', label: 'Idle', tone: 'neutral' };
 }
 
-export const ZONE_TAG_BADGES = Object.freeze({
+const ZONE_TAG_BADGES = Object.freeze({
   pinnacle: 'Pinnacle', trial_sekhemas: 'Sekhemas', trial_chaos: 'Chaos',
   conqueror: 'Conqueror', map: 'Map', hideout: 'Hideout',
 });
 
+export function describeZone(zone) {
+  const label = String(zone?.area_name || zone?.area_id || '').trim();
+  return label ? { label, tag: ZONE_TAG_BADGES[String(zone.zone_tag || '').toLowerCase()] || '' } : null;
+}
+
 export function formatCompanionZone(zone) {
-  if (!zone) return null;
-  const label = String(zone.area_name || zone.area_id || '').trim();
-  if (!label) return null;
-  const tag = ZONE_TAG_BADGES[String(zone.zone_tag || '').toLowerCase()] || '';
-  const base = zone.area_level != null ? `${label} · Lv ${zone.area_level}` : label;
-  return tag ? `${base} · ${tag}` : base;
+  const described = describeZone(zone);
+  if (!described) return null;
+  const level = zone.area_level != null ? `Lv ${zone.area_level}` : '';
+  return [described.label, level, described.tag].filter(Boolean).join(' · ');
 }
 
 export function formatShareCodeBanner(pending) {
@@ -121,7 +123,7 @@ export function formatShareCodeBanner(pending) {
   if (!preview) return 'Detected PoB2 Share Code';
   const level = preview.level != null ? preview.level : '?';
   const cls = String(preview.class || 'Unknown').trim();
-  const asc = formatAscendancyName(preview.ascendancy, cls);
+  const asc = formatAscendancyName(preview.ascendancy);
   const classLabel = asc && asc !== cls ? `${cls}/${asc}` : cls || 'Unknown';
   const count = Number(preview.passive_count || 0);
   return `Detected PoB2 Share Code: Lv${level} ${classLabel} (${count} ${count === 1 ? 'passive' : 'passives'})`;
@@ -208,7 +210,7 @@ export function summarizeUpstreamQualification(report, activeSlug = '') {
   };
 }
 
-export function formatShortSha(sha) {
+function formatShortSha(sha) {
   const s = String(sha || '').trim();
   return s ? s.slice(0, 7) : '—';
 }
@@ -220,17 +222,12 @@ export function upstreamUpdateKey(upstream) {
 
 export function formatUpstreamUpdateToast(upstream) {
   if (!upstream?.update_available) return '';
-  const parts = [];
-  const curPob = String(upstream.current_pob2_rev || '').toLowerCase();
-  const remPob = String(upstream.remote_pob2_rev || '').toLowerCase();
-  if (remPob && remPob !== curPob) {
-    parts.push(`PoB2 ${formatShortSha(upstream.current_pob2_rev)}→${formatShortSha(upstream.remote_pob2_rev)}`);
-  }
-  const curTree = String(upstream.current_skilltree_rev || '').toLowerCase();
-  const remTree = String(upstream.remote_skilltree_rev || '').toLowerCase();
-  if (remTree && remTree !== curTree) {
-    parts.push(`Tree ${formatShortSha(upstream.current_skilltree_rev)}→${formatShortSha(upstream.remote_skilltree_rev)}`);
-  }
+  const parts = [
+    ['PoB2', upstream.current_pob2_rev, upstream.remote_pob2_rev],
+    ['Tree', upstream.current_skilltree_rev, upstream.remote_skilltree_rev],
+  ]
+    .filter(([, current, remote]) => remote && String(remote).toLowerCase() !== String(current || '').toLowerCase())
+    .map(([name, current, remote]) => `${name} ${formatShortSha(current)}→${formatShortSha(remote)}`);
   return parts.length ? `PoB2 upstream update available (${parts.join(', ')})` : 'PoB2 upstream update available';
 }
 

@@ -1,7 +1,7 @@
 import { getActiveClientLogger } from './client_log.js';
 import { appendAssetRevision } from './hot_reload.js';
 
-export const CORE_SPRITE_ATLASES = [
+const CORE_SPRITE_ATLASES = [
   'background',
   'group-background',
   'frame',
@@ -23,6 +23,9 @@ export const ATTRIBUTE_ICON_PATHS = {
   dex: 'Art/2DArt/SkillIcons/passives/plusdexterity.png',
   int: 'Art/2DArt/SkillIcons/passives/plusintelligence.png',
 };
+
+/** Kinds that draw icons from the notable set. */
+export const NOTABLE_ICON_KINDS = new Set(['notable', 'variant', 'choice', 'choice_option']);
 
 const DIMS_SMALL = Object.freeze({ iconRadius: 37, frameRadius: 54 });
 const DIMS_CLASS_START = Object.freeze({ iconRadius: 0, frameRadius: 48 });
@@ -117,18 +120,10 @@ export function resolveNodeIconPath(node, allocInfo = null) {
 export function resolveSkillSpriteLookupKeys(node, iconPath, isActive = false) {
   if (!iconPath) return [];
   const state = isActive ? 'Active' : 'Inactive';
-  if (node?.kind === 'keystone') {
-    return [`keystone${state}:${iconPath}`, `notable${state}:${iconPath}`, `normal${state}:${iconPath}`];
-  }
-  if (
-    node?.kind === 'notable' ||
-    node?.kind === 'variant' ||
-    node?.kind === 'choice' ||
-    node?.kind === 'choice_option'
-  ) {
-    return [`notable${state}:${iconPath}`, `normal${state}:${iconPath}`, `keystone${state}:${iconPath}`];
-  }
-  return [`normal${state}:${iconPath}`, `notable${state}:${iconPath}`, `keystone${state}:${iconPath}`];
+  let groups = ['normal', 'notable', 'keystone'];
+  if (node?.kind === 'keystone') groups = ['keystone', 'notable', 'normal'];
+  else if (NOTABLE_ICON_KINDS.has(node?.kind)) groups = ['notable', 'normal', 'keystone'];
+  return groups.map((group) => `${group}${state}:${iconPath}`);
 }
 
 export function computeMainCircleAngle(startNode, centerX = 0, centerY = 0) {
@@ -225,7 +220,6 @@ export function createAtlasRegistry({
 
   function loadImageViaElement(name, entry, url, isPriority) {
     if (!ResolvedImageCtor) {
-      entry.failed = true;
       markSettled(name, isPriority, false);
       return;
     }
@@ -236,7 +230,6 @@ export function createAtlasRegistry({
       finalizeEntry(name, entry, isPriority);
     };
     img.onerror = () => {
-      entry.failed = true;
       getActiveClientLogger()?.reportSpriteError({ atlas: name, url, reason: 'image load failed' });
       markSettled(name, isPriority, false);
     };
@@ -245,7 +238,7 @@ export function createAtlasRegistry({
 
   function ensureAtlas(name, isPriority = true) {
     if (!name || atlases.has(name)) return;
-    const entry = { frames: null, image: null, ready: false, failed: false, spriteCache: new Map() };
+    const entry = { frames: null, image: null, ready: false, spriteCache: new Map() };
     atlases.set(name, entry);
     if (isPriority) pendingPriority.add(name);
 
@@ -255,7 +248,6 @@ export function createAtlasRegistry({
       return;
     }
     if (isOffline || !fetchFn) {
-      entry.failed = true;
       markSettled(name, isPriority, false);
       return;
     }
@@ -266,6 +258,15 @@ export function createAtlasRegistry({
     const manifestPromise = fetchFn(jsonUrl, { headers: { Accept: 'application/json' } })
       .then((res) => (res.ok ? res.json() : null))
       .catch(() => null);
+    const applyManifest = (manifest) => {
+      if (!manifest?.frames) {
+        getActiveClientLogger()?.reportSpriteError({ atlas: name, url: jsonUrl, reason: 'manifest missing' });
+        markSettled(name, isPriority, false);
+        return false;
+      }
+      entry.frames = manifest.frames;
+      return true;
+    };
 
     if (canUseImageBitmap) {
       const bitmapPromise = fetchFn(webpUrl)
@@ -273,13 +274,7 @@ export function createAtlasRegistry({
         .then((blob) => (blob ? globalThis.createImageBitmap(blob) : null))
         .catch(() => null);
       Promise.all([manifestPromise, bitmapPromise]).then(([manifest, bitmap]) => {
-        if (!manifest?.frames) {
-          entry.failed = true;
-          getActiveClientLogger()?.reportSpriteError({ atlas: name, url: jsonUrl, reason: 'manifest missing' });
-          markSettled(name, isPriority, false);
-          return;
-        }
-        entry.frames = manifest.frames;
+        if (!applyManifest(manifest)) return;
         if (bitmap) {
           entry.image = bitmap;
           finalizeEntry(name, entry, isPriority);
@@ -291,21 +286,9 @@ export function createAtlasRegistry({
     }
 
     manifestPromise.then((manifest) => {
-      if (!manifest?.frames) {
-        entry.failed = true;
-        getActiveClientLogger()?.reportSpriteError({ atlas: name, url: jsonUrl, reason: 'manifest missing' });
-        markSettled(name, isPriority, false);
-        return;
-      }
-      entry.frames = manifest.frames;
-      finalizeEntry(name, entry, isPriority);
+      if (applyManifest(manifest)) finalizeEntry(name, entry, isPriority);
     });
     loadImageViaElement(name, entry, webpUrl, isPriority);
-  }
-
-  function requestAtlas(name) {
-    if (!name || atlases.has(name)) return;
-    ensureAtlas(name, false);
   }
 
   function clear() {
@@ -333,5 +316,5 @@ export function createAtlasRegistry({
     flushDeferredIfReady();
   }
 
-  return { atlases, ensureForGeometry, requestAtlas, clear };
+  return { atlases, ensureForGeometry, requestAtlas: (name) => ensureAtlas(name, false), clear };
 }

@@ -20,7 +20,7 @@ function describeUnplannedSkill(gemId, planned, loadouts, at) {
   return `${reason} It ${loadouts.slice(0, at).some(runsIt) ? 'returns' : 'starts'} in ${later.label}.`;
 }
 
-export function buildSkillCards(roadmap, milestone) {
+function buildSkillCards(roadmap, milestone) {
   const loadouts = roadmap?.loadouts || [];
   const at = loadouts.findIndex((l) => l.milestone === milestone);
   if (at < 0) return null;

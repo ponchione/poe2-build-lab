@@ -12,7 +12,6 @@ import {
   writeSavedLayoutMode,
 } from './app_chrome.js';
 import { createClientLogger, installGlobalClientLogger, setActiveClientLogger } from './client_log.js';
-import { resolveRovingIndex } from './core.js';
 import {
   ensureGameAssetsLoaded,
   loadGameAssets,
@@ -118,7 +117,6 @@ export async function bootstrapApp() {
     tablistEl, tabBtns, inspectorBody,
     getActiveTab: () => appState.activeTab,
     onSelectTab: setWorkbenchTab,
-    resolveRovingIndexFn: resolveRovingIndex,
   });
 
   let headerPanel = null, statsPanel = null, skillsPanel = null, gearPanel = null;

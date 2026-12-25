@@ -52,11 +52,11 @@ import {
 import { ApiError, createApiClient, detectBootstrapMode } from './api.js';
 import {
   loadGameAssets,
+  resetGameAssetsCache,
   resolveItemArt,
   resolveRuneIcon,
   resolveSkillIcon,
   resolveSupportArt,
-  setGameAssetsForTest,
 } from './game_assets.js';
 import { renderGearCardsHtml, renderGearPaperdollHtml } from './panels/gear_paperdoll.js';
 import { renderGearTargetsHtml } from './panels/gear_targets.js';
@@ -1930,7 +1930,7 @@ test('Game assets resolver, PoE 2 tooltips, rune sockets, and Mobalytics paper-d
   assert.ok(cardsHtml.includes('data:image/webp;base64,BOW'));
   assert.ok(cardsHtml.includes('gear-rune-chip'));
 
-  setGameAssetsForTest(null, 'live');
+  resetGameAssetsCache();
 });
 
 test('Tree Steps shows one act, keeps free rewards apart, and marks the next point on the canvas', () => {

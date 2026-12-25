@@ -233,47 +233,31 @@ async function main() {
     }
   });
 
-  const rl = createInterface({ input: child.stdout });
-  const lineQueue = [];
-  const lineWaiters = [];
-  let closed = false;
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
 
-  rl.on('line', (line) => {
-    if (lineWaiters.length > 0) {
-      const waiter = lineWaiters.shift();
-      clearTimeout(waiter.timer);
-      waiter.resolve(line);
-    } else {
-      lineQueue.push(line);
-    }
-  });
+  async function nextLine() {
+    const { value, done } = await lines.next();
+    if (!done) return value;
+    await closed;
+    throw new Error(
+      `Worker exited unexpectedly (code=${child.exitCode}, signal=${child.signalCode}); stderr:\n${stderrBuf}`
+    );
+  }
 
-  child.once('exit', (code, signal) => {
-    closed = true;
-    while (lineWaiters.length > 0) {
-      const waiter = lineWaiters.shift();
-      clearTimeout(waiter.timer);
-      waiter.reject(
-        new Error(`Worker exited unexpectedly (code=${code}, signal=${signal}); stderr:\n${stderrBuf}`)
+  async function readLine(timeoutMs) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`Timed out after ${timeoutMs}ms waiting for worker frame; stderr:\n${stderrBuf}`)),
+        timeoutMs
       );
-    }
-  });
-
-  function readLine(timeoutMs) {
-    if (lineQueue.length > 0) {
-      return Promise.resolve(lineQueue.shift());
-    }
-    if (closed) {
-      return Promise.reject(new Error(`Worker already exited; stderr:\n${stderrBuf}`));
-    }
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = lineWaiters.findIndex((w) => w.resolve === resolve);
-        if (idx !== -1) lineWaiters.splice(idx, 1);
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for worker frame; stderr:\n${stderrBuf}`));
-      }, timeoutMs);
-      lineWaiters.push({ resolve, reject, timer });
     });
+    try {
+      return await Promise.race([nextLine(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   let nextReqId = 1;

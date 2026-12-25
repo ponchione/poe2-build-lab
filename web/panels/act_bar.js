@@ -3,7 +3,7 @@
  */
 
 import { escapeHtml } from '../core.js';
-import { bindRovingFocus } from '../live_state.js';
+import { bindRovingFocus, supportsFocusgroup } from '../live_state.js';
 import {
   MILESTONES_ORDER,
   MILESTONE_LABELS,
@@ -12,8 +12,14 @@ import {
   stepMilestone,
 } from '../milestones.js';
 
+const isAriaDisabled = (btn) => btn.getAttribute('aria-disabled') === 'true';
+
+function setAriaDisabled(btn, disabled) {
+  if (disabled) btn.setAttribute('aria-disabled', 'true');
+  else btn.removeAttribute('aria-disabled');
+}
+
 export function mountActSplitBar(container, { mode = 'live', onSelectMilestone } = {}) {
-  if (!container) return null;
   const isOffline = mode === 'offline';
 
   container.innerHTML = `
@@ -23,7 +29,7 @@ export function mountActSplitBar(container, { mode = 'live', onSelectMilestone }
       <div class="act-split-group" role="group" aria-label="Act splits">
         ${MILESTONES_ORDER.map((m) => {
           const meta = MILESTONE_META[m];
-          const label = MILESTONE_LABELS[m] || m;
+          const label = MILESTONE_LABELS[m];
           return `<button type="button" class="act-split-btn" data-act-btn="${m}" aria-pressed="false" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)} · Lv ${meta.level}">${escapeHtml(meta.shortBtn)}</button>`;
         }).join('')}
       </div>
@@ -35,17 +41,13 @@ export function mountActSplitBar(container, { mode = 'live', onSelectMilestone }
   const prevBtn = container.querySelector('[data-act-step="-1"]');
   const nextBtn = container.querySelector('[data-act-step="1"]');
   const splitBtns = Array.from(container.querySelectorAll('[data-act-btn]'));
-  const focusableBtns = [prevBtn, ...splitBtns, nextBtn].filter(Boolean);
+  const focusableBtns = [prevBtn, ...splitBtns, nextBtn];
 
   let activeMilestone = 'endgame';
-  let availableSet = new Set(MILESTONES_ORDER);
-  let isSyncing = false;
-
-  const hasNativeFocusgroup =
-    typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype;
+  let allowedList = MILESTONES_ORDER;
 
   function syncFallbackTabIndices(focusTarget = null) {
-    if (hasNativeFocusgroup) return;
+    if (supportsFocusgroup()) return;
     const preferred =
       focusTarget ||
       splitBtns.find((b) => b.dataset.actBtn === activeMilestone) ||
@@ -57,28 +59,16 @@ export function mountActSplitBar(container, { mode = 'live', onSelectMilestone }
     onSelect: (target) => { syncFallbackTabIndices(target); target?.focus(); },
   });
 
-  function triggerSelect(ms) {
-    if (isSyncing || !ms || ms === activeMilestone) return;
-    if (!availableSet.has(ms)) return;
-    onSelectMilestone?.(ms);
-  }
-
-  for (const btn of splitBtns) {
+  function bindSelect(btn, resolveMilestone) {
     btn.addEventListener('click', () => {
-      if (btn.getAttribute('aria-disabled') === 'true') return;
-      triggerSelect(btn.dataset.actBtn);
+      if (isAriaDisabled(btn)) return;
+      const ms = resolveMilestone();
+      if (ms !== activeMilestone && allowedList.includes(ms)) onSelectMilestone?.(ms);
     });
   }
-
-  prevBtn?.addEventListener('click', () => {
-    if (prevBtn.getAttribute('aria-disabled') === 'true') return;
-    triggerSelect(stepMilestone(activeMilestone, -1, Array.from(availableSet)));
-  });
-
-  nextBtn?.addEventListener('click', () => {
-    if (nextBtn.getAttribute('aria-disabled') === 'true') return;
-    triggerSelect(stepMilestone(activeMilestone, 1, Array.from(availableSet)));
-  });
+  for (const btn of splitBtns) bindSelect(btn, () => btn.dataset.actBtn);
+  bindSelect(prevBtn, () => stepMilestone(activeMilestone, -1, allowedList));
+  bindSelect(nextBtn, () => stepMilestone(activeMilestone, 1, allowedList));
 
   function update({
     milestone = activeMilestone,
@@ -87,61 +77,43 @@ export function mountActSplitBar(container, { mode = 'live', onSelectMilestone }
     availableMilestones = null,
     loading = false,
   } = {}) {
-    isSyncing = true;
-    try {
-      activeMilestone = normalizeMilestone(milestone, activeMilestone);
-      const allowedList =
-        isOffline && Array.isArray(availableMilestones) && availableMilestones.length > 0
-          ? MILESTONES_ORDER.filter((m) => availableMilestones.includes(m))
-          : MILESTONES_ORDER;
-      availableSet = new Set(allowedList);
+    activeMilestone = normalizeMilestone(milestone, activeMilestone);
+    allowedList =
+      isOffline && Array.isArray(availableMilestones) && availableMilestones.length > 0
+        ? MILESTONES_ORDER.filter((m) => availableMilestones.includes(m))
+        : MILESTONES_ORDER;
 
-      const stagedByMs = new Map(
-        (Array.isArray(stagedMilestones) ? stagedMilestones : []).map((s) => [s.milestone, s])
-      );
+    const stagedByMs = new Map(
+      (Array.isArray(stagedMilestones) ? stagedMilestones : []).map((s) => [s.milestone, s])
+    );
 
-      for (const btn of splitBtns) {
-        const ms = btn.dataset.actBtn;
-        const isActive = ms === activeMilestone;
-        const isAvailable = availableSet.has(ms);
-        const stage = stagedByMs.get(ms);
-        const meta = MILESTONE_META[ms];
-        const label = MILESTONE_LABELS[ms] || ms;
+    for (const btn of splitBtns) {
+      const ms = btn.dataset.actBtn;
+      const isActive = ms === activeMilestone;
+      const isAvailable = allowedList.includes(ms);
+      const stage = stagedByMs.get(ms);
+      const meta = MILESTONE_META[ms];
+      const label = MILESTONE_LABELS[ms];
 
-        btn.setAttribute('aria-pressed', String(isActive));
-        btn.toggleAttribute('focusgroupstart', isActive);
-        if (!isAvailable) {
-          btn.setAttribute('aria-disabled', 'true');
-        } else {
-          btn.removeAttribute('aria-disabled');
-        }
-        btn.dataset.hasOverride = stage?.has_override ? 'true' : 'false';
-        btn.dataset.isLiveCurrent = liveMilestone === ms ? 'true' : 'false';
+      btn.setAttribute('aria-pressed', String(isActive));
+      btn.toggleAttribute('focusgroupstart', isActive);
+      setAriaDisabled(btn, !isAvailable);
+      btn.dataset.hasOverride = stage?.has_override ? 'true' : 'false';
+      btn.dataset.isLiveCurrent = liveMilestone === ms ? 'true' : 'false';
 
-        const ptsPart = stage && Number.isFinite(stage.point_count) ? ` · ${stage.point_count} pts` : '';
-        const srcPart = stage?.has_override ? ' · Custom Split' : '';
-        const livePart = liveMilestone === ms ? ' · Current Character Act' : '';
-        btn.title = isAvailable
-          ? `${label} · Lv ${stage?.level || meta.level}${ptsPart}${srcPart}${livePart}`
-          : `${label} not embedded in this offline snapshot`;
-      }
-
-      const activeIdx = allowedList.indexOf(activeMilestone);
-      const atStart = activeIdx <= 0;
-      const atEnd = activeIdx < 0 || activeIdx >= allowedList.length - 1;
-      if (prevBtn) {
-        if (atStart) prevBtn.setAttribute('aria-disabled', 'true');
-        else prevBtn.removeAttribute('aria-disabled');
-      }
-      if (nextBtn) {
-        if (atEnd) nextBtn.setAttribute('aria-disabled', 'true');
-        else nextBtn.removeAttribute('aria-disabled');
-      }
-      toolbar?.classList.toggle('is-loading', Boolean(loading));
-      syncFallbackTabIndices();
-    } finally {
-      isSyncing = false;
+      const ptsPart = stage && Number.isFinite(stage.point_count) ? ` · ${stage.point_count} pts` : '';
+      const srcPart = stage?.has_override ? ' · Custom Split' : '';
+      const livePart = liveMilestone === ms ? ' · Current Character Act' : '';
+      btn.title = isAvailable
+        ? `${label} · Lv ${stage?.level || meta.level}${ptsPart}${srcPart}${livePart}`
+        : `${label} not embedded in this offline snapshot`;
     }
+
+    const activeIdx = allowedList.indexOf(activeMilestone);
+    setAriaDisabled(prevBtn, activeIdx <= 0);
+    setAriaDisabled(nextBtn, activeIdx < 0 || activeIdx >= allowedList.length - 1);
+    toolbar.classList.toggle('is-loading', Boolean(loading));
+    syncFallbackTabIndices();
   }
 
   update({ milestone: activeMilestone });

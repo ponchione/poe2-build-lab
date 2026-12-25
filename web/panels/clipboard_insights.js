@@ -1,11 +1,11 @@
 import { escapeHtml, formatSignedDelta } from '../core.js';
 
 const CI_KIND_META = Object.freeze({
-  waystone: { label: 'Waystone', badgeClass: 'badge-warn' },
-  precursor_tablet: { label: 'Tablet', badgeClass: 'badge-info' },
-  gem: { label: 'Gem', badgeClass: 'badge-accent' },
-  uncut_gem: { label: 'Uncut Gem', badgeClass: 'badge-gold' },
-  socketable: { label: 'Socketable', badgeClass: 'badge-info' },
+  waystone: { label: 'Waystone', badgeClass: 'badge-warn', renderBody: ciRenderWaystoneBody },
+  precursor_tablet: { label: 'Tablet', badgeClass: 'badge-info', renderBody: ciRenderTabletBody },
+  gem: { label: 'Gem', badgeClass: 'badge-accent', renderBody: ciRenderGemBody },
+  uncut_gem: { label: 'Uncut Gem', badgeClass: 'badge-gold', renderBody: ciRenderUncutGemBody },
+  socketable: { label: 'Socketable', badgeClass: 'badge-info', renderBody: ciRenderSocketableBody },
 });
 
 const CI_SEVERITY_META = Object.freeze({
@@ -20,6 +20,8 @@ const CI_UNCUT_ACTION_META = Object.freeze({
   upgrade_tier: { label: 'UPGRADE TIER', badgeClass: 'badge-gold' },
   upgrade_level: { label: 'UPGRADE LVL', badgeClass: 'badge-accent' },
 });
+
+const ciArray = (value) => (Array.isArray(value) ? value : []);
 
 function ciFormatTime(iso) {
   if (!iso) return '';
@@ -60,26 +62,50 @@ function ciRenderMetaDl(pairs) {
   return `<dl class="insight-meta-dl">${valid.map(([k, v]) => `<div class="insight-meta-item"><dt>${escapeHtml(k)}</dt><dd class="mono">${escapeHtml(String(v))}</dd></div>`).join('')}</dl>`;
 }
 
+function ciRenderList(rows) {
+  return `<ul class="compact-list">${rows.join('')}</ul>`;
+}
+
+const ciRenderItem = (text) => `<li>${escapeHtml(text)}</li>`;
+
+function ciRenderDisclosure(label, rows) {
+  return rows.length ? `<details class="insight-disclosure"><summary>${label} (${rows.length})</summary>${ciRenderList(rows)}</details>` : '';
+}
+
+function ciRenderTable(tableId, { className, caption, headers, rows }) {
+  const captionId = escapeHtml(tableId);
+  return `<div tabindex="0" role="region" aria-labelledby="${captionId}" class="table-wrap insight-table-wrap">
+        <table class="data-table ${className}">
+          <caption id="${captionId}" class="visually-hidden">${caption}</caption>
+          <thead><tr>${headers.map((header) => `<th scope="col">${header}</th>`).join('')}</tr></thead>
+          <tbody>${rows.join('')}</tbody>
+        </table>
+      </div>`;
+}
+
+function ciRenderDeltaCell(change) {
+  const { delta, pct } = change || {};
+  return `<td class="mono ${(delta || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${escapeHtml(formatSignedDelta(delta, pct))}</td>`;
+}
+
 function ciRenderWaystoneBody(detail) {
-  const ws = detail?.waystone || {};
-  const def = detail?.defenses || {};
-  const flagged = Array.isArray(detail?.flagged_mods) ? detail.flagged_mods : [];
-  const compounds = Array.isArray(detail?.compound_warnings) ? detail.compound_warnings : [];
-  const allMods = Array.isArray(ws.mods) ? ws.mods : [];
+  const ws = detail.waystone || {};
+  const def = detail.defenses || {};
+  const flagged = ciArray(detail.flagged_mods);
   const metaHtml = ciRenderMetaDl([
     ['Tier', ws.tier != null ? `T${ws.tier}` : null],
     ['Area', ws.area_level != null ? `Lv ${ws.area_level}` : null],
-    ['Drop', ws.waystone_drop_chance_pct != null ? `${ciFormatSignedNum(ws.waystone_drop_chance_pct, '%')}` : null],
+    ['Drop', ws.waystone_drop_chance_pct != null ? ciFormatSignedNum(ws.waystone_drop_chance_pct, '%') : null],
     ['Quant / Rarity', ws.item_quantity_pct != null || ws.item_rarity_pct != null ? `${ws.item_quantity_pct ?? 0}% / ${ws.item_rarity_pct ?? 0}%` : null],
     ['Pack Size', ws.pack_size_pct != null ? `+${ws.pack_size_pct}%` : null],
-    ['Revives', ws.revives_available != null ? `${ws.revives_available}` : null],
+    ['Revives', ws.revives_available],
     ['Overcaps F/C/L', def.fire_res != null ? `${Math.round(def.fire_overcap || 0)}/${Math.round(def.cold_overcap || 0)}/${Math.round(def.lightning_overcap || 0)}%` : null],
     ['Mods', `${detail.danger_count || 0} danger · ${detail.caution_count || 0} caution · ${detail.safe_mod_count || 0} safe`],
   ]);
 
-  const compoundHtml = compounds.length
-    ? compounds.map((w) => `<div class="alert alert-bad" role="alert">${escapeHtml(w)}</div>`).join('')
-    : '';
+  const compoundHtml = ciArray(detail.compound_warnings)
+    .map((w) => `<div class="alert alert-bad" role="alert">${escapeHtml(w)}</div>`)
+    .join('');
 
   const flaggedHtml = flagged.length
     ? `<ul class="insight-mod-list">${flagged.map((m) => {
@@ -91,43 +117,41 @@ function ciRenderWaystoneBody(detail) {
     : `<p class="muted small-code">No build-breaking or cautionary modifiers detected against current PoB2 defenses.</p>`;
 
   const flaggedNorms = new Set(flagged.map((m) => String(m.mod_line || '').toLowerCase()));
-  const otherMods = allMods.filter((m) => !flaggedNorms.has(String(m.normalized || '').toLowerCase()));
-  const otherModsHtml = otherMods.length
-    ? `<details class="insight-disclosure"><summary>Safe / Unflagged Modifiers (${otherMods.length})</summary><ul class="compact-list">${otherMods.map((m) => `<li>${escapeHtml(m.normalized)}${m.affix_name ? ` <span class="muted small-code">(${escapeHtml(m.affix_name)})</span>` : ''}</li>`).join('')}</ul></details>`
-    : '';
+  const otherModRows = ciArray(ws.mods)
+    .filter((m) => !flaggedNorms.has(String(m.normalized || '').toLowerCase()))
+    .map((m) => `<li>${escapeHtml(m.normalized)}${m.affix_name ? ` <span class="muted small-code">(${escapeHtml(m.affix_name)})</span>` : ''}</li>`);
 
-  return `${metaHtml}${compoundHtml}${flaggedHtml}${otherModsHtml}`;
+  return `${metaHtml}${compoundHtml}${flaggedHtml}${ciRenderDisclosure('Safe / Unflagged Modifiers', otherModRows)}`;
 }
 
 function ciRenderTabletBody(detail) {
-  const imp = Array.isArray(detail?.implicit_mods) ? detail.implicit_mods : [];
-  const exp = Array.isArray(detail?.explicit_mods) ? detail.explicit_mods : [];
   const metaHtml = ciRenderMetaDl([
-    ['Type', detail?.tablet_type],
-    ['Rarity', detail?.rarity],
-    ['Uses', detail?.uses_remaining != null ? `${detail.uses_remaining}` : null],
-    ['Maps in Range', detail?.maps_in_range != null ? `${detail.maps_in_range}` : null],
-    ['Item Level', detail?.item_level != null ? `${detail.item_level}` : null],
-    ['Corrupted', detail?.corrupted ? 'Yes' : null],
+    ['Type', detail.tablet_type],
+    ['Rarity', detail.rarity],
+    ['Uses', detail.uses_remaining],
+    ['Maps in Range', detail.maps_in_range],
+    ['Item Level', detail.item_level],
+    ['Corrupted', detail.corrupted ? 'Yes' : null],
   ]);
-  const all = [...imp.map((m) => `[implicit] ${m}`), ...exp];
-  const modsHtml = all.length
-    ? `<ul class="compact-list">${all.map((m) => `<li>${escapeHtml(m)}</li>`).join('')}</ul>`
+  const mods = [...ciArray(detail.implicit_mods).map((m) => `[implicit] ${m}`), ...ciArray(detail.explicit_mods)];
+  const modsHtml = mods.length
+    ? ciRenderList(mods.map(ciRenderItem))
     : `<p class="muted small-code">No explicit tablet modifiers parsed.</p>`;
   return `${metaHtml}${modsHtml}`;
 }
 
 function ciRenderGemBody(detail) {
-  const p = detail?.parsed || {};
-  const matches = Array.isArray(detail?.planned_matches) ? detail.planned_matches : [];
-  const probe = detail?.support_probe || null;
+  const p = detail.parsed || {};
+  const matches = ciArray(detail.planned_matches);
+  const probe = detail.support_probe;
+  const tier = p.tier ?? (detail.db_match?.tier || null);
   const metaHtml = ciRenderMetaDl([
     ['Kind', p.gem_kind],
     ['Level / Quality', `Lv ${p.level || 1}${p.quality ? ` / ${p.quality}%` : ''}`],
-    ['Sockets', p.sockets != null ? `${p.sockets}` : null],
-    ['Tier', p.tier != null ? `T${p.tier}` : detail?.db_match?.tier ? `T${detail.db_match.tier}` : null],
-    ['Spirit', p.spirit_reservation != null ? `${p.spirit_reservation}` : null],
-    ['Status', String(detail?.status || '').replace(/_/g, ' ')],
+    ['Sockets', p.sockets],
+    ['Tier', tier != null ? `T${tier}` : null],
+    ['Spirit', p.spirit_reservation],
+    ['Status', String(detail.status || '').replace(/_/g, ' ')],
   ]);
   const matchesHtml = matches.length
     ? `<ul class="insight-mod-list">${matches.map((m) => {
@@ -145,68 +169,54 @@ function ciRenderGemBody(detail) {
 }
 
 function ciRenderUncutGemBody(detail, tableId) {
-  const p = detail?.parsed || {};
-  const recs = Array.isArray(detail?.recommendations) ? detail.recommendations : [];
-  const sat = Array.isArray(detail?.already_satisfied) ? detail.already_satisfied : [];
-  const fut = Array.isArray(detail?.future_unlocks) ? detail.future_unlocks : [];
-  const tierLabel = p.gem_kind === 'support' ? `Tier ${p.level_or_tier || 1}` : `Level ${p.level_or_tier || 1}`;
+  const p = detail.parsed || {};
+  const recs = ciArray(detail.recommendations);
+  const tierLabel = `${p.gem_kind === 'support' ? 'Tier' : 'Level'} ${p.level_or_tier || 1}`;
   const metaHtml = ciRenderMetaDl([
     ['Uncut Type', p.name || p.gem_kind],
     ['Cut Budget', tierLabel],
-    ['Baseline', detail?.has_live_spec ? 'Planned vs Live' : 'Planned Spec'],
+    ['Baseline', detail.has_live_spec ? 'Planned vs Live' : 'Planned Spec'],
     ['Matches', `${recs.length} actionable`],
   ]);
   const tableHtml = recs.length
-    ? `<div tabindex="0" role="region" aria-labelledby="${escapeHtml(tableId)}" class="table-wrap insight-table-wrap">
-        <table class="data-table insight-uncut-table">
-          <caption id="${escapeHtml(tableId)}" class="visually-hidden">Uncut gem recommendations</caption>
-          <thead><tr><th scope="col">Action</th><th scope="col">Gem</th><th scope="col">Group</th><th scope="col">Reason</th></tr></thead>
-          <tbody>${recs.map((r) => {
-            const act = CI_UNCUT_ACTION_META[r.action] || { label: String(r.action || 'CUT').toUpperCase(), badgeClass: 'badge-info' };
-            const attrTag = r.attr ? ` <span class="muted small-code">(${escapeHtml(r.attr)} T${r.gem_tier || 0})</span>` : '';
-            return `<tr><td><span class="badge ${act.badgeClass}">${escapeHtml(act.label)}</span></td><th scope="row"><strong>${escapeHtml(r.gem_name)}</strong>${attrTag}</th><td class="small-code">${r.group_index ? `#${r.group_index} ` : ''}${escapeHtml(r.group_label)}</td><td>${escapeHtml(r.reason)}</td></tr>`;
-          }).join('')}</tbody>
-        </table>
-      </div>`
+    ? ciRenderTable(tableId, {
+        className: 'insight-uncut-table',
+        caption: 'Uncut gem recommendations',
+        headers: ['Action', 'Gem', 'Group', 'Reason'],
+        rows: recs.map((r) => {
+          const act = CI_UNCUT_ACTION_META[r.action] || { label: String(r.action || 'CUT').toUpperCase(), badgeClass: 'badge-info' };
+          const attrTag = r.attr ? ` <span class="muted small-code">(${escapeHtml(r.attr)} T${r.gem_tier || 0})</span>` : '';
+          return `<tr><td><span class="badge ${act.badgeClass}">${escapeHtml(act.label)}</span></td><th scope="row"><strong>${escapeHtml(r.gem_name)}</strong>${attrTag}</th><td class="small-code">${r.group_index ? `#${r.group_index} ` : ''}${escapeHtml(r.group_label)}</td><td>${escapeHtml(r.reason)}</td></tr>`;
+        }),
+      })
     : `<p class="muted small-code">No planned gems need cutting or upgrading at ${escapeHtml(tierLabel)}.</p>`;
-  const extraParts = [];
-  if (sat.length) {
-    extraParts.push(`<details class="insight-disclosure"><summary>Already Satisfied (${sat.length})</summary><ul class="compact-list">${sat.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ul></details>`);
-  }
-  if (fut.length) {
-    extraParts.push(`<details class="insight-disclosure"><summary>Higher-Tier Planned Unlocks (${fut.length})</summary><ul class="compact-list">${fut.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ul></details>`);
-  }
-  return `${metaHtml}${tableHtml}${extraParts.join('')}`;
+  const satisfiedHtml = ciRenderDisclosure('Already Satisfied', ciArray(detail.already_satisfied).map(ciRenderItem));
+  const unlocksHtml = ciRenderDisclosure('Higher-Tier Planned Unlocks', ciArray(detail.future_unlocks).map(ciRenderItem));
+  return `${metaHtml}${tableHtml}${satisfiedHtml}${unlocksHtml}`;
 }
 
 function ciRenderSocketableBody(detail, tableId) {
-  const p = detail?.parsed || {};
-  const sims = Array.isArray(detail?.slot_simulations) ? detail.slot_simulations : [];
-  const warns = Array.isArray(detail?.warnings) ? detail.warnings : [];
+  const sims = ciArray(detail.slot_simulations);
   const metaHtml = ciRenderMetaDl([
-    ['Socketable', p.name],
-    ['Type', detail?.db_rune?.mod_type || 'Socketable'],
-    ['Weapon Set', detail?.weapon_set ? `WS ${detail.weapon_set}` : null],
-    ['Best Slot', detail?.best_slot || 'None'],
+    ['Socketable', detail.parsed?.name],
+    ['Type', detail.db_rune?.mod_type || 'Socketable'],
+    ['Weapon Set', detail.weapon_set ? `WS ${detail.weapon_set}` : null],
+    ['Best Slot', detail.best_slot || 'None'],
   ]);
-  const warnHtml = warns.map((w) => `<div class="alert alert-warn">${escapeHtml(w)}</div>`).join('');
+  const warnHtml = ciArray(detail.warnings).map((w) => `<div class="alert alert-warn">${escapeHtml(w)}</div>`).join('');
   const tableHtml = sims.length
-    ? `<div tabindex="0" role="region" aria-labelledby="${escapeHtml(tableId)}" class="table-wrap insight-table-wrap">
-        <table class="data-table insight-rune-table">
-          <caption id="${escapeHtml(tableId)}" class="visually-hidden">PoB2 rune socket slot simulations</caption>
-          <thead><tr><th scope="col">Slot</th><th scope="col">DPS Δ</th><th scope="col">EHP Δ</th><th scope="col">Phys Max Δ</th><th scope="col">Res / Spirit Δ</th></tr></thead>
-          <tbody>${sims.map((s, idx) => {
-            const dps = s.dps_delta || {};
-            const ehp = s.ehp_delta || {};
-            const phys = s.phys_max_hit_delta || {};
-            const modeTag = s.replaced_rune ? `replaces ${s.replaced_rune}` : s.socket_mode === 'fill_open' ? 'open socket' : 'add socket';
-            const bestTag = idx === 0 && detail?.best_slot === s.slot ? `<span class="badge badge-gold">BEST</span> ` : '';
-            const unpTag = Array.isArray(s.unparsed_lines) && s.unparsed_lines.length ? ` <span class="badge badge-warn">UNPARSED</span>` : '';
-            return `<tr><th scope="row">${bestTag}<strong>${escapeHtml(s.slot)}</strong>${unpTag}<div class="muted small-code">${escapeHtml(s.item_name)} · ${escapeHtml(modeTag)}</div><div class="muted small-code">${escapeHtml((s.applied_lines || []).join(' · '))}</div></th><td class="mono ${(dps.delta || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${escapeHtml(formatSignedDelta(dps.delta, dps.pct))}</td><td class="mono ${(ehp.delta || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${escapeHtml(formatSignedDelta(ehp.delta, ehp.pct))}</td><td class="mono ${(phys.delta || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${escapeHtml(formatSignedDelta(phys.delta, phys.pct))}</td><td class="mono small-code">${escapeHtml(ciFormatResDeltaGroup(s))}</td></tr>`;
-          }).join('')}</tbody>
-        </table>
-      </div>`
-    : `<p class="muted small-code">No eligible equipped items matched this socketable on WS ${escapeHtml(String(detail?.weapon_set || 1))}.</p>`;
+    ? ciRenderTable(tableId, {
+        className: 'insight-rune-table',
+        caption: 'PoB2 rune socket slot simulations',
+        headers: ['Slot', 'DPS Δ', 'EHP Δ', 'Phys Max Δ', 'Res / Spirit Δ'],
+        rows: sims.map((s, idx) => {
+          const modeTag = s.replaced_rune ? `replaces ${s.replaced_rune}` : s.socket_mode === 'fill_open' ? 'open socket' : 'add socket';
+          const bestTag = idx === 0 && detail.best_slot === s.slot ? `<span class="badge badge-gold">BEST</span> ` : '';
+          const unpTag = ciArray(s.unparsed_lines).length ? ` <span class="badge badge-warn">UNPARSED</span>` : '';
+          return `<tr><th scope="row">${bestTag}<strong>${escapeHtml(s.slot)}</strong>${unpTag}<div class="muted small-code">${escapeHtml(s.item_name)} · ${escapeHtml(modeTag)}</div><div class="muted small-code">${escapeHtml((s.applied_lines || []).join(' · '))}</div></th>${ciRenderDeltaCell(s.dps_delta)}${ciRenderDeltaCell(s.ehp_delta)}${ciRenderDeltaCell(s.phys_max_hit_delta)}<td class="mono small-code">${escapeHtml(ciFormatResDeltaGroup(s))}</td></tr>`;
+        }),
+      })
+    : `<p class="muted small-code">No eligible equipped items matched this socketable on WS ${escapeHtml(String(detail.weapon_set || 1))}.</p>`;
   return `${metaHtml}${warnHtml}${tableHtml}`;
 }
 
@@ -232,14 +242,7 @@ export function renderClipboardInsightCardHtml(insight, { idPrefix = 'ci' } = {}
   const sevMeta = CI_SEVERITY_META[sevKey] || CI_SEVERITY_META.info;
   const safeId = String(insight.id || 'item').replace(/[^a-zA-Z0-9_-]/g, '');
   const tableId = `${idPrefix}-tbl-${safeId}`;
-  const detail = insight.detail || {};
-
-  let bodyHtml = '';
-  if (kind === 'waystone') bodyHtml = ciRenderWaystoneBody(detail);
-  else if (kind === 'precursor_tablet') bodyHtml = ciRenderTabletBody(detail);
-  else if (kind === 'gem') bodyHtml = ciRenderGemBody(detail);
-  else if (kind === 'uncut_gem') bodyHtml = ciRenderUncutGemBody(detail, tableId);
-  else if (kind === 'socketable') bodyHtml = ciRenderSocketableBody(detail, tableId);
+  const bodyHtml = kindMeta.renderBody?.(insight.detail || {}, tableId) ?? '';
 
   const timeStr = ciFormatTime(insight.timestamp);
   return `

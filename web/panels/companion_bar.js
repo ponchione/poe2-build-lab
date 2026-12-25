@@ -4,7 +4,7 @@ import {
   formatUpstreamUpdateToast, getCompanionIndicator, hasCompanionAlert, renderShareBannerHtml,
   renderUpstreamCardHtml, upstreamUpdateKey,
 } from '../companion_api.js';
-import { applySwitchRoleFallback, formatLiveUpdatedToast } from '../live_state.js';
+import { applySwitchRoleFallback, createBannerView, formatLiveUpdatedToast } from '../live_state.js';
 import { mountCompanionHudControls, playBrowserHudChime, resolveCompanionHudChime } from './companion_hud_controls.js';
 import {
   bindCompanionOverlayFallbacks, buildCompanionBannersHtml, buildCompanionOverlayHtml,
@@ -20,7 +20,7 @@ export function mountCompanionControls({
 } = {}) {
   const isLive = mode === 'live';
   let status = createDefaultCompanionState(), connectionState = isLive ? 'connecting' : mode;
-  let savingSnapshot = false, toggling = false, hasHydrated = false, lastBannerHtml = '', lastUpstreamHtml = '';
+  let savingSnapshot = false, toggling = false, hasHydrated = false, lastUpstreamHtml = '';
 
   if (triggerHost) triggerHost.innerHTML = buildCompanionTriggerHtml(isLive);
   if (bannerHost) bannerHost.innerHTML = buildCompanionBannersHtml();
@@ -30,6 +30,7 @@ export function mountCompanionControls({
   const triggerDot = triggerHost?.querySelector('[data-companion-dot]');
   const alertDot = triggerHost?.querySelector('[data-companion-alert-dot]');
   const shareBanner = bannerHost?.querySelector('[data-share-banner]');
+  const showShareBanner = createBannerView(shareBanner);
   const q = (sel) => overlayHost?.querySelector(sel);
   const popoverEl = q('#companion-popover'), closePopBtn = q('[data-comp-close]'), statePill = q('[data-comp-state-pill]');
   const autoInstallMeta = q('[data-comp-autoinstall-meta]');
@@ -139,16 +140,8 @@ export function mountCompanionControls({
   });
 
   function renderShareBanner() {
-    if (!shareBanner) return;
-    const pending = status.pending_share_code;
-    if (!isLive || !pending) {
-      shareBanner.classList.add('hidden');
-      if (lastBannerHtml) { shareBanner.innerHTML = ''; lastBannerHtml = ''; }
-      return;
-    }
-    const html = renderShareBannerHtml(pending, savingSnapshot);
-    shareBanner.classList.remove('hidden');
-    if (html !== lastBannerHtml) { shareBanner.innerHTML = html; lastBannerHtml = html; }
+    const pending = isLive && status.pending_share_code;
+    showShareBanner(pending ? renderShareBannerHtml(pending, savingSnapshot) : '');
   }
 
   function renderUpstreamCard() {

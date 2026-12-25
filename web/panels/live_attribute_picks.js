@@ -1,4 +1,5 @@
 import { escapeHtml } from '../core.js';
+import { createBannerView } from '../live_state.js';
 import {
   attachNativeModalBehavior,
   closeNativeModalDialog,
@@ -24,9 +25,7 @@ function picksSignature(picks) {
   return picks.map((p) => `${p.node_id}:${p.pool}:${p.current}`).join(',');
 }
 
-export function formatAttributePicksSummary(picks) {
-  const count = Array.isArray(picks) ? picks.length : 0;
-  if (!count) return '';
+function formatAttributePicksSummary({ length: count }) {
   return `${count} attribute ${count === 1 ? 'pick' : 'picks'} to confirm`;
 }
 
@@ -67,12 +66,9 @@ export function renderAttributePicksFormHtml(picks, { busy = false, instanceId =
 export function mountAttributePicksBanner({ host, dialogHost = null, isOffline = false, onConfirm, onFocusNode, onToast } = {}) {
   const instanceId = `attrp${++bannerInstanceSeq}`;
   const selectedChoices = new Map();
-  let picks = [], busy = false, dismissedSig = '', lastHtml = '', lastDialogHtml = '';
+  const showBanner = createBannerView(host);
+  let picks = [], busy = false, dismissedSig = '', lastDialogHtml = '';
   let dialogEl = null, dialogBody = null, dialogCloseBtn = null;
-
-  function offlineNow() {
-    return typeof isOffline === 'function' ? Boolean(isOffline()) : Boolean(isOffline);
-  }
 
   function pruneChoices(list) {
     const validIds = new Set(list.map((p) => Number(p.node_id)));
@@ -100,7 +96,7 @@ export function mountAttributePicksBanner({ host, dialogHost = null, isOffline =
 
   function ensureDialog() {
     if (dialogEl) return dialogEl;
-    if (offlineNow() || !dialogHost || typeof document === 'undefined') return null;
+    if (isOffline || !dialogHost || typeof document === 'undefined') return null;
     const titleId = `${instanceId}-dialog-title`;
     dialogEl = document.createElement('dialog');
     dialogEl.className = 'modal-dialog attr-picks-dialog';
@@ -137,17 +133,16 @@ export function mountAttributePicksBanner({ host, dialogHost = null, isOffline =
       const form = e.target.closest('form.attr-picks-form');
       if (!form) return;
       e.preventDefault();
-      if (busy || offlineNow() || !picks.length) return;
+      if (busy || isOffline || !picks.length) return;
       const data = new FormData(form);
-      const targetPicks = picks;
-      const choices = targetPicks.map((p) => {
+      const choices = picks.map((p) => {
         const id = Number(p.node_id);
         const attribute = String(data.get(`attr-${id}`) || selectedChoices.get(id) || p.current);
         selectedChoices.set(id, attribute);
         return { node_id: id, attribute };
       });
       busy = true;
-      render(targetPicks);
+      render(picks);
       let succeeded = false;
       try {
         await onConfirm?.(choices);
@@ -172,28 +167,16 @@ export function mountAttributePicksBanner({ host, dialogHost = null, isOffline =
       dismissedSig = '';
       selectedChoices.clear();
     }
-    const offline = offlineNow();
-    if (!picks.length || dismissedSig === sig || offline) {
-      closeNativeModalDialog(dialogEl);
-    }
-    if (dialogEl && !offline) {
-      syncDialog();
-    }
-    if (!host) return;
-    host.setAttribute('aria-busy', String(busy));
-    if (!picks.length || dismissedSig === sig) {
-      host.classList.add('hidden');
-      if (lastHtml) { host.innerHTML = ''; lastHtml = ''; }
-      return;
-    }
-    const html = renderAttributePicksHtml(picks, { busy, offline });
-    host.classList.remove('hidden');
-    if (html !== lastHtml) { host.innerHTML = html; lastHtml = html; }
+    const visible = picks.length > 0 && dismissedSig !== sig;
+    if (!visible) closeNativeModalDialog(dialogEl);
+    syncDialog();
+    host?.setAttribute('aria-busy', String(busy));
+    showBanner(visible ? renderAttributePicksHtml(picks, { busy, offline: isOffline }) : '');
   }
 
   host?.addEventListener('click', (e) => {
     if (e.target.closest('[data-attr-review]')) {
-      if (busy || offlineNow() || !picks.length) return;
+      if (busy || isOffline || !picks.length) return;
       const dialog = ensureDialog();
       if (!dialog) return;
       syncDialog();

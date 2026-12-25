@@ -57,10 +57,7 @@ export function formatPoe2DisplayModeLabel(mode) {
 export function resolveCompanionHudChime(eventName, payload, prevZone = null) {
   if (eventName === 'loot_eval') {
     const verdict = String(payload?.verdict || payload?.record?.verdict || '').toLowerCase();
-    if (verdict === 'upgrade') return 'upgrade';
-    if (verdict === 'downgrade') return 'downgrade';
-    if (verdict === 'warning') return 'warning';
-    return null;
+    return ['upgrade', 'downgrade', 'warning'].includes(verdict) ? verdict : null;
   }
   if (eventName === 'level_up') return 'level_up';
   if (eventName === 'player_slain') return 'warning';
@@ -181,39 +178,24 @@ export function mountCompanionHudControls({
     const backendOk = Boolean(status?.hud_backend_available);
     const display = status?.poe2_display || null;
 
-    if (overlayBadge) {
-      const problem = !overlayOn ? '' : display?.overlay_compatible === false ? 'Fullscreen' : backendOk ? '' : 'No WSL';
-      overlayBadge.classList.toggle('hidden', !problem);
-      overlayBadge.textContent = problem;
-    }
-    if (overlayMeta) {
-      const modeText = display?.found ? `PoE 2: ${formatPoe2DisplayModeLabel(display.display_mode)}` : 'Click-through card over Borderless Windowed PoE 2';
-      overlayMeta.textContent = backendOk ? modeText : `${modeText} (Windows host not detected)`;
-    }
-    if (audioMeta) {
-      audioMeta.textContent = backendOk
-        ? 'Windows PCM chimes (works in Exclusive Fullscreen)'
-        : 'Browser Web Audio fallback chimes';
-    }
+    const problem = !overlayOn ? '' : display?.overlay_compatible === false ? 'Fullscreen' : backendOk ? '' : 'No WSL';
+    overlayBadge.classList.toggle('hidden', !problem);
+    overlayBadge.textContent = problem;
+    const modeText = display?.found ? `PoE 2: ${formatPoe2DisplayModeLabel(display.display_mode)}` : 'Click-through card over Borderless Windowed PoE 2';
+    overlayMeta.textContent = backendOk ? modeText : `${modeText} (Windows host not detected)`;
+    audioMeta.textContent = backendOk
+      ? 'Windows PCM chimes (works in Exclusive Fullscreen)'
+      : 'Browser Web Audio fallback chimes';
     for (const input of hudInputs) {
       input.checked = Boolean(status?.[input.dataset.hudToggle]);
       input.disabled = disabled;
     }
-    if (cornerSelect) {
-      cornerSelect.value = normalizeCompanionHudCorner(status?.hud_corner);
-      cornerSelect.disabled = disabled;
-    }
-    if (testBtn) {
-      testBtn.disabled = disabled || testing;
-      testBtn.textContent = testing ? 'Testing...' : 'Test HUD';
-    }
-    if (warnMount) {
-      const warnHtml = renderCompanionHudDisplayNotice(display);
-      if (warnHtml !== lastWarnHtml) {
-        warnMount.innerHTML = warnHtml;
-        lastWarnHtml = warnHtml;
-      }
-    }
+    cornerSelect.value = normalizeCompanionHudCorner(status?.hud_corner);
+    cornerSelect.disabled = disabled;
+    testBtn.disabled = disabled || testing;
+    testBtn.textContent = testing ? 'Testing...' : 'Test HUD';
+    const warnHtml = renderCompanionHudDisplayNotice(display);
+    if (warnHtml !== lastWarnHtml) { warnMount.innerHTML = warnHtml; lastWarnHtml = warnHtml; }
   };
 
   async function updateCompanionField(payload, onRevert, errMsg) {
@@ -243,7 +225,7 @@ export function mountCompanionHudControls({
     });
   });
 
-  cornerSelect?.addEventListener('change', () => {
+  cornerSelect.addEventListener('change', () => {
     const corner = normalizeCompanionHudCorner(cornerSelect.value);
     updateCompanionField(
       { hud_corner: corner },
@@ -252,7 +234,7 @@ export function mountCompanionHudControls({
     );
   });
 
-  testBtn?.addEventListener('click', async () => {
+  testBtn.addEventListener('click', async () => {
     if (!isLive || !companionClient || testing) return;
     testing = true;
     syncDom(currentStatus);

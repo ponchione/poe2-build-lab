@@ -269,6 +269,8 @@ export const SLOT_LABELS = {
   'Weapon 1 Set 3': 'Main Hand', 'Weapon 2 Set 3': 'Off Hand',
 };
 
+const SLOT_NOTE_LABELS = { empty: 'Empty', unique: 'Unique', corrupted: 'Corrupted' };
+
 const STAT_PRIORITY_ACTION_LABELS = { add: 'Add', upgrade: 'Upgrade', swap: 'Swap' };
 
 export function formatAffixGain(affix) {
@@ -279,10 +281,7 @@ export function formatAffixGain(affix) {
 }
 
 function formatSlotSource(slot) {
-  if (slot.note === 'empty') return 'Empty';
-  if (slot.note === 'unique') return 'Unique';
-  if (slot.note === 'corrupted') return 'Corrupted';
-  if (slot.note) return slot.note;
+  if (slot.note) return SLOT_NOTE_LABELS[slot.note] || slot.note;
   if (!slot.equipped) return 'Empty · affixes any base rolls';
   const p = slot.open_prefixes;
   const s = slot.open_suffixes;
@@ -291,15 +290,12 @@ function formatSlotSource(slot) {
   return `${slot.base} · ${p} ${p === 1 ? 'prefix' : 'prefixes'}, ${s} ${s === 1 ? 'suffix' : 'suffixes'} open`;
 }
 
-function formatReplaces(replaces) {
-  if (!replaces?.length) return '';
-  return `replaces ${replaces.map((r) => (r.lines || []).join(' / ')).join(' or ')}`;
-}
-
-function renderAffixMetaHtml(affix) {
+function renderAffixRowHtml(affix, prefixHtml = '') {
   const action = STAT_PRIORITY_ACTION_LABELS[affix.action] || 'Add';
-  const replaces = formatReplaces(affix.replaces);
-  return `<div class="stat-priority-meta"><span class="badge badge-neutral">${escapeHtml(action)}</span>${replaces ? `<span class="muted">${escapeHtml(replaces)}</span>` : ''}</div>`;
+  const replaces = affix.replaces?.length
+    ? `<span class="muted">${escapeHtml(`replaces ${affix.replaces.map((r) => (r.lines || []).join(' / ')).join(' or ')}`)}</span>`
+    : '';
+  return `<li><span class="stat-priority-line">${prefixHtml}${escapeHtml((affix.lines || []).join(' / '))}</span><div class="stat-priority-meta"><span class="badge badge-neutral">${action}</span>${replaces}</div><span class="mono tone-good">${escapeHtml(formatAffixGain(affix))}</span></li>`;
 }
 
 function renderSlotPriorityHtml(slot) {
@@ -308,7 +304,7 @@ function renderSlotPriorityHtml(slot) {
   const locked = slot.note === 'unique' || slot.note === 'corrupted';
   const affixes = (slot.affixes || []).slice(0, 5);
   const rows = affixes.length
-    ? affixes.map((a) => `<li><span class="stat-priority-line">${escapeHtml((a.lines || []).join(' / '))}</span>${renderAffixMetaHtml(a)}<span class="mono tone-good">${escapeHtml(formatAffixGain(a))}</span></li>`).join('')
+    ? affixes.map((a) => renderAffixRowHtml(a)).join('')
     : `<li class="muted">${locked ? "Can't be modified. Compare a replacement with Test Item." : slot.note ? 'Equip an item to rank this slot' : 'No affix moves DPS or EHP here'}</li>`;
   return `<section class="stat-priority-slot" aria-label="${escapeHtml(label)} stat priority"><div class="stat-priority-head"><strong>${escapeHtml(label)}</strong><span class="muted">${escapeHtml(source || '')}</span></div><ol class="stat-priority-list">${rows}</ol></section>`;
 }
@@ -320,10 +316,7 @@ export function renderStatPriorityHtml(report, currentOverview) {
   const nextUpgrades = report.next_upgrades || [];
   const emptySlots = slots.filter((s) => s.equipped === false && !s.note).map((s) => SLOT_LABELS[s.slot] || s.slot);
   const nextRows = nextUpgrades.length
-    ? nextUpgrades.map((u) => {
-        const label = SLOT_LABELS[u.slot] || u.slot;
-        return `<li><span class="stat-priority-line"><strong>${escapeHtml(label)}</strong> ${escapeHtml((u.lines || []).join(' / '))}</span>${renderAffixMetaHtml(u)}<span class="mono tone-good">${escapeHtml(formatAffixGain(u))}</span></li>`;
-      }).join('')
+    ? nextUpgrades.map((u) => renderAffixRowHtml(u, `<strong>${escapeHtml(SLOT_LABELS[u.slot] || u.slot)}</strong> `)).join('')
     : '<li class="muted">No single affix change gains 0.05% or more.</li>';
   const nextSection = `<div class="stat-priority-next"><h4 class="subhead">Next upgrades</h4><ol class="stat-priority-list">${nextRows}</ol>${emptySlots.length ? `<p class="muted">Empty: ${escapeHtml(emptySlots.join(', '))}</p>` : ''}</div>`;
   const ms = report.milestone || currentOverview?.milestone || 'endgame';

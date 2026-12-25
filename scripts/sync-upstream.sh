@@ -27,16 +27,7 @@ done
 [[ -f "${LOCK_FILE}" ]] || { echo "Missing ${LOCK_FILE}" >&2; exit 1; }
 
 read_lock() {
-  awk -v sec="[$1]" -v k="$2" '
-    $0 == sec { in_sec = 1; next }
-    /^\[/ { in_sec = 0 }
-    in_sec && $0 ~ "^" k "[[:space:]]*=" {
-      sub("^" k "[[:space:]]*=[[:space:]]*\"", "")
-      sub("\".*$", "")
-      print
-      exit
-    }
-  ' "${LOCK_FILE}"
+  sed -n "/^\[$1\]\$/,/^\[/s/^$2[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "${LOCK_FILE}"
 }
 
 update_lock_rev() {

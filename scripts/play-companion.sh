@@ -22,26 +22,7 @@ EOF
 }
 
 read_lock() {
-    local lock_file="$1"
-    local section="$2"
-    local key="$3"
-    awk -v sec="[${section}]" -v k="${key}" '
-        $0 == sec { in_sec = 1; next }
-        /^\[/ { in_sec = 0 }
-        in_sec && $0 ~ "^" k "[[:space:]]*=" {
-            sub("^" k "[[:space:]]*=[[:space:]]*\"", "")
-            sub("\".*$", "")
-            print
-            exit
-        }
-    ' "$lock_file"
-}
-
-file_sha256() {
-    local p="$1"
-    if [[ -f "$p" ]]; then
-        sha256sum "$p" | awk '{print $1}'
-    fi
+    sed -n "/^\[$2\]\$/,/^\[/s/^$3[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1"
 }
 
 pause_on_failure() {
@@ -51,17 +32,9 @@ pause_on_failure() {
 }
 
 run_logged_or_pause() {
-    local tee_mode="$1" log_file="$2" app_log_file="$3"
-    shift 3
-    local rc=0
-    set +e
-    if [[ "$tee_mode" == "append" ]]; then
-        "$@" 2>&1 | tee -a "$log_file"
-    else
-        "$@" 2>&1 | tee "$log_file"
-    fi
-    rc="${PIPESTATUS[0]}"
-    set -e
+    local log_file="$1" app_log_file="$2" rc=0
+    shift 2
+    "$@" 2>&1 | tee -a "$log_file" || rc="${PIPESTATUS[0]}"
     if ((rc != 0)); then
         pause_on_failure "$rc" "$log_file" "$app_log_file"
         exit "$rc"
@@ -100,12 +73,7 @@ stop_existing_server() {
 }
 
 upgrade_status_file=""
-cleanup_status_file() {
-    if [[ -n "$upgrade_status_file" ]]; then
-        rm -f "$upgrade_status_file"
-    fi
-}
-trap cleanup_status_file EXIT
+trap 'rm -f "$upgrade_status_file"' EXIT
 
 main() {
     export PATH="$HOME/.cargo/bin:$PATH"
@@ -154,15 +122,16 @@ main() {
     local skilltree_rev=""
 
     if ((no_update == 0)); then
-        local launcher_before launcher_after upgrade_rc=0
-        launcher_before="$(file_sha256 "$root/scripts/play-companion.sh")"
+        local launcher_before launcher_after
+        launcher_before="$(sha256sum "$root/scripts/play-companion.sh")"
         upgrade_status_file="$(mktemp "$verify_dir/upgrade-status.XXXXXX")"
 
         local upgrade_args=(--bump-upstream --status-file "$upgrade_status_file")
         ((no_pull)) && upgrade_args+=(--no-pull)
         [[ "$profile" == "release" ]] && upgrade_args+=(--release)
 
-        run_logged_or_pause replace "$log_file" "$app_log_file" "$root/scripts/upgrade.sh" "${upgrade_args[@]}"
+        : > "$log_file"
+        run_logged_or_pause "$log_file" "$app_log_file" "$root/scripts/upgrade.sh" "${upgrade_args[@]}"
 
         local k v
         while IFS='=' read -r k v; do
@@ -176,7 +145,7 @@ main() {
         rm -f "$upgrade_status_file"
         upgrade_status_file=""
 
-        launcher_after="$(file_sha256 "$root/scripts/play-companion.sh")"
+        launcher_after="$(sha256sum "$root/scripts/play-companion.sh")"
         if [[ "$launcher_before" != "$launcher_after" ]]; then
             exec env POE2LAB_PLAY_ALREADY_UPDATED="$any_updated" "$root/scripts/play-companion.sh" --no-update ${orig_args[@]+"${orig_args[@]}"}
         fi
@@ -188,7 +157,7 @@ main() {
             echo "Building poe2lab binary..." | tee -a "$log_file"
             local cargo_args=(build --bin poe2lab)
             [[ "$profile" == "release" ]] && cargo_args=(build --release --bin poe2lab)
-            run_logged_or_pause append "$log_file" "$app_log_file" cargo "${cargo_args[@]}"
+            run_logged_or_pause "$log_file" "$app_log_file" cargo "${cargo_args[@]}"
             any_updated=1
         fi
         pob2_rev="$(read_lock "$root/vendor.lock" pob2 rev)"
@@ -229,11 +198,7 @@ main() {
     ((open_browser)) && ui_args+=(--open)
 
     local rc=0
-    set +e
-    POE2LAB_LOG_FILE="$app_log_file" "$bin" "${ui_args[@]}" 2>&1 | tee -a "$log_file"
-    rc="${PIPESTATUS[0]}"
-    set -e
-
+    POE2LAB_LOG_FILE="$app_log_file" "$bin" "${ui_args[@]}" 2>&1 | tee -a "$log_file" || rc="${PIPESTATUS[0]}"
     rm -f "$running_sig_file"
     if ((rc != 0)); then
         pause_on_failure "$rc" "$log_file" "$app_log_file"

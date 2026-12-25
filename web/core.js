@@ -57,19 +57,6 @@ export function resolveRovingIndex(currentIndex, count, key, { rtl = false, wrap
   return wrap ? ((next % count) + count) % count : Math.max(0, Math.min(count - 1, next));
 }
 
-export const VALID_NODE_KINDS = new Set([
-  'class_start',
-  'asc_start',
-  'small',
-  'notable',
-  'keystone',
-  'jewel',
-  'attribute',
-  'variant',
-  'choice',
-  'choice_option',
-]);
-
 const SKILL_ROLE_LABELS = {
   CLEAR_PRIMARY: 'Clear',
   CLEAR: 'Clear',
@@ -86,19 +73,10 @@ const SKILL_ROLE_LABELS = {
   GUARD: 'Guard',
 };
 
-export function formatAscendancyName(ascendancy, className = '') {
+export function formatAscendancyName(ascendancy) {
   const raw = String(ascendancy || '').trim();
-  if (!raw) return '';
-  const cls = className ? CLASSES_1_0.find((c) => c.name === className) : null;
-  if (cls) {
-    const match = cls.ascendancies.find((a) => a.id === raw || a.name === raw);
-    if (match) return match.name;
-  }
-  for (const entry of CLASSES_1_0) {
-    const match = entry.ascendancies.find((a) => a.id === raw || a.name === raw);
-    if (match) return match.name;
-  }
-  return raw;
+  const match = CLASSES_1_0.flatMap((c) => c.ascendancies).find((a) => a.id === raw || a.name === raw);
+  return match ? match.name : raw;
 }
 
 export function formatSkillRole(role) {
@@ -156,20 +134,8 @@ export function computeTreeBounds(nodes) {
 
 export function computeOrbitArcGeometry(fromNode, toNode, edge) {
   if (!fromNode || !toNode || !edge) return { type: 'line' };
-  const ox = edge.orbit_x;
-  const oy = edge.orbit_y;
-  if (ox === null || ox === undefined || oy === null || oy === undefined) {
-    return { type: 'line' };
-  }
-  if (!Number.isFinite(ox) || !Number.isFinite(oy)) return { type: 'line' };
-  if (
-    !Number.isFinite(fromNode.x) ||
-    !Number.isFinite(fromNode.y) ||
-    !Number.isFinite(toNode.x) ||
-    !Number.isFinite(toNode.y)
-  ) {
-    return { type: 'line' };
-  }
+  const { orbit_x: ox, orbit_y: oy } = edge;
+  if (![ox, oy, fromNode.x, fromNode.y, toNode.x, toNode.y].every(Number.isFinite)) return { type: 'line' };
 
   const dx = toNode.x - fromNode.x;
   const dy = toNode.y - fromNode.y;
@@ -251,6 +217,8 @@ const NODE_VISUAL_SPECS = Object.freeze({
   small: { shape: 'circle', radius: 14, label: 'Passive', showLabelZoom: 0.24 },
 });
 
+export const VALID_NODE_KINDS = new Set(Object.keys(NODE_VISUAL_SPECS));
+
 export function getNodeVisualSpec(kind) {
   return NODE_VISUAL_SPECS[kind] || NODE_VISUAL_SPECS.small;
 }
@@ -271,8 +239,7 @@ export function getMilestoneViewState(overview) {
   for (const id of attrs.int || []) attrLookup.set(Number(id), 'int');
 
   const variants = new Map();
-  const rawVariants = treeState.variants || {};
-  for (const [k, v] of Object.entries(rawVariants)) variants.set(Number(k), Number(v));
+  for (const [k, v] of Object.entries(treeState.variants || {})) variants.set(Number(k), Number(v));
 
   const jewels = new Map();
   for (const [k, v] of Object.entries(treeState.jewels || {})) if (v) jewels.set(Number(k), String(v));
@@ -403,6 +370,8 @@ export function cleanStatText(line) {
   return String(line).replace(/\[(?:[^|\]]+\|)?([^\]]+)\]/g, '$1');
 }
 
+const ITEM_HEADER_END_PREFIXES = ['Quality:', 'Requires:', 'LevelReq:', 'Item Level:', 'Implicits:', 'Sockets:'];
+
 export function parseRawItemHeader(raw) {
   const lines = String(raw || '')
     .split(/\r?\n/)
@@ -415,17 +384,7 @@ export function parseRawItemHeader(raw) {
       rarity = line.slice('Rarity:'.length).trim().toUpperCase();
       continue;
     }
-    if (
-      line === '--------' ||
-      line.startsWith('Quality:') ||
-      line.startsWith('Requires:') ||
-      line.startsWith('LevelReq:') ||
-      line.startsWith('Item Level:') ||
-      line.startsWith('Implicits:') ||
-      line.startsWith('Sockets:')
-    ) {
-      break;
-    }
+    if (line === '--------' || ITEM_HEADER_END_PREFIXES.some((prefix) => line.startsWith(prefix))) break;
     names.push(line);
     const maxNames = rarity === 'NORMAL' || rarity === 'MAGIC' ? 1 : 2;
     if (names.length >= maxNames) break;

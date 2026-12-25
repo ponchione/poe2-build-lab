@@ -1,4 +1,5 @@
 import { escapeHtml } from '../core.js';
+import { createBannerView } from '../live_state.js';
 
 function formatReason(reason) {
   if (reason === 'over_budget') return 'over budget';
@@ -6,46 +7,32 @@ function formatReason(reason) {
   return String(reason || 'did not fit').replaceAll('_', ' ');
 }
 
-export function formatTreeResyncSummary(pending) {
-  const passives = Array.isArray(pending?.passives) ? pending.passives : [];
+function formatTreeResyncSummary({ passives }) {
   const names = passives.map((p) => p.name || p.string_id || String(p.node_id)).join(', ');
   const reasons = [...new Set(passives.map((p) => formatReason(p.reason)))].join(', ');
   return `${names} did not fit on the live tree (${reasons}). If you refunded a passive, remove it in the Tree view and it is placed for you. Or copy a PoB2 code of your character and resync the tree.`;
 }
 
-export function renderTreeResyncHtml(pending, { busy = false, offline = false } = {}) {
-  if (!pending || !Array.isArray(pending.passives) || !pending.passives.length) return '';
-  const summary = formatTreeResyncSummary(pending);
-  if (offline) {
-    return `<div class="companion-banner-copy"><span class="badge badge-warn">TREE OUT OF SYNC</span><span>${escapeHtml(summary)}</span></div>`;
-  }
+function renderTreeResyncHtml(pending, { busy, offline }) {
+  const copyHtml = `<div class="companion-banner-copy"><span class="badge badge-warn">TREE OUT OF SYNC</span><span>${escapeHtml(formatTreeResyncSummary(pending))}</span></div>`;
+  if (offline) return copyHtml;
   const disabled = busy ? ' disabled' : '';
   const first = pending.passives[0];
   const firstId = escapeHtml(String(first.node_id));
   const firstName = escapeHtml(String(first.name || first.string_id || first.node_id));
-  return `<div class="companion-banner-copy"><span class="badge badge-warn">TREE OUT OF SYNC</span><span>${escapeHtml(summary)}</span></div><div class="companion-banner-actions"><button type="button" class="btn btn-sm" data-resync-show="${firstId}" aria-label="Show ${firstName} on tree"${disabled}>Show</button><button type="button" class="btn btn-sm btn-gold" data-resync-apply${disabled}>${busy ? 'Saving...' : 'Resync tree from copied code'}</button><button type="button" class="btn btn-sm" data-resync-dismiss${disabled}>Dismiss</button></div>`;
+  return `${copyHtml}<div class="companion-banner-actions"><button type="button" class="btn btn-sm" data-resync-show="${firstId}" aria-label="Show ${firstName} on tree"${disabled}>Show</button><button type="button" class="btn btn-sm btn-gold" data-resync-apply${disabled}>${busy ? 'Saving...' : 'Resync tree from copied code'}</button><button type="button" class="btn btn-sm" data-resync-dismiss${disabled}>Dismiss</button></div>`;
 }
 
 export function mountTreeResyncBanner({ host, isOffline = false, onResync, onFocusNode, onToast } = {}) {
-  let pending = null, busy = false, dismissedTs = '', lastHtml = '';
-
-  function offlineNow() {
-    return typeof isOffline === 'function' ? Boolean(isOffline()) : Boolean(isOffline);
-  }
+  const showBanner = createBannerView(host);
+  let pending = null, busy = false, dismissedTs = '';
 
   function render(next) {
     pending = next && Array.isArray(next.passives) && next.passives.length ? next : null;
     if (!pending) dismissedTs = '';
-    if (!host) return;
-    host.setAttribute('aria-busy', String(busy));
-    if (!pending || (pending.timestamp && dismissedTs === pending.timestamp)) {
-      host.classList.add('hidden');
-      if (lastHtml) { host.innerHTML = ''; lastHtml = ''; }
-      return;
-    }
-    const html = renderTreeResyncHtml(pending, { busy, offline: offlineNow() });
-    host.classList.remove('hidden');
-    if (html !== lastHtml) { host.innerHTML = html; lastHtml = html; }
+    host?.setAttribute('aria-busy', String(busy));
+    const dismissed = pending?.timestamp && dismissedTs === pending.timestamp;
+    showBanner(pending && !dismissed ? renderTreeResyncHtml(pending, { busy, offline: isOffline }) : '');
   }
 
   host?.addEventListener('click', async (e) => {
@@ -61,10 +48,9 @@ export function mountTreeResyncBanner({ host, isOffline = false, onResync, onFoc
       return;
     }
     const applyBtn = e.target.closest('[data-resync-apply]');
-    if (!applyBtn || busy || offlineNow() || !pending) return;
-    const target = pending;
+    if (!applyBtn || busy || isOffline || !pending) return;
     busy = true;
-    render(target);
+    render(pending);
     try {
       await onResync?.();
     } catch (err) {

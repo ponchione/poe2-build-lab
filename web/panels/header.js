@@ -12,7 +12,7 @@ import {
   openNativeModalDialog,
 } from './live_dialogs.js';
 
-export const VALID_LAYOUT_MODES = Object.freeze(['tree', 'split', 'play']);
+const VALID_LAYOUT_MODES = Object.freeze(['tree', 'split', 'play']);
 
 export function normalizeLayoutMode(mode) {
   const clean = String(mode || '').trim().toLowerCase();
@@ -23,7 +23,7 @@ export function formatCharacterOptionLabel(char) {
   if (!char) return '';
   const name = char.display_name || char.slug || 'Unnamed';
   const level = char.current_level || 1;
-  const ascName = formatAscendancyName(char.ascendancy, char.class);
+  const ascName = formatAscendancyName(char.ascendancy);
   const classPart = ascName || char.class || '';
   return classPart ? `${name} (Lv${level} · ${classPart})` : `${name} (Lv${level})`;
 }
@@ -52,12 +52,10 @@ export function mountHeaderPanel(
     onExportBuild,
     onExportFilter,
     onChangeLayoutMode,
-    onUpdateInGameName,
     onUpdateCharacterMeta,
   } = {}
 ) {
   const isOffline = mode === 'offline';
-  let isSyncing = false;
   let lastPortraitKey = '';
   let lastCharOptionsHtml = '';
   let lastMetaClass = '';
@@ -74,9 +72,7 @@ export function mountHeaderPanel(
   const actSplitSlot = container.querySelector('[data-act-split-slot]');
   const actSplitBar = mountActSplitBar(actSplitSlot, {
     mode,
-    onSelectMilestone: (ms) => {
-      if (!isSyncing && onChangeMilestone) onChangeMilestone(ms);
-    },
+    onSelectMilestone: onChangeMilestone,
   });
   const guardrailSelect = container.querySelector('[data-guardrail-select]');
   const metaForm = container.querySelector('[data-profile-meta-form]');
@@ -102,9 +98,9 @@ export function mountHeaderPanel(
   const exportBody = container.querySelector('[data-export-body]');
 
   const hideBuildMenu = bindPopoverFallbacks(buildPopover, buildTrigger);
-  buildCloseBtn?.addEventListener('click', () => hideBuildMenu({ restoreFocus: true }));
+  buildCloseBtn.addEventListener('click', () => hideBuildMenu({ restoreFocus: true }));
 
-  if (mode === 'offline') {
+  if (isOffline) {
     modeBadge.textContent = 'OFFLINE';
     modeBadge.className = 'mode-badge mode-offline';
     modeBadge.title = 'Read-only Offline Snapshot bundle';
@@ -112,11 +108,9 @@ export function mountHeaderPanel(
       btnNewChar, btnCopyPob, btnInstallBuild, btnExportFilter, btnResetLive, guardrailSelect,
       levelInput, ascInput, ignInput, metaSaveBtn,
     ]) {
-      if (el) { el.disabled = true; el.title = 'Disabled in Offline Snapshot mode'; }
+      el.disabled = true;
+      el.title = 'Disabled in Offline Snapshot mode';
     }
-  } else {
-    modeBadge.textContent = '';
-    modeBadge.className = 'mode-badge hidden';
   }
 
   function populateNewCharAscendancy() {
@@ -128,12 +122,13 @@ export function mountHeaderPanel(
   attachNativeModalBehavior(modal);
   attachNativeModalBehavior(exportModal);
 
-  btnNewChar.addEventListener('click', () => {
+  function openNewCharacterModal() {
     if (isOffline) return;
     hideBuildMenu();
     newCharErr.classList.add('hidden');
     openNativeModalDialog(modal);
-  });
+  }
+  btnNewChar.addEventListener('click', openNewCharacterModal);
   container.querySelectorAll('[data-action="close-new-char"]').forEach((btn) => {
     btn.addEventListener('click', () => closeNativeModalDialog(modal));
   });
@@ -167,43 +162,46 @@ export function mountHeaderPanel(
   });
 
   charSelect.addEventListener('change', () => {
-    if (!isSyncing && onSwitchCharacter && charSelect.value) onSwitchCharacter(charSelect.value);
+    if (charSelect.value) onSwitchCharacter?.(charSelect.value);
   });
 
-  metaForm?.addEventListener('submit', async (e) => {
+  metaForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (isOffline) return;
-    const in_game_name = String(ignInput?.value || '').trim();
-    const rawLevel = Number(levelInput?.value || 1);
+    const in_game_name = ignInput.value.trim();
+    const rawLevel = Number(levelInput.value || 1);
     const current_level = Number.isFinite(rawLevel) ? Math.max(1, Math.min(100, Math.round(rawLevel))) : 1;
-    const ascendancy = String(ascInput?.value || '').trim();
+    const ascendancy = ascInput.value.trim();
     try {
-      if (onUpdateCharacterMeta) {
-        await onUpdateCharacterMeta({ in_game_name, current_level, ascendancy });
-      } else if (onUpdateInGameName) {
-        await onUpdateInGameName(in_game_name);
-      }
+      await onUpdateCharacterMeta?.({ in_game_name, current_level, ascendancy });
       hideBuildMenu();
     } catch {}
   });
 
-  btnResetLive?.addEventListener('click', () => {
+  btnResetLive.addEventListener('click', () => {
     if (isOffline) return;
     hideBuildMenu();
     onResetLiveClick?.();
   });
 
   layoutBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (!isSyncing && onChangeLayoutMode) onChangeLayoutMode(normalizeLayoutMode(btn.dataset.layoutBtn));
-    });
+    btn.addEventListener('click', () => onChangeLayoutMode?.(btn.dataset.layoutBtn));
   });
   guardrailSelect.addEventListener('change', () => {
-    if (!isSyncing && !isOffline && onChangeGuardrail) {
+    if (!isOffline && onChangeGuardrail) {
       hideBuildMenu();
       onChangeGuardrail(guardrailSelect.value);
     }
   });
+
+  function showExportReport(html) {
+    exportBody.innerHTML = html;
+    openNativeModalDialog(exportModal);
+  }
+
+  function showExportError(message) {
+    showExportReport(`<div class="alert alert-bad" role="alert">${escapeHtml(message)}</div>`);
+  }
 
   async function handleExport(install) {
     if (isOffline || !onExportBuild) return;
@@ -214,11 +212,9 @@ export function mountHeaderPanel(
       if (!install && res.share_code && navigator.clipboard?.writeText) {
         try { await navigator.clipboard.writeText(res.share_code); } catch {}
       }
-      exportBody.innerHTML = renderBuildExportHtml(res);
-      openNativeModalDialog(exportModal);
+      showExportReport(renderBuildExportHtml(res));
     } catch (err) {
-      exportBody.innerHTML = `<div class="alert alert-bad" role="alert">${escapeHtml(err.message || 'Export failed')}</div>`;
-      openNativeModalDialog(exportModal);
+      showExportError(err.message || 'Export failed');
     }
   }
 
@@ -228,7 +224,7 @@ export function mountHeaderPanel(
     try {
       const res = await onExportFilter({ install, create_dir: install });
       if (!res) return;
-      exportBody.innerHTML = renderFilterExportHtml(res, { canInstall: !isOffline });
+      showExportReport(renderFilterExportHtml(res));
       exportBody.querySelector('[data-action="copy-filter-text"]')?.addEventListener('click', async () => {
         if (res.filter_text && navigator.clipboard?.writeText) {
           try { await navigator.clipboard.writeText(res.filter_text); } catch {}
@@ -236,16 +232,14 @@ export function mountHeaderPanel(
       });
       exportBody.querySelector('[data-action="install-filter-file"]')?.addEventListener('click', () => handleExportFilter(true));
       bindFilterStrictness(exportBody, () => handleExportFilter(false));
-      openNativeModalDialog(exportModal);
     } catch (err) {
-      exportBody.innerHTML = `<div class="alert alert-bad" role="alert">${escapeHtml(err.message || 'Loot filter export failed')}</div>`;
-      openNativeModalDialog(exportModal);
+      showExportError(err.message || 'Loot filter export failed');
     }
   }
 
   btnCopyPob.addEventListener('click', () => handleExport(false));
   btnInstallBuild.addEventListener('click', () => handleExport(true));
-  btnExportFilter?.addEventListener('click', () => handleExportFilter(false));
+  btnExportFilter.addEventListener('click', () => handleExportFilter(false));
 
   function syncLayoutButtons(layoutMode) {
     const clean = normalizeLayoutMode(layoutMode);
@@ -268,83 +262,67 @@ export function mountHeaderPanel(
       availableMilestones = null,
       milestoneLoading = false,
     }) {
-      isSyncing = true;
-      try {
-        if (health) {
-          const pob = health.pob2_rev ? String(health.pob2_rev).slice(0, 7) : '—';
-          const tree = health.skilltree_rev ? String(health.skilltree_rev).slice(0, 7) : '—';
-          const ver = health.server_version || '1.0';
-          healthRev.textContent = `PoB2 ${pob} · Tree ${tree}`;
-          if (headerStatus) {
-            const modeLabel = mode === 'offline' ? 'Offline Snapshot' : 'Live Workbench';
-            headerStatus.title = `${modeLabel} · PoB2 ${health.pob2_rev || '—'} · Tree ${health.skilltree_rev || '—'} · v${ver}`;
-          }
-        }
-        const chars = charactersResp?.characters || [];
-        const activeChar = chars.find((c) => c.slug === activeSlug) || null;
-        if (chars.length === 0) {
-          const emptyHtml = `<option value="">(No characters yet)</option>`;
-          if (lastCharOptionsHtml !== emptyHtml) { charSelect.innerHTML = emptyHtml; lastCharOptionsHtml = emptyHtml; }
-          charSelect.disabled = true;
-        } else {
-          charSelect.disabled = isOffline && chars.length <= 1;
-          const optsHtml = chars
-            .map((c) => `<option value="${escapeHtml(c.slug)}">${escapeHtml(formatCharacterOptionLabel(c))}</option>`)
-            .join('');
-          if (lastCharOptionsHtml !== optsHtml) { charSelect.innerHTML = optsHtml; lastCharOptionsHtml = optsHtml; }
-          if (activeSlug) charSelect.value = activeSlug;
-        }
-        if (ignInput) ignInput.value = activeChar?.in_game_name || '';
-        if (levelInput) levelInput.value = String(activeChar?.current_level || 1);
-        if (ascInput) {
-          const clsName = activeChar?.class || '';
-          if (clsName !== lastMetaClass) {
-            lastMetaClass = clsName;
-            ascInput.innerHTML = buildAscendancyOptionsHtml(clsName);
-          }
-          ascInput.value = activeChar?.ascendancy || '';
-        }
-        const portraitKey = activeChar?.class ? `${activeChar.class}|${activeChar.ascendancy || ''}` : '';
-        if (charPortrait && portraitKey !== lastPortraitKey) {
-          lastPortraitKey = portraitKey;
-          if (!portraitKey) {
-            charPortrait.classList.add('hidden');
-            charPortrait.innerHTML = '';
-          } else {
-            loadClassPortraitDataUrl(activeChar.class, activeChar.ascendancy || '', { mode, bootstrap }).then((url) => {
-              if (lastPortraitKey !== portraitKey) return;
-              if (url) {
-                charPortrait.innerHTML = `<img class="header-portrait-img" src="${escapeHtml(url)}" alt="" />`;
-                charPortrait.classList.remove('hidden');
-              } else {
-                charPortrait.classList.add('hidden');
-              }
-            });
-          }
-        }
-        if (milestone) {
-          actSplitBar?.update({
-            milestone,
-            liveMilestone: activeChar?.current_milestone || null,
-            stagedMilestones,
-            availableMilestones,
-            loading: milestoneLoading,
-          });
-          if (btnCopyPob && !isOffline) {
-            const msLabel = MILESTONE_LABELS[milestone] || milestone;
-            btnCopyPob.textContent = `Copy PoB2 Code (${msLabel})`;
-            btnCopyPob.title = `Generate and copy PoB2 Share Code for ${msLabel}`;
-          }
-        }
-        if (guardrailProfile) guardrailSelect.value = guardrailProfile;
-        syncLayoutButtons(layoutMode);
-      } finally {
-        isSyncing = false;
+      if (health) {
+        const pob = health.pob2_rev ? String(health.pob2_rev).slice(0, 7) : '—';
+        const tree = health.skilltree_rev ? String(health.skilltree_rev).slice(0, 7) : '—';
+        const ver = health.server_version || '1.0';
+        healthRev.textContent = `PoB2 ${pob} · Tree ${tree}`;
+        const modeLabel = isOffline ? 'Offline Snapshot' : 'Live Workbench';
+        headerStatus.title = `${modeLabel} · PoB2 ${health.pob2_rev || '—'} · Tree ${health.skilltree_rev || '—'} · v${ver}`;
       }
+      const chars = charactersResp?.characters || [];
+      const activeChar = chars.find((c) => c.slug === activeSlug) || null;
+      const optsHtml = chars
+        .map((c) => `<option value="${escapeHtml(c.slug)}">${escapeHtml(formatCharacterOptionLabel(c))}</option>`)
+        .join('') || '<option value="">(No characters yet)</option>';
+      if (lastCharOptionsHtml !== optsHtml) { charSelect.innerHTML = optsHtml; lastCharOptionsHtml = optsHtml; }
+      charSelect.disabled = chars.length === 0 || (isOffline && chars.length <= 1);
+      if (chars.length && activeSlug) charSelect.value = activeSlug;
+      ignInput.value = activeChar?.in_game_name || '';
+      levelInput.value = String(activeChar?.current_level || 1);
+      const clsName = activeChar?.class || '';
+      if (clsName !== lastMetaClass) {
+        lastMetaClass = clsName;
+        ascInput.innerHTML = buildAscendancyOptionsHtml(clsName);
+      }
+      ascInput.value = activeChar?.ascendancy || '';
+      const portraitKey = activeChar?.class ? `${activeChar.class}|${activeChar.ascendancy || ''}` : '';
+      if (portraitKey !== lastPortraitKey) {
+        lastPortraitKey = portraitKey;
+        if (!portraitKey) {
+          charPortrait.classList.add('hidden');
+          charPortrait.innerHTML = '';
+        } else {
+          loadClassPortraitDataUrl(activeChar.class, activeChar.ascendancy || '', { mode, bootstrap }).then((url) => {
+            if (lastPortraitKey !== portraitKey) return;
+            if (url) {
+              charPortrait.innerHTML = `<img class="header-portrait-img" src="${escapeHtml(url)}" alt="" />`;
+              charPortrait.classList.remove('hidden');
+            } else {
+              charPortrait.classList.add('hidden');
+            }
+          });
+        }
+      }
+      if (milestone) {
+        actSplitBar.update({
+          milestone,
+          liveMilestone: activeChar?.current_milestone || null,
+          stagedMilestones,
+          availableMilestones,
+          loading: milestoneLoading,
+        });
+        if (!isOffline) {
+          const msLabel = MILESTONE_LABELS[milestone] || milestone;
+          btnCopyPob.textContent = `Copy PoB2 Code (${msLabel})`;
+          btnCopyPob.title = `Generate and copy PoB2 Share Code for ${msLabel}`;
+        }
+      }
+      if (guardrailProfile) guardrailSelect.value = guardrailProfile;
+      syncLayoutButtons(layoutMode);
     },
     setLayoutMode: syncLayoutButtons,
     setCurrentZone(zone) {
-      if (!liveZonePill) return;
       const info = formatLiveZonePill(zone);
       if (!info) {
         liveZonePill.textContent = '';
@@ -356,12 +334,7 @@ export function mountHeaderPanel(
       liveZonePill.title = info.title;
       liveZonePill.className = `header-zone-pill tone-${info.tone}`;
     },
-    openNewCharacterModal() {
-      if (isOffline) return;
-      hideBuildMenu();
-      newCharErr.classList.add('hidden');
-      openNativeModalDialog(modal);
-    },
+    openNewCharacterModal,
     getCompanionTriggerMount() {
       return container.querySelector('[data-companion-trigger-slot]');
     },
