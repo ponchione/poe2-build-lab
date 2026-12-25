@@ -20,16 +20,8 @@ use super::skill_roadmap_stage::{
     StageCtx, build_active_groups, build_current_group_lookup, resolve_milestone_skills,
 };
 
-pub use super::skill_roadmap_loadout::{
-    SkillRoadmapGemRef, SkillRoadmapLoadout, SkillRoadmapLoadoutSkill, SkillRoadmapLoadoutSupport,
-    SkillRoadmapNextChange,
-};
-pub use super::skill_roadmap_meta::{
-    SkillRoadmapAct, SkillRoadmapOption, SkillRoadmapOptionalAct, SkillRoadmapRankEntry,
-    SkillRoadmapStep, SkillRoadmapView,
-};
+pub use super::skill_roadmap_meta::{SkillRoadmapRankEntry, SkillRoadmapView};
 pub use super::skill_roadmap_options::BuildOptionContext;
-pub use super::skill_roadmap_stage::{SkillRoadmapActiveGroup, SkillRoadmapActiveSupport};
 
 /// Build the milestone-by-milestone Skill Gem Roadmap for the workbench UI.
 ///

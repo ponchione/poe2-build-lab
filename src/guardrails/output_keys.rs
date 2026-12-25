@@ -175,10 +175,6 @@ impl OutputKeyRegistry {
         self.fixture.keys.contains_key(key)
     }
 
-    pub fn meta(&self, key: &str) -> Option<&OutputKeyMeta> {
-        self.fixture.keys.get(key)
-    }
-
     pub fn len(&self) -> usize {
         self.fixture.keys.len()
     }

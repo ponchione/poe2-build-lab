@@ -13,10 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{InputFormat, load_buildspec_input};
 use crate::config::{UpstreamPins, WorkspacePaths};
 
-pub use graph::{
-    AscendancyTreeInfo, ClassTreeInfo, GraphStats, PassiveGraph, PassiveNode, SkillOverride,
-    VariantEffect, VariantRequirement,
-};
+pub use graph::{AscendancyTreeInfo, ClassTreeInfo, PassiveGraph, PassiveNode, VariantRequirement};
 pub use legality::{
     EngineTreeGrants, PointBudgetSummary, TreeValidationReport, TreeViolation, ViolationCode,
     validate_tree, validate_tree_inferred,
@@ -26,9 +23,8 @@ pub use steiner::{
     solve_steiner_backbone,
 };
 pub use weapon_set::{
-    LeafBranchCandidate, WeaponSetMoveKind, WeaponSetSplitMove, WeaponSetSplitOptions,
-    WeaponSetSplitReport, WeaponSetSplitResources, WsExpansionBundle, enumerate_set0_leaf_branches,
-    optimize_weapon_set_split,
+    WeaponSetSplitOptions, WeaponSetSplitReport, WeaponSetSplitResources,
+    enumerate_set0_leaf_branches, optimize_weapon_set_split,
 };
 
 /// Top-level JSON report emitted by `poe2lab check-tree <spec> [--milestone M] --json`

@@ -36,20 +36,16 @@ mod waystone_rules;
 pub mod world_areas;
 
 pub use client_log::{
-    CLIENT_TXT_ENV, ClientLogEvent, ClientLogRecentState, ClientLogSession, ClientLogTailer,
-    DEFAULT_STEAM_VDF_PATH, RECENT_STATE_TAIL_BYTES, discover_client_txt, discover_client_txt_with,
-    infer_milestone_from_area, parse_client_log_line, parse_steam_library_folders_vdf,
-    read_recent_state,
+    ClientLogEvent, ClientLogRecentState, ClientLogSession, ClientLogTailer, discover_client_txt,
+    discover_client_txt_with, infer_milestone_from_area, parse_client_log_line,
+    parse_steam_library_folders_vdf,
 };
 pub use clipboard::{
-    ClipboardFrame, ClipboardPollEvent, ClipboardPoller, CompanionClipboardConfig,
-    CompanionClipboardEvent, build_watcher_script, decode_clipboard_frame,
-    read_windows_clipboard_raw, run_companion_clipboard_loop,
+    ClipboardFrame, CompanionClipboardConfig, CompanionClipboardEvent, build_watcher_script,
+    decode_clipboard_frame, read_windows_clipboard_raw, run_companion_clipboard_loop,
 };
 pub use clipboard_filter::{
-    ALLOWED_CLIPBOARD_PROCESSES, ClipboardPayload, MAX_ITEM_CLIPBOARD_BYTES, MAX_SHARE_CODE_BYTES,
-    MIN_SHARE_CODE_BYTES, ShareCodePreview, VALID_POE2_RARITIES, classify_clipboard_payload,
-    is_allowed_clipboard_process, is_pob2_process, parse_share_code_preview_xml,
+    ClipboardPayload, ShareCodePreview, classify_clipboard_payload, is_allowed_clipboard_process,
 };
 pub use clipboard_insight::{
     ClipboardInsight, ClipboardInsightPayload, InsightSeverity, PrecursorTabletReport,
@@ -57,31 +53,22 @@ pub use clipboard_insight::{
     build_waystone_insight, parse_precursor_tablet,
 };
 pub use death_log::{
-    DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathHistorySummary, DeathLogEntry,
-    DeathLogOptions, DeathLogReport, DeathLogResources, FloorRelevance, ImplicatedFloor,
-    PreparedDeathLog, attach_death_screenshot, default_death_log_path, finish_death_log,
-    map_death_to_pass4_floors, parse_area_mods, prepare_death_log,
+    DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogEntry, DeathLogOptions,
+    DeathLogReport, DeathLogResources, FloorRelevance, ImplicatedFloor, attach_death_screenshot,
+    default_death_log_path, finish_death_log, map_death_to_pass4_floors, parse_area_mods,
     prepare_death_log_with_resources, read_death_entries, record_auto_death_with_resources,
-    record_death, record_death_with_resources, record_death_with_supervisor,
-    summarize_death_history, summarize_death_history_from_path, validate_slug,
-    write_death_entries_atomic,
+    record_death, record_death_with_supervisor, summarize_death_history,
 };
 pub use display_config::{
-    POE2_CONFIG_INI_ENV, Poe2DisplayConfigCheck, Poe2DisplayMode, discover_poe2_display_config,
-    discover_poe2_display_config_from_roots, parse_poe2_display_config_ini,
-    read_poe2_display_config_file,
+    Poe2DisplayConfigCheck, discover_poe2_display_config, discover_poe2_display_config_from_roots,
 };
 pub use gem_clipboard::{
-    DbGemRecord, GemAdviceStatus, GemClipboardReport, GemGroupMatch, GemKind, ParsedCutGem,
-    ParsedUncutGem, SupportProbeResult, UncutGemClipboardReport, UncutGemRecommendation,
-    evaluate_cut_gem_clipboard, evaluate_uncut_gem_clipboard, lookup_gem_in_db, parse_cut_gem_text,
-    parse_uncut_gem_text,
+    GemAdviceStatus, GemKind, evaluate_cut_gem_clipboard, evaluate_uncut_gem_clipboard,
+    lookup_gem_in_db, parse_cut_gem_text,
 };
 pub use hud_overlay::{
     DEFAULT_HUD_DURATION_MS, DEFAULT_HUD_OPACITY, HudChime, HudCorner, HudDispatchOptions,
-    HudOverlayBridge, HudToastKind, HudToastMessage, HudTone, HudWireCommand,
-    build_hud_overlay_csharp, build_hud_overlay_script, default_hud_test_toast,
-    encode_hud_script_utf16le, encode_wire_json_line,
+    HudOverlayBridge, HudToastKind, HudToastMessage, HudTone, default_hud_test_toast,
 };
 pub use item_deltas::{
     AttributeDeltas, DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas,
@@ -89,25 +76,18 @@ pub use item_deltas::{
 pub use item_eval::{
     ItemEvalOptions, ItemEvalReport, ItemInputSource, SlotItemComparison, SlotResolutionKind,
     WeaponSetItemDelta, evaluate_item, evaluate_item_with_session, evaluate_item_with_supervisor,
-    normalize_raw_item_text, normalize_slot_name, read_item_from_clipboard, read_item_from_file,
-    read_item_from_stdin,
+    normalize_raw_item_text, read_item_from_clipboard, read_item_from_file, read_item_from_stdin,
 };
-pub use item_session::{ITEM_EVAL_OUTPUT_KEYS, ItemEvalSession};
+pub use item_session::ItemEvalSession;
 pub use item_text::{display_name_from_header, flag_level_requirement, is_unidentified};
 pub use quest_tracker::{
     QuestRewardCatalog, QuestRewardEntry, QuestRewardStatus, QuestTrackerView, QuestZoneAlert,
 };
-pub use rune_eval::{
-    DbRuneRecord, ParsedSocketable, RuneEvalReport, RuneSlotMod, RuneSlotSimulation,
-    apply_rune_to_item_raw, evaluate_socketable_with_session, lookup_rune_in_db,
-    parse_socketable_text,
-};
+pub use rune_eval::evaluate_socketable_with_session;
 pub use screenshot_watch::{
-    CapturedDeathScreenshot, DEATH_SCREENSHOT_WINDOW_SECS, DEATH_SCREENSHOTS_SUBDIR,
-    DeathScreenshotWatcher, MAX_DEATH_SCREENSHOT_BYTES, SCREENSHOTS_DIR_ENV,
+    CapturedDeathScreenshot, DEATH_SCREENSHOT_WINDOW_SECS, DeathScreenshotWatcher,
     capture_screenshot_file_for_death, death_screenshots_dir, discover_screenshots_dir,
-    discover_screenshots_dir_with, is_poe2_screenshot_filename, validate_death_id_filename,
-    validate_png_bytes,
+    validate_death_id_filename, validate_png_bytes,
 };
 pub use verdict::{LootEvalVerdict, classify_item_eval_verdict};
 pub use watch::{
@@ -115,12 +95,8 @@ pub use watch::{
     default_loot_evals_path, load_loot_evals, run_watch_dir, run_watch_loop, run_watch_once,
 };
 pub use waystone_eval::{
-    CharacterDefenseSnapshot, ModMapEntry, ParsedWaystoneMod, WAYSTONE_DEFENSE_OUTPUT_KEYS,
-    WaystoneEvalReport, WaystoneFlaggedMod, WaystoneSeverity, evaluate_waystone_against_defenses,
-    evaluate_waystone_with_supervisor, normalize_waystone_mod_line,
+    CharacterDefenseSnapshot, WaystoneEvalReport, WaystoneSeverity,
+    evaluate_waystone_against_defenses, evaluate_waystone_with_supervisor,
+    normalize_waystone_mod_line,
 };
-pub use waystone_modmap::ModMapCatalog;
-pub use waystone_parse::{ParsedWaystone, parse_waystone_text};
-pub use world_areas::{
-    ResolvedZone, WorldAreaCatalog, WorldAreaInfo, ZoneCategory, normalize_area_name,
-};
+pub use world_areas::{WorldAreaCatalog, ZoneCategory};

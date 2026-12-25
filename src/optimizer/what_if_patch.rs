@@ -64,7 +64,6 @@ pub struct NodePatch {
 }
 
 pub struct PreparedPatch {
-    pub candidate: BuildSpec,
     pub delta: DeltaOverride,
     pub cascade: Vec<u32>,
     pub validation: TreeValidationReport,
@@ -190,7 +189,6 @@ pub fn prepare_patch(
     };
 
     Ok(PreparedPatch {
-        candidate,
         delta,
         cascade,
         validation,

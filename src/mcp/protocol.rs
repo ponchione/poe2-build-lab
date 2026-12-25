@@ -150,10 +150,6 @@ pub(crate) struct ListToolsResultRef<'a> {
 pub struct InitializeParams {
     #[serde(default)]
     pub protocol_version: Option<String>,
-    #[serde(default)]
-    pub capabilities: JsonValue,
-    #[serde(default)]
-    pub client_info: Option<ImplementationInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

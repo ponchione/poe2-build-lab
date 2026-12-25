@@ -12,9 +12,7 @@ use crate::buildspec::{
 };
 use crate::config::WorkspacePaths;
 use crate::guardrails::types::detect_staged_channel_dps_from_eval;
-pub use crate::pob::headline::{
-    AttributeRequirements, CoverageCount, CoverageHeadline, SkillDpsHeadline,
-};
+pub use crate::pob::headline::{AttributeRequirements, CoverageHeadline, SkillDpsHeadline};
 use crate::pob::headline::{HEADLINE_SOURCE_KEYS, HeadlineStats, ReportDetail};
 use crate::pob::{
     ConfigValue, CoverageReport, EvalOutput, HelloFrame, LoadResult, OutputScalar, PobSupervisor,

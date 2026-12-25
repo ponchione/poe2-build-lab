@@ -19,8 +19,8 @@ use super::companion_hud::{CompanionHudManager, HudTestResponse};
 pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionRequest};
 use super::companion_types::CompanionInner;
 pub use super::companion_types::{
-    BuildAutoInstallEvent, CompanionSseEvent, CompanionStatus, CompanionZone, PendingNewCharacter,
-    PendingPassive, PendingShareCode, PendingTreeResync,
+    BuildAutoInstallEvent, CompanionSseEvent, CompanionStatus, CompanionZone, PendingPassive,
+    PendingShareCode, PendingTreeResync,
 };
 use super::hot_reload::generate_boot_id;
 use super::upstream::UpstreamManager;

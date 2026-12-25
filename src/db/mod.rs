@@ -19,13 +19,8 @@ use crate::config::WorkspacePaths;
 pub use act_filter::{ActFilter, load_base_level_requirements};
 pub use export_index::{ExportIndex, GemDbRecord, InventorySlotMapping, PassiveDbRecord};
 pub use query::{
-    CoverageLine, CoverageOverallStatus, NodeCoverageFlags, NodeFlags, NodeInspection,
-    NodeMatchRef, NodeNeighbor, NodeOverrideSummary, NodeVariantInfo, OverrideBaseInfo, QueryHit,
-    QueryOptions, QueryResponse, ResolvedClassScope, UnlockConstraintInfo, UnlockRequirementNode,
-    build_fts5_match_expr, normalize_entity_kind, summarize_coverage,
-};
-pub use query_types::{
-    HEADLINE_STAT_LINES, HEADLINE_UNCOVERED_LINES, QueryHeadlineHit, QueryHeadlineReport,
+    CoverageOverallStatus, NodeInspection, QueryHit, QueryOptions, QueryResponse,
+    build_fts5_match_expr, summarize_coverage,
 };
 pub use schema::*;
 pub use skill_types::*;

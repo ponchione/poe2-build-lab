@@ -53,76 +53,49 @@ mod types;
 
 pub use allocation_order::build_leveling_allocation_order;
 pub use anoint::{
-    AnointCandidate, AnointMetric, AnointOptions, AnointRecommendation, AnointReport,
-    AnointTierCVerification, apply_anoint_line_to_item_raw, load_anointable_notables,
+    AnointMetric, AnointOptions, apply_anoint_line_to_item_raw, load_anointable_notables,
     propose_anoints,
 };
 pub use ascendancy::resolve_ascendancy_stage;
-pub use attr_prune::{attribute_pick_candidates, prune_attribute_only_picks};
+pub use attr_prune::prune_attribute_only_picks;
 pub use attr_prune_types::{
-    AttrPruneCandidate, AttrPruneConfig, AttrPruneOutcome, AttrPruneReport, AttrPruneScreen,
-    AttrPruneScreened, AttrPruneTrial, AttrPruneVerdict, MAX_ATTR_PRUNE_TRIALS,
+    AttrPruneCandidate, AttrPruneConfig, AttrPruneScreen, AttrPruneVerdict,
 };
-pub use attrs::{
-    AttributeDeficitSnapshot, AttributeSolverConfig, AttributeSolverResult,
-    JointAttributeSolveResult, WeaponSetAttrState, kept_required_attribute_nodes, solve_attributes,
-    solve_attributes_joint,
-};
-pub use gear_target_types::{
-    GearGain, GearGoal, GearPickup, GearPlan, GearTarget, GearTargetAffix, GearTargetBase,
-};
+pub use attrs::{AttributeSolverConfig, solve_attributes, solve_attributes_joint};
+pub use gear_target_types::{GearPlan, GearTarget};
 pub use greedy::{
-    CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics, PathBundle, ScoredBundle,
-    boss_scoring_spec, enumerate_candidate_bundles, find_clear_primary_group, greedy_fill,
-    measure_clear_primary_none_dps, score_candidate_bundles,
-};
-pub use greedy_report::{GreedyFillResult, GreedyStepRecord};
-pub use headline::{
-    HEADLINE_STAT_WEIGHTS, HEADLINE_SUPPORT_ROWS, SensitivityBaseline, SensitivityHeadlineReport,
-    SlotNote, SupportHeadlineRow, SupportsBaseline, SupportsHeadlineReport,
+    CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics, boss_scoring_spec,
+    enumerate_candidate_bundles, greedy_fill, measure_clear_primary_none_dps,
+    score_candidate_bundles,
 };
 pub use helpers::write_buildspec_file;
 pub use pipeline::{optimize_spec_with_supervisor, run_optimize};
-pub use provenance::{
-    AnointPick, AttributeBy, DroppedPick, NodeReason, POE2LAB_GIT_REV, PROVENANCE_SCHEMA,
-    PerPointGains, PickProvenance, ProvenanceRun, ReasonKind, RunAudit, RunAuditError, RunOptions,
-    RunTool, WsMove,
-};
+pub use provenance::{AttributeBy, ReasonKind, RunAuditError, RunTool};
 pub use provenance_read::{
-    NodeProvenanceView, NodeReport, ProvenanceStatus, RunSummary, node_provenance_view,
-    node_report, plan_why_map, provenance_path_for, read_pick_provenance, write_pick_provenance,
+    NodeReport, ProvenanceStatus, node_provenance_view, node_report, plan_why_map,
+    read_pick_provenance,
 };
 pub use sensitivity::{
-    ProbeCategory, ProbeSensitivityResult, RankedStatWeight, SensitivityOptions, SensitivityProbe,
-    SensitivityReport, SensitivitySortBy, default_sensitivity_probes, run_sensitivity_report,
+    ProbeCategory, ProbeSensitivityResult, SensitivityOptions, SensitivityProbe, SensitivityReport,
+    SensitivitySortBy, default_sensitivity_probes, run_sensitivity_report,
 };
 pub use services::{
     run_sensitivity_service, run_supports_service, sensitivity_with_supervisor,
     supports_with_supervisor,
 };
-pub use slot_priority::{
-    AffixAction, NextUpgrade, ReplacedAffix, SlotAffixPriority, SlotStatPriority,
-};
 pub use solve::{run_solve_tree, solve_tree_with_supervisor};
-pub use staged_attrs::StagedAttributeFlip;
 pub use staged_audit::StagedAudit;
 pub use supports::{
-    CompatibleSupportsScan, SupportCandidate, SupportEvaluation, SupportRankMetric,
-    SupportRankOptions, SupportRankReport, can_support_skill_types, compatible_supports_for_group,
-    does_type_expression_match, is_conditional_support_text, rank_supports,
+    SupportRankMetric, SupportRankOptions, can_support_skill_types, compatible_supports_for_group,
+    does_type_expression_match, rank_supports,
 };
-pub use tree_headline::{
-    AnointHeadline, AnointHeadlineRow, NodeKindCounts, ObjectiveHeadline, OptimizeHeadlineReport,
-    PickHeadline, SolveTreeHeadlineReport, WeaponSetSplitHeadline,
-};
+pub use tree_headline::{OptimizeHeadlineReport, SolveTreeHeadlineReport};
 pub use types::{
-    AscendancyMode, AscendancyStageOptions, AscendancyStageReport, BundleScoreEnv,
-    ObjectiveComparison, OptimizeOptions, OptimizeReport, PipelineTimingsMs,
+    AscendancyMode, AscendancyStageOptions, BundleScoreEnv, OptimizeOptions, OptimizeReport,
     SensitivityServiceReport, ServiceInput, SolveTreeOptions, SolveTreeReport, StageEvalEnv,
     SupportsServiceReport,
 };
 pub use what_if::{
-    WhatIfBase, WhatIfOptions, WhatIfReport, WhatIfRow, WhatIfTimings, run_what_if_service,
-    what_if_with_supervisor,
+    WhatIfOptions, WhatIfReport, WhatIfRow, run_what_if_service, what_if_with_supervisor,
 };
-pub use what_if_patch::{AttrChoice, NodeAdd, NodePatch, PreparedPatch, prepare_patch};
+pub use what_if_patch::{AttrChoice, NodeAdd, NodePatch};

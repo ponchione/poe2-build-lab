@@ -29,12 +29,8 @@ use ranking::{compare_pairs, entity_sort_key, select_cross_mechanic_pairs, summa
 use text_match::extract_custom_match_terms;
 use types::PassiveOverrideMap;
 
-pub use queries::{SavedMechanicQuery, resolve_saved_mechanic, saved_mechanic_queries};
-pub use types::{
-    ExcludedEntityRef, FilteredUnverifiedSummary, MechanicBreakdown, SynergyEntity,
-    SynergyEntityRef, SynergyHeadlineReport, SynergyOptions, SynergyPair, SynergyPairHeadline,
-    SynergyReport, SynergyRole,
-};
+pub use queries::{resolve_saved_mechanic, saved_mechanic_queries};
+pub use types::{SynergyEntity, SynergyOptions, SynergyPair, SynergyReport, SynergyRole};
 
 /// Runs saved or free-form SQLite/FTS5 synergy queries over `data/poe2.db` (§6.11).
 pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyReport> {

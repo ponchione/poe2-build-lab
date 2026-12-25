@@ -13,10 +13,7 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
-pub use store::{
-    DEFAULT_MAX_LOG_FILE_BYTES, DEFAULT_RING_CAPACITY, LogDiagnosticsSummary, LogEntry,
-    LogQueryResult, LogStore, level_rank, utc_now_iso8601_millis,
-};
+pub use store::{LogDiagnosticsSummary, LogEntry, LogQueryResult, LogStore};
 
 pub const LOG_FILE_ENV: &str = "POE2LAB_LOG_FILE";
 pub const LOG_FILTER_ENV: &str = "POE2LAB_LOG";

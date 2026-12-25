@@ -73,11 +73,6 @@ impl PassiveGraph {
         Ok((*Self::load_cached_from_workspace(paths)?).clone())
     }
 
-    /// Parse a cleaned passive tree graph from raw `data.json` bytes.
-    pub fn from_data_json_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_data_json_and_pob_tree_path(bytes, None)
-    }
-
     /// Parse a passive tree graph from raw `data.json` bytes and optionally reconcile against
     /// PoB2's `TreeData/1_0/tree.json`.
     pub fn from_data_json_and_pob_tree_path(
@@ -706,20 +701,12 @@ impl PassiveGraph {
         }
     }
 
-    pub fn classes(&self) -> &BTreeMap<String, ClassTreeInfo> {
-        &self.classes
-    }
-
     pub fn class(&self, name: &str) -> Option<&ClassTreeInfo> {
         self.classes.get(name).or_else(|| {
             self.classes
                 .values()
                 .find(|c| c.name.eq_ignore_ascii_case(name))
         })
-    }
-
-    pub fn ascendancies(&self) -> &BTreeMap<String, AscendancyTreeInfo> {
-        &self.ascendancies
     }
 
     pub fn ascendancy(&self, internal_id: &str) -> Option<&AscendancyTreeInfo> {

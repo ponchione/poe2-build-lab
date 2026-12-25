@@ -19,14 +19,12 @@ use serde::de::DeserializeOwned;
 
 use crate::config::WorkspacePaths;
 
-pub use delta::{EquippedWeaponSummary, WeaponFlagState};
 pub use protocol::{
-    AppliedPassive, AppliedStateReport, AttributeChoice, ConfigValue, CoverageReport,
-    DebugFaultKind, DeltaBatchResponse, DeltaNodeAdd, DeltaOverride, DeltaRequestOptions,
-    DeltaResult, DeltaSwapGem, EvalOutput, EvalRequestOptions, GemCoverage, HelloFrame,
-    ItemCoverage, LoadResult, MutateOp, OutputScalar, PartialModLine, PassiveCoverage,
-    SaveXmlResult, SkillDpsEntry, UnequippedItem, UnresolvedGem, UnsupportedGemLine,
-    ValidSlotsResult, WeaponSetMismatch, WorkerBootInfo,
+    AppliedStateReport, AttributeChoice, ConfigValue, CoverageReport, DebugFaultKind,
+    DeltaBatchResponse, DeltaNodeAdd, DeltaOverride, DeltaRequestOptions, DeltaResult,
+    DeltaSwapGem, EvalOutput, EvalRequestOptions, GemCoverage, HelloFrame, ItemCoverage,
+    LoadResult, MutateOp, OutputScalar, PartialModLine, PassiveCoverage, SaveXmlResult,
+    SkillDpsEntry, ValidSlotsResult, WorkerBootInfo,
 };
 pub use recovery::WorkerDiagnostics;
 pub use rpc::WorkerError;

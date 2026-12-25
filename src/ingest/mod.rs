@@ -44,13 +44,10 @@ pub use game_assets::{
     ItemArtEntry, SupportArtEntry, default_game_assets_dir, extract_game_assets,
     load_game_assets_manifest,
 };
-pub use overlay::{OverlayCoverageLine, OverlayEntity, OverlayFile};
+pub use overlay::{OverlayEntity, OverlayFile};
 pub(crate) use overlay_enrich::{extract_overlay_unique_lines_from_raw, strip_leading_pob_tags};
 pub use pob_tree::{PobTreeJson, parse_granted_passive_points_from_stats, pob2_tree_json_path};
-pub use types::{
-    IngestCounts, IngestOptions, IngestReport, IngestTimings, IngestUpstreamMeta, OverlaySummary,
-    PassiveCounts,
-};
+pub use types::{IngestCounts, IngestOptions, IngestReport, IngestTimings, IngestUpstreamMeta};
 pub use util::{clean_skilltree_stat_text, fold_diacritics_lower, sha256_hex};
 
 struct TempFileGuard {

@@ -40,40 +40,31 @@ pub use milestone_staging::{
     derive_milestone_variant, has_sibling_milestone_override,
 };
 pub use output_keys::{OutputKeyError, OutputKeyRegistry, output_keys_fixture_path};
-pub use pass1_coverage::{CoreMechanicCheck, Pass1CoverageReport, run_pass1_coverage};
-pub use pass2_config::{
-    ClaimEvaluation, ConditionalEntityReview, Pass2Analysis, Pass2ConfigReport, run_pass2_config,
-};
+pub use pass1_coverage::{Pass1CoverageReport, run_pass1_coverage};
+pub use pass2_config::{Pass2ConfigReport, run_pass2_config};
 pub use pass3_starter_gear::{
-    GeneratedStarterBuild, GeneratedStarterItem, Pass3Env, Pass3StarterGearReport,
-    generate_starter_build, roll_mod_line, run_pass3_starter_gear,
+    Pass3Env, Pass3StarterGearReport, generate_starter_build, roll_mod_line, run_pass3_starter_gear,
 };
 pub use pass4_survivability::{
     AilmentAnswerCheck, MaxHitCheck, Pass4SurvivabilityReport, RecoverySummary, ResistCheck,
     run_pass4_survivability,
 };
 pub use pass5_resources::{
-    ClaimedSustainRates, Pass5ResourcesReport, WeaponSetResourceReport,
-    active_weapon_sets_for_spec, primary_skill_group_for_ws, run_pass5_resources,
-    run_pass5_resources_probed, run_pass5_resources_with_rates,
+    Pass5ResourcesReport, WeaponSetResourceReport, active_weapon_sets_for_spec,
+    primary_skill_group_for_ws, run_pass5_resources, run_pass5_resources_probed,
 };
-pub use pass6_playability::{Pass6PlayabilityReport, SkillPlayabilityEntry, run_pass6_playability};
+pub use pass6_playability::{Pass6PlayabilityReport, run_pass6_playability};
 pub use playability_caps::{
     DEFAULT_RANGED_ENEMY_DISTANCE, apply_default_ranged_enemy_distance,
-    apply_default_ranged_enemy_distance_for_group, group_uses_ranged_projectile,
-    spec_uses_ranged_projectile_primary,
+    apply_default_ranged_enemy_distance_for_group, spec_uses_ranged_projectile_primary,
 };
 pub use profiles::{
-    BenchmarkJewelTemplate, ConfigGuardrailSettings, GuardrailProfile, GuardrailsFile,
-    MilestoneProfile, MilestonesFile, PlayabilityGuardrailSettings, ResourceGuardrailSettings,
-    StarterGearGuardrailSettings, StarterGearMilestoneTemplate, StarterGearProfileFile,
-    SurvivabilityFloors, guardrails_profile_path, milestones_profile_path,
-    starter_gear_profile_path,
+    BenchmarkJewelTemplate, GuardrailProfile, GuardrailsFile, MilestoneProfile, MilestonesFile,
+    StarterGearMilestoneTemplate, StarterGearProfileFile, SurvivabilityFloors,
+    guardrails_profile_path, milestones_profile_path, starter_gear_profile_path,
 };
 pub use runner::{apply_requested_milestone_if_needed, audit_spec_with_supervisor, run_audit};
-pub use spirit_fit::{
-    DERIVED_SPIRIT_FIT_DROPPED_CODE, SpiritFitDrop, fit_derived_spirit, spirit_fit_info_finding,
-};
+pub use spirit_fit::fit_derived_spirit;
 pub use types::{AuditFinding, EvalMetricsSummary, FindingSeverity};
 
 use runner::{

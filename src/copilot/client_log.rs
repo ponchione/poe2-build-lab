@@ -237,11 +237,6 @@ pub struct ClientLogTailer {
 }
 
 impl ClientLogTailer {
-    /// Open `Client.txt` and seek directly to EOF so only subsequent events are emitted.
-    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        Self::open_at(path, None)
-    }
-
     fn open_at(path: impl Into<PathBuf>, offset: Option<u64>) -> Result<Self> {
         let path = path.into();
         let meta = fs::metadata(&path)

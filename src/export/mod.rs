@@ -31,23 +31,19 @@ use crate::pob::PobSupervisor;
 use crate::tree::{PassiveGraph, TreeViolation, validate_tree_inferred};
 
 pub use filter::{
-    FILTER_DIR_ENV, FilterExportOptions, FilterExportReport, FilterInput, FilterStrictness,
-    GeneratedBuildFilter, generate_build_filter, resolve_poe2_filter_dir, run_filter_export,
-    run_filter_export_with_db,
+    FilterExportOptions, FilterExportReport, FilterInput, FilterStrictness, generate_build_filter,
+    run_filter_export, run_filter_export_with_db,
 };
 pub use filter_catalog::LootTiers;
-pub use filter_style::{FilterLegendEntry, Look};
 pub use filter_syntax::validate_filter_syntax;
 pub use ggg_build::{
-    Build, BuildInventorySlot, BuildPassive, BuildPassiveEntry, BuildSkill, BuildSkillEntry,
-    BuildSupport, BuildSupportEntry, ExportIndex, ExportWarning, ExportWarningCode, GemDbRecord,
-    InventorySlotMapping, PassiveDbRecord, SerializeBuildOptions, SerializedGggBuild,
-    build_ggg_build, format_item_additional_text, sanitize_note_preserving_markup,
-    serialize_ggg_build, strip_braces, validate_ggg_build, validate_ggg_build_json,
+    Build, BuildPassiveEntry, BuildSkillEntry, ExportIndex, ExportWarning, ExportWarningCode,
+    SerializeBuildOptions, build_ggg_build, format_item_additional_text,
+    sanitize_note_preserving_markup, serialize_ggg_build, strip_braces, validate_ggg_build,
+    validate_ggg_build_json,
 };
 pub use install::{
-    BUILD_PLANNER_DIR_ENV, InstallError, InstallPathSource, InstallReport, InstalledFileRecord,
-    ResolvedInstallDir, WORKSPACE_CONFIG_FILENAME, install_build_files,
+    InstallError, InstallPathSource, InstallReport, install_build_files,
     load_config_build_planner_dir, normalize_install_path, pure_windows_to_wsl_path,
     resolve_build_planner_dir,
 };
@@ -55,9 +51,9 @@ pub use live_notes::{LiveBuildNotes, apply_live_notes_to_build};
 pub use runner::run_export_with_legality;
 use runner::{enforce_export_tree_legality, resolve_slug};
 pub use staging::{
-    CANONICAL_MILESTONES, MilestoneStageContext, MilestoneVariantSource, StagedBuildArtifact,
-    StagedMilestoneSpec, StagingMode, build_staged_artifacts, derive_milestone_variant,
-    milestone_display_label, resolve_milestones_to_stage, sanitize_filename_component,
+    MilestoneStageContext, MilestoneVariantSource, StagedMilestoneSpec, StagingMode,
+    build_staged_artifacts, derive_milestone_variant, resolve_milestones_to_stage,
+    sanitize_filename_component,
 };
 
 /// Options controlling `poe2lab export` (§6.7).
