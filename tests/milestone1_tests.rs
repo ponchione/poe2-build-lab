@@ -18,9 +18,9 @@ use poe2lab::pob::{
     WorkerError,
 };
 use poe2lab::regress::{
-    BaselineStatus, FixtureSnapshot, RegressOptions, diff_snapshots, parse_embedded_minion_stats,
-    parse_embedded_player_stats, run_regress_with_supervisor, values_match_6_sig_figs,
-    verify_minion_stat_parity, verify_player_stat_parity,
+    BaselineStatus, FixtureSnapshot, RegressOptions, diff_snapshots, parse_embedded_build_stats,
+    run_regress_with_supervisor, values_match_6_sig_figs, verify_minion_stat_parity,
+    verify_player_stat_parity,
 };
 use tempfile::tempdir;
 
@@ -121,7 +121,9 @@ fn m1_parity_embedded_player_stats_and_regression_snapshots() {
         drifted_report.fixtures[0].diffs
     );
 
-    let stats = parse_embedded_player_stats(&orig_xml).expect("parse player stats");
+    let stats = parse_embedded_build_stats(&orig_xml)
+        .expect("parse player stats")
+        .0;
     let life_str = stats.get("Life").expect("Life PlayerStat");
     let tampered_xml = orig_xml.replacen(
         &format!(r#"stat="Life" value="{life_str}""#),
@@ -284,7 +286,9 @@ fn m1_round_trip_buildspec_xml_worker_savedb_is_identity_on_fixtures() {
             "{rel_path}: round-tripped BuildSpec outputs must be identical"
         );
 
-        let embedded = parse_embedded_player_stats(&saved_xml_2).expect("parse PlayerStats");
+        let embedded = parse_embedded_build_stats(&saved_xml_2)
+            .expect("parse PlayerStats")
+            .0;
         let parity = verify_player_stat_parity(&embedded, &eval_2);
         assert!(
             parity.ok,
@@ -895,8 +899,9 @@ fn f2_m4_regress_snapshots_diff_skill_dps_minion_outputs_selectors_and_minion_st
     );
     let minion_savedb_xml = sup.save_xml().expect("save minion SaveDB XML");
 
-    let embedded_minions =
-        parse_embedded_minion_stats(&minion_savedb_xml).expect("parse MinionStat");
+    let embedded_minions = parse_embedded_build_stats(&minion_savedb_xml)
+        .expect("parse MinionStat")
+        .1;
     assert!(
         !embedded_minions.is_empty(),
         "SaveDB XML for Skeletal Sniper must contain <MinionStat> entries"

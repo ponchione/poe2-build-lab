@@ -7,7 +7,7 @@ use crate::buildspec::{BuildSpec, ItemSpec};
 use crate::db::IndexDb;
 use crate::guardrails::output_keys::{OutputKeyError, OutputKeyRegistry};
 use crate::pob::EvalOutput;
-use crate::tree::PassiveGraph;
+use crate::tree::{PassiveGraph, PassiveNode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +49,13 @@ impl AuditFinding {
     pub fn info(pass: u8, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(pass, FindingSeverity::Info, code, message)
     }
+}
+
+/// A pass, and the audit as a whole, passes when no finding is an error.
+pub(crate) fn no_errors(findings: &[AuditFinding]) -> bool {
+    findings
+        .iter()
+        .all(|f| f.severity != FindingSeverity::Error)
 }
 
 /// Verified core scalar metrics extracted strictly through [`OutputKeyRegistry`].
@@ -258,12 +265,8 @@ pub fn parse_raw_item_header(raw: &str) -> (String, Option<String>, Option<Strin
             break;
         }
     }
-    let mut it = names.into_iter();
-    match (it.next(), it.next()) {
-        (None, _) => (rarity, None, None),
-        (Some(b), None) => (rarity, None, Some(b)),
-        (Some(t), Some(b)) => (rarity, Some(t), Some(b)),
-    }
+    let base_name = names.pop();
+    (rarity, names.pop(), base_name)
 }
 
 /// Returns true if a slot name represents a Flask or Charm slot.
@@ -305,18 +308,18 @@ pub(crate) fn collect_allocated_passives(
     alloc
 }
 
-pub(crate) fn resolve_ascendancy_id<'a>(graph: &'a PassiveGraph, asc: &'a str) -> Option<&'a str> {
-    let trimmed = asc.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(
-        graph
-            .ascendancy(trimmed)
-            .or_else(|| graph.ascendancy_by_name(trimmed))
-            .map(|a| a.id.as_str())
-            .unwrap_or(trimmed),
-    )
+/// Looks nodes up with the content overrides of `spec`'s class and ascendancy (named by ID or
+/// display name) applied.
+pub(crate) fn spec_node_resolver<'a>(
+    graph: &'a PassiveGraph,
+    spec: &'a BuildSpec,
+) -> impl Fn(u32) -> Option<&'a PassiveNode> {
+    let asc = spec.character.ascendancy.trim();
+    let asc_id = graph
+        .ascendancy(asc)
+        .or_else(|| graph.ascendancy_by_name(asc))
+        .map(|a| a.id.as_str());
+    move |nid| graph.resolve_node_ref(nid, Some(&spec.character.class), asc_id)
 }
 
 pub(crate) fn is_item_equipped_or_socketed(spec: &BuildSpec, item: &ItemSpec) -> bool {
@@ -390,28 +393,16 @@ pub(crate) fn find_enabled_matching_gems<'a>(
         .collect()
 }
 
-pub(crate) fn passive_matches_target(
-    node: &crate::tree::PassiveNode,
-    spec: &BuildSpec,
-    nid: u32,
-    target: &str,
-) -> bool {
+pub(crate) fn passive_matches_target(node: &PassiveNode, spec: &BuildSpec, target: &str) -> bool {
     node.name.eq_ignore_ascii_case(target)
         || node.string_id.eq_ignore_ascii_case(target)
-        || spec
-            .tree
-            .variants
-            .get(&nid)
-            .and_then(|&eff_id| node.variant_effect(eff_id))
+        || node
+            .selected_effect(&spec.tree.variants)
             .is_some_and(|eff| eff.name.eq_ignore_ascii_case(target))
 }
 
 pub(crate) fn has_mind_over_matter_spec(spec: &BuildSpec) -> bool {
-    let t = &spec.tree;
-    if [&t.nodes, &t.weapon_set_1, &t.weapon_set_2, &t.weapon_set_3]
-        .into_iter()
-        .any(|v| v.contains(&45918))
-    {
+    if collect_allocated_passives(spec, None).contains(&45918) {
         return true;
     }
     spec.items

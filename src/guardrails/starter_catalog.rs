@@ -39,12 +39,11 @@ impl DbModEntry {
     /// Mirrors PoB2 `ItemClass:GetModSpawnWeight` (`Classes/Item.lua:1990`): first matching tag
     /// in `weight_key` that appears in `base_tags` determines the spawn weight.
     pub(crate) fn spawn_weight(&self, base_tags: &HashSet<String>) -> i64 {
-        for (key, &val) in self.weight_key.iter().zip(self.weight_val.iter()) {
-            if base_tags.contains(key) {
-                return val;
-            }
-        }
-        0
+        self.weight_key
+            .iter()
+            .zip(&self.weight_val)
+            .find(|(key, _)| base_tags.contains(*key))
+            .map_or(0, |(_, &val)| val)
     }
 }
 
@@ -198,6 +197,15 @@ impl StarterGearCatalog {
     }
 }
 
+/// A JSON string array as owned strings, skipping `null` entries.
+fn owned_strings<C: FromIterator<String>>(list: Option<Vec<Option<Cow<'_, str>>>>) -> C {
+    list.into_iter()
+        .flatten()
+        .flatten()
+        .map(Cow::into_owned)
+        .collect()
+}
+
 fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
     let mut stmt = db.connection().prepare_cached(
         "SELECT name, json, cov_partial + cov_none FROM entities WHERE kind = 'base' ORDER BY name",
@@ -218,14 +226,8 @@ fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
         let req_level = val.req.and_then(|r| r.level).unwrap_or(0) as u32;
         let charm_limit = val.charm_limit;
         let hidden = val.hidden.unwrap_or(false);
-        let tags: HashSet<String> = val
-            .tags
-            .map(|arr| arr.into_iter().flatten().map(Cow::into_owned).collect())
-            .unwrap_or_default();
-        let implicit_lines: Vec<String> = val
-            .implicit_lines
-            .map(|arr| arr.into_iter().flatten().map(Cow::into_owned).collect())
-            .unwrap_or_default();
+        let tags: HashSet<String> = owned_strings(val.tags);
+        let implicit_lines: Vec<String> = owned_strings(val.implicit_lines);
         let unparsed_implicit_count = unparsed_count.max(0) as usize;
         let is_selectable = !hidden
             && !tags.contains("not_for_sale")
@@ -268,24 +270,14 @@ fn load_full_coverage_item_mods_from_db(db: &IndexDb) -> Result<HashMap<String, 
         let Some(group) = val.group else {
             continue;
         };
-        let weight_val: Vec<i64> = val
-            .weight_val
-            .map(|arr| arr.into_iter().flatten().collect())
-            .unwrap_or_default();
+        let weight_val: Vec<i64> = val.weight_val.into_iter().flatten().flatten().collect();
         if !weight_val.iter().any(|&v| v > 0) {
             continue;
         }
-        let lines: Vec<String> = val
-            .lines
-            .map(|arr| arr.into_iter().flatten().map(Cow::into_owned).collect())
-            .unwrap_or_default();
+        let lines: Vec<String> = owned_strings(val.lines);
         if lines.is_empty() {
             continue;
         }
-        let weight_key: Vec<String> = val
-            .weight_key
-            .map(|arr| arr.into_iter().flatten().map(Cow::into_owned).collect())
-            .unwrap_or_default();
         let is_prefix = val
             .mod_type
             .as_deref()
@@ -299,7 +291,7 @@ fn load_full_coverage_item_mods_from_db(db: &IndexDb) -> Result<HashMap<String, 
             affix: val.affix.map(Cow::into_owned),
             is_prefix,
             level,
-            weight_key,
+            weight_key: owned_strings(val.weight_key),
             weight_val,
             lines,
             max_roll_upper,

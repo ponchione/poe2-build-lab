@@ -257,7 +257,7 @@ fn test_kmb_steiner_unlock_constraints_blocked_mask_and_seeded_fuzz() {
     let main_traversable: BTreeSet<u32> = graph
         .nodes()
         .iter()
-        .filter(|(_, n)| {
+        .filter(|n| {
             n.ascendancy_id.is_none()
                 && !n.is_unallocatable()
                 && !n.is_blighted
@@ -265,13 +265,18 @@ fn test_kmb_steiner_unlock_constraints_blocked_mask_and_seeded_fuzz() {
                 && n.unlock_constraint_nodes.is_empty()
                 && n.unlock_constraint_ascendancy.is_none()
         })
-        .map(|(&id, _)| id)
+        .map(|n| n.skill_id)
+        .collect();
+    let traversable_mask: Vec<bool> = graph
+        .nodes()
+        .iter()
+        .map(|n| main_traversable.contains(&n.skill_id))
         .collect();
     let (sub_nodes, _pruned) = solve_kmb_steiner_subgraph(
         graph,
         &[shadow_start],
         &[32671, 12611, 13724],
-        &main_traversable,
+        &traversable_mask,
     )
     .expect("direct KMB subgraph solve");
     assert_eq!(
@@ -282,10 +287,13 @@ fn test_kmb_steiner_unlock_constraints_blocked_mask_and_seeded_fuzz() {
     let eligible_notables: Vec<u32> = graph
         .nodes()
         .iter()
-        .filter(|(id, n)| {
-            main_traversable.contains(id) && n.is_notable && !n.is_keystone && !n.is_jewel_socket
+        .filter(|n| {
+            main_traversable.contains(&n.skill_id)
+                && n.is_notable
+                && !n.is_keystone
+                && !n.is_jewel_socket
         })
-        .map(|(&id, _)| id)
+        .map(|n| n.skill_id)
         .collect();
     let mut rng = StdRng::seed_from_u64(0x5EED_0510);
     let fuzz_opts = SteinerOptions {

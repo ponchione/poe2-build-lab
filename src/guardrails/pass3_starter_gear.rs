@@ -19,12 +19,13 @@ use super::profiles::{GuardrailProfile, MilestoneProfile, StarterGearProfileFile
 use super::starter_catalog::{DbBaseEntry, StarterGearCatalog};
 pub use super::starter_craft::roll_mod_line;
 use super::starter_craft::{
-    craft_deterministic_rare, default_base_type_for_slot, select_starter_base, supports_quality,
+    craft_deterministic_rare, default_base_type_for_slot, is_ranged_charm_slot_implicit,
+    select_starter_base, supports_quality,
 };
 use super::types::{
     AuditFinding, EvalMetricsSummary, FindingSeverity, item_matches_target,
-    jewel_slots_for_item_key, parse_charm_slot_index, parse_raw_item_header, resolve_primary_ws,
-    strip_canonical_entity_prefix,
+    jewel_slots_for_item_key, no_errors, parse_charm_slot_index, parse_raw_item_header,
+    resolve_primary_ws, strip_canonical_entity_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +39,20 @@ pub struct GeneratedStarterItem {
     pub mod_ids: Vec<String>,
     #[serde(default)]
     pub mod_lines: Vec<String>,
+}
+
+impl GeneratedStarterItem {
+    fn new(item: &ItemSpec, kind: &str, base_name: String) -> Self {
+        Self {
+            key: item.key.clone(),
+            slot: item.slot.clone(),
+            kind: kind.to_string(),
+            base_name,
+            kept_build_enabler: false,
+            mod_ids: Vec::new(),
+            mod_lines: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,7 +175,7 @@ pub fn generate_starter_build(
             let has_ranged = b
                 .implicit_lines
                 .iter()
-                .any(|l| l.contains("Charm Slot") && l.contains('(') && l.contains('-'));
+                .any(|l| is_ranged_charm_slot_implicit(l));
             if fixed_one && !has_ranged {
                 Some(1usize)
             } else {
@@ -175,28 +190,19 @@ pub fn generate_starter_build(
         template.max_charms
     };
 
-    let mut starter_spec = headline_spec.clone();
-    starter_spec.runes.clear();
-    starter_spec.items.clear();
-
-    let mut generated_items: Vec<GeneratedStarterItem> = Vec::new();
+    let mut out = StarterItems::default();
     let mut kept_charms = 0usize;
     let mut equip_slot_counter = 0usize;
-    let mut kept_verbatim_items: Vec<&ItemSpec> = Vec::new();
 
     for (idx, item) in headline_spec.items.iter().enumerate() {
         if valid_enabler_indices.contains(&idx) {
             let (_r, title, base) = parse_raw_item_header(&item.raw);
-            starter_spec.items.push(item.clone());
-            kept_verbatim_items.push(item);
-            generated_items.push(GeneratedStarterItem {
-                key: item.key.clone(),
-                slot: item.slot.clone(),
-                kind: "build_enabler_unique".to_string(),
-                base_name: title.or(base).unwrap_or_else(|| item.key.clone()),
+            let name = title.or(base).unwrap_or_else(|| item.key.clone());
+            out.items.push(item.clone());
+            out.kept_verbatim.push(item);
+            out.generated.push(GeneratedStarterItem {
                 kept_build_enabler: true,
-                mod_ids: Vec::new(),
-                mod_lines: Vec::new(),
+                ..GeneratedStarterItem::new(item, "build_enabler_unique", name)
             });
             continue;
         }
@@ -214,13 +220,8 @@ pub fn generate_starter_build(
             new_item.variant = None;
             new_item.variant_alts.clear();
             new_item.build_enabler = false;
-            starter_spec.items.push(new_item);
-            generated_items.push(GeneratedStarterItem {
-                key: item.key.clone(),
-                slot: item.slot.clone(),
-                kind: "benchmark_jewel".to_string(),
-                base_name: bench.base_name.clone(),
-                kept_build_enabler: false,
+            out.items.push(new_item);
+            out.generated.push(GeneratedStarterItem {
                 mod_ids: bench.mod_ids.clone(),
                 mod_lines: bench
                     .raw
@@ -230,6 +231,7 @@ pub fn generate_starter_build(
                     .filter(|l| !l.is_empty())
                     .map(ToString::to_string)
                     .collect(),
+                ..GeneratedStarterItem::new(item, "benchmark_jewel", bench.base_name.clone())
             });
             continue;
         }
@@ -263,16 +265,7 @@ pub fn generate_starter_build(
                 .or(base)
                 .unwrap_or_else(|| format!("Ultimate {want_sub} Flask"));
             let raw = format!("Rarity: NORMAL\n{base_name}\nQuality: {}", template.quality);
-            push_normalized_special_item(
-                item,
-                (slot, "flask", &rarity),
-                (base_name, raw),
-                (
-                    &mut starter_spec.items,
-                    &mut generated_items,
-                    &mut kept_verbatim_items,
-                ),
-            );
+            out.push_normal(item, "flask", &rarity, base_name, raw);
             continue;
         }
 
@@ -299,16 +292,7 @@ pub fn generate_starter_build(
                 0,
                 template.roll_fraction,
             );
-            push_normalized_special_item(
-                item,
-                (slot, "charm", &rarity),
-                (base_name, raw),
-                (
-                    &mut starter_spec.items,
-                    &mut generated_items,
-                    &mut kept_verbatim_items,
-                ),
-            );
+            out.push_normal(item, "charm", &rarity, base_name, raw);
             continue;
         }
 
@@ -327,16 +311,7 @@ pub fn generate_starter_build(
                 .unwrap_or_else(|| itype.to_string());
             let raw =
                 format_normal_base_with_implicits(&base_name, resolved, 0, template.roll_fraction);
-            push_normalized_special_item(
-                item,
-                (slot, "special_slot", &rarity),
-                (base_name, raw),
-                (
-                    &mut starter_spec.items,
-                    &mut generated_items,
-                    &mut kept_verbatim_items,
-                ),
-            );
+            out.push_normal(item, "special_slot", &rarity, base_name, raw);
             continue;
         }
 
@@ -356,16 +331,8 @@ pub fn generate_starter_build(
                 qual,
                 template.roll_fraction,
             );
-            push_normalized_special_item(
-                item,
-                (slot, "starter_normal_body", "NORMAL"),
-                (chosen_base.name.clone(), raw),
-                (
-                    &mut starter_spec.items,
-                    &mut generated_items,
-                    &mut kept_verbatim_items,
-                ),
-            );
+            let base_name = chosen_base.name.clone();
+            out.push_normal(item, "starter_normal_body", "NORMAL", base_name, raw);
             continue;
         }
 
@@ -379,7 +346,7 @@ pub fn generate_starter_build(
             &catalog,
         );
 
-        let new_item = ItemSpec {
+        out.items.push(ItemSpec {
             key: item.key.clone(),
             slot: Some(slot.to_string()),
             raw: raw_text,
@@ -395,16 +362,11 @@ pub fn generate_starter_build(
             variant_alts: Vec::new(),
             build_enabler: false,
             mod_ranges: BTreeMap::new(),
-        };
-        starter_spec.items.push(new_item);
-        generated_items.push(GeneratedStarterItem {
-            key: item.key.clone(),
-            slot: Some(slot.to_string()),
-            kind: "starter_rare".to_string(),
-            base_name: chosen_base.name.clone(),
-            kept_build_enabler: false,
+        });
+        out.generated.push(GeneratedStarterItem {
             mod_ids,
             mod_lines,
+            ..GeneratedStarterItem::new(item, "starter_rare", chosen_base.name.clone())
         });
     }
 
@@ -413,46 +375,38 @@ pub fn generate_starter_build(
         .flat_map(|&i| jewel_slots_for_item_key(headline_spec, &headline_spec.items[i].key))
         .collect();
 
-    let mut retained_claims = Vec::with_capacity(starter_spec.uptime_claims.len());
-    let mut dropped_claim_vars: BTreeSet<String> = BTreeSet::new();
-    let mut retained_claim_vars: BTreeSet<String> = BTreeSet::new();
-
-    for claim in starter_spec.uptime_claims {
-        let kind = claim.source.kind.trim().to_ascii_lowercase();
-        let keep = if matches!(
-            kind.as_str(),
-            "item" | "unique" | "flask" | "charm" | "jewel"
-        ) {
+    let mut starter_spec = headline_spec.clone();
+    starter_spec.runes.clear();
+    starter_spec.items = out.items;
+    let (retained_claims, dropped_claims): (Vec<_>, Vec<_>) =
+        starter_spec.uptime_claims.into_iter().partition(|claim| {
+            let kind = claim.source.kind.trim().to_ascii_lowercase();
+            if !matches!(
+                kind.as_str(),
+                "item" | "unique" | "flask" | "charm" | "jewel"
+            ) {
+                return true;
+            }
             let sid = strip_canonical_entity_prefix(&kind, &claim.source.id);
             kept_build_enablers
                 .iter()
-                .any(|u| u.eq_ignore_ascii_case(sid))
-                || enabler_jewel_slots
-                    .iter()
-                    .any(|js| js.eq_ignore_ascii_case(sid))
-                || kept_verbatim_items
+                .chain(&enabler_jewel_slots)
+                .any(|name| name.eq_ignore_ascii_case(sid))
+                || out
+                    .kept_verbatim
                     .iter()
                     .any(|it| item_matches_target(it, sid))
-        } else {
-            true
-        };
-        if keep {
-            retained_claim_vars.insert(claim.var.clone());
-            retained_claims.push(claim);
-        } else {
-            dropped_claim_vars.insert(claim.var.clone());
+        });
+    for claim in dropped_claims {
+        if !retained_claims.iter().any(|kept| kept.var == claim.var) {
+            starter_spec.config.remove(&claim.var);
         }
     }
     starter_spec.uptime_claims = retained_claims;
-    for var in dropped_claim_vars {
-        if !retained_claim_vars.contains(&var) {
-            starter_spec.config.remove(&var);
-        }
-    }
 
     Ok(GeneratedStarterBuild {
         starter_spec,
-        generated_items,
+        generated_items: out.generated,
         kept_build_enabler,
         build_enablers_declared,
         findings,
@@ -504,38 +458,39 @@ fn format_normal_base_with_implicits(
     raw
 }
 
-fn push_normalized_special_item<'a>(
-    item: &'a ItemSpec,
-    meta: (&str, &str, &str),
-    built: (String, String),
-    dst: (
-        &mut Vec<ItemSpec>,
-        &mut Vec<GeneratedStarterItem>,
-        &mut Vec<&'a ItemSpec>,
-    ),
-) {
-    let (slot, kind, rarity) = meta;
-    let (base_name, raw) = built;
-    let mut new_item = item.clone();
-    new_item.build_enabler = false;
-    new_item.variant = None;
-    new_item.variant_alts.clear();
-    if rarity == "NORMAL" || matches!((kind, rarity), ("flask" | "charm", "MAGIC" | "RARE")) {
-        dst.2.push(item);
-    } else {
-        new_item.active = false;
+/// Starter items built so far, their report entries, and the headline items a claim may still cite.
+#[derive(Default)]
+struct StarterItems<'a> {
+    items: Vec<ItemSpec>,
+    generated: Vec<GeneratedStarterItem>,
+    kept_verbatim: Vec<&'a ItemSpec>,
+}
+
+impl<'a> StarterItems<'a> {
+    /// Replaces `item` with the Normal-rarity `raw`, switching it off when its headline `rarity`
+    /// gave it effects the replacement lacks.
+    fn push_normal(
+        &mut self,
+        item: &'a ItemSpec,
+        kind: &str,
+        rarity: &str,
+        base_name: String,
+        raw: String,
+    ) {
+        let mut new_item = item.clone();
+        new_item.build_enabler = false;
+        new_item.variant = None;
+        new_item.variant_alts.clear();
+        if rarity == "NORMAL" || matches!((kind, rarity), ("flask" | "charm", "MAGIC" | "RARE")) {
+            self.kept_verbatim.push(item);
+        } else {
+            new_item.active = false;
+        }
+        new_item.raw = raw;
+        self.items.push(new_item);
+        self.generated
+            .push(GeneratedStarterItem::new(item, kind, base_name));
     }
-    new_item.raw = raw;
-    dst.0.push(new_item);
-    dst.1.push(GeneratedStarterItem {
-        key: item.key.clone(),
-        slot: Some(slot.to_string()),
-        kind: kind.to_string(),
-        base_name,
-        kept_build_enabler: false,
-        mod_ids: Vec::new(),
-        mod_lines: Vec::new(),
-    });
 }
 
 /// Pass 3 — Starter-gear gate (§6.6).
@@ -543,15 +498,8 @@ fn push_normalized_special_item<'a>(
 /// Generates deterministic milestone starter rares from `profiles/starter_gear.toml` +
 /// `data/poe2.db`, loads them into PoB2 via Tier C `load`, verifies 0 unparsed lines on generated
 /// items / kept build_enabler, and checks starter survivability (Pass 4) & resources (Pass 5).
+/// Returns the report with the starter `BuildSpec` it judged.
 pub fn run_pass3_starter_gear(
-    headline_spec: &BuildSpec,
-    env: &Pass3Env<'_>,
-    sup: &mut PobSupervisor,
-) -> Result<Pass3StarterGearReport> {
-    Ok(run_pass3_starter_gear_with_spec(headline_spec, env, sup)?.0)
-}
-
-pub(crate) fn run_pass3_starter_gear_with_spec(
     headline_spec: &BuildSpec,
     env: &Pass3Env<'_>,
     sup: &mut PobSupervisor,
@@ -567,58 +515,40 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
     let template = starter_profiles.for_milestone(&milestone.name)?;
     let generated =
         generate_starter_build(headline_spec, milestone, profile, starter_profiles, db)?;
-    let mut findings = generated.findings;
-    let make_report = |passed,
-                       metrics,
-                       survivability,
-                       resources,
-                       findings,
-                       kept_build_enabler,
-                       generated_items| Pass3StarterGearReport {
-        passed,
+    let starter_spec = generated.starter_spec;
+    let mut report = Pass3StarterGearReport {
+        passed: false,
         milestone: milestone.name.clone(),
         item_level: template.item_level,
         affix_count: template.affix_count,
         tier_offset_from_top: template.tier_offset_from_top,
         roll_fraction: template.roll_fraction,
         build_enablers_declared: generated.build_enablers_declared,
-        kept_build_enabler,
-        generated_items,
-        metrics,
-        survivability,
-        resources,
-        findings,
+        kept_build_enabler: generated.kept_build_enabler,
+        generated_items: generated.generated_items,
+        metrics: None,
+        survivability: None,
+        resources: None,
+        findings: generated.findings,
     };
 
     let ctx = milestone.to_milestone_context();
-    let starter_xml = buildspec_to_xml(&generated.starter_spec, &ctx)
+    let starter_xml = buildspec_to_xml(&starter_spec, &ctx)
         .context("failed to render deterministic starter-gear XML")?;
 
     let load_res = match sup.ensure_loaded_xml(&starter_xml) {
         Ok(r) => r,
         Err(err) => {
-            findings.push(AuditFinding::error(
+            report.findings.push(AuditFinding::error(
                 3,
                 "STARTER_GEAR_LOAD_FAILED",
                 format!("starter-gear build failed to load cleanly in PoB2: {err}"),
             ));
-            return Ok((
-                make_report(
-                    false,
-                    None,
-                    None,
-                    None,
-                    findings,
-                    generated.kept_build_enabler,
-                    generated.generated_items,
-                ),
-                generated.starter_spec,
-            ));
+            return Ok((report, starter_spec));
         }
     };
 
-    let enabler_entries: Vec<(u32, Option<&str>, Option<String>)> = generated
-        .starter_spec
+    let enabler_entries: Vec<(u32, Option<&str>, Option<String>)> = starter_spec
         .items
         .iter()
         .enumerate()
@@ -643,12 +573,12 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
             .enabler_jewel_slots
             .iter()
             .any(|js| ic.slot.eq_ignore_ascii_case(js))
-            || generated
+            || report
                 .kept_build_enabler
                 .as_deref()
                 .is_some_and(|u| coverage_name_matches_title(&ic.name, u));
         if is_enabler {
-            findings.push(AuditFinding::error(
+            report.findings.push(AuditFinding::error(
                 3,
                 "UNPARSED_BUILD_ENABLER_UNIQUE",
                 format!(
@@ -663,7 +593,7 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
         {
             continue;
         }
-        findings.push(AuditFinding::warning(
+        report.findings.push(AuditFinding::warning(
             3,
             "STARTER_ITEM_UNPARSED_LINE",
             format!(
@@ -673,7 +603,6 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
         ));
     }
 
-    let used_ws = active_weapon_sets_for_spec(&generated.starter_spec);
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
     let eval_opts = EvalRequestOptions {
         include_coverage: Some(false),
@@ -681,33 +610,23 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
         include_skill_dps: Some(false),
         ..Default::default()
     };
-    for &ws in &used_ws {
-        let main_group = primary_skill_group_for_ws(&generated.starter_spec, ws);
+    for ws in active_weapon_sets_for_spec(&starter_spec) {
+        let main_group = primary_skill_group_for_ws(&starter_spec, ws);
         let eval_out = sup
             .eval_with_options(Some(ws), Some(main_group), &eval_opts)
             .with_context(|| format!("starter-gear PoB2 eval failed on weapon set {ws}"))?;
         ws_evals.insert(ws, eval_out);
     }
 
-    let primary_ws = resolve_primary_ws(&generated.starter_spec, &ws_evals);
-    let primary_eval = ws_evals
-        .get(&primary_ws)
-        .expect("primary weapon set evaluated");
+    let primary_eval = &ws_evals[&resolve_primary_ws(&starter_spec, &ws_evals)];
 
     let metrics = EvalMetricsSummary::extract(keys, primary_eval)
         .map_err(|e| anyhow::anyhow!("Pass 3 output key check failed: {e}"))?;
 
     let floors = profile.survivability_for_milestone(&milestone.name)?;
-    let starter_surv = run_pass4_survivability(
-        &generated.starter_spec,
-        floors,
-        keys,
-        primary_eval,
-        graph,
-        db,
-    )?;
-    let starter_res =
-        run_pass5_resources_probed(sup, &generated.starter_spec, profile, keys, &ws_evals)?;
+    let starter_surv =
+        run_pass4_survivability(&starter_spec, floors, keys, primary_eval, graph, db)?;
+    let starter_res = run_pass5_resources_probed(sup, &starter_spec, profile, keys, &ws_evals)?;
 
     for (enforce, ok, sub_findings, code, label) in [
         (
@@ -731,7 +650,7 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
                 .filter(|f| f.severity == FindingSeverity::Error)
                 .map(|f| f.code.as_str())
                 .collect();
-            findings.push(AuditFinding::error(
+            report.findings.push(AuditFinding::error(
                 3,
                 code,
                 format!(
@@ -742,21 +661,11 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
         }
     }
 
-    let passed = findings
-        .iter()
-        .all(|f| f.severity != FindingSeverity::Error);
-    Ok((
-        make_report(
-            passed,
-            Some(metrics),
-            Some(starter_surv),
-            Some(starter_res),
-            findings,
-            generated.kept_build_enabler,
-            generated.generated_items,
-        ),
-        generated.starter_spec,
-    ))
+    report.passed = no_errors(&report.findings);
+    report.metrics = Some(metrics);
+    report.survivability = Some(starter_surv);
+    report.resources = Some(starter_res);
+    Ok((report, starter_spec))
 }
 
 fn verify_build_enabler_unique(

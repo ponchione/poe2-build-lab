@@ -238,9 +238,6 @@ pub fn run_export_with_resources(
                 .get(&stage.milestone)?
                 .to_milestone_context();
             fit_derived_spirit(sup, resources.keys, &mut stage.spec, &ms_ctx, resources.db)?
-                .into_iter()
-                .map(|d| d.skill_name)
-                .collect()
         } else {
             Vec::new()
         };

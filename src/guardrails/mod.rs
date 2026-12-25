@@ -63,16 +63,18 @@ pub use profiles::{
     StarterGearMilestoneTemplate, StarterGearProfileFile, SurvivabilityFloors,
     guardrails_profile_path, milestones_profile_path, starter_gear_profile_path,
 };
+pub(crate) use profiles::{resolve_milestone_name, resolve_profile_name};
 pub use runner::{apply_requested_milestone_if_needed, audit_spec_with_supervisor, run_audit};
 pub use spirit_fit::fit_derived_spirit;
 pub use types::{AuditFinding, EvalMetricsSummary, FindingSeverity};
 
+pub(crate) use runner::charm_limit_pass1;
 use runner::{
-    AuditHeader, build_charm_limit_pass1, build_early_exit_audit, collect_maintenance_durations,
+    AuditHeader, build_early_exit_audit, collect_maintenance_durations,
     enforce_milestone_gem_and_support_caps,
 };
 use spirit_fit::{AuditStageTarget, stage_audit_working_spec};
-use types::resolve_primary_ws;
+use types::{no_errors, resolve_primary_ws};
 
 #[derive(Debug, Clone, Default)]
 pub struct AuditOptions {
@@ -172,23 +174,19 @@ pub fn audit_spec_with_eval_and_context(
         res.milestones.verify_against_db(res.db)?;
     }
 
-    fn non_empty(s: &str) -> Option<&str> {
-        let t = s.trim();
-        (!t.is_empty()).then_some(t)
-    }
-    let effective_milestone = opts
-        .milestone
-        .as_deref()
-        .or_else(|| non_empty(&spec.meta.milestone))
-        .unwrap_or(&res.milestones.default_milestone);
+    let effective_milestone = resolve_milestone_name(
+        opts.milestone.as_deref(),
+        spec,
+        &res.milestones.default_milestone,
+    );
     let milestone_profile = res.milestones.get(effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
 
-    let effective_profile_name = opts
-        .profile
-        .as_deref()
-        .or_else(|| non_empty(&spec.meta.profile))
-        .unwrap_or(&res.guardrails.default_profile);
+    let effective_profile_name = resolve_profile_name(
+        opts.profile.as_deref(),
+        spec,
+        &res.guardrails.default_profile,
+    );
     let guardrail_profile = res.guardrails.get(effective_profile_name)?;
 
     let header = AuditHeader {
@@ -233,8 +231,8 @@ pub fn audit_spec_with_eval_and_context(
         ));
     }
 
-    if let Some(msg) = pass1_coverage::check_charm_limit_violation(&working_spec) {
-        let pass1 = build_charm_limit_pass1(&working_spec, msg, &mut all_findings);
+    if let Some(pass1) = charm_limit_pass1(&working_spec) {
+        all_findings.extend(pass1.findings.clone());
         return Ok(build_early_exit_audit(
             header,
             true,
@@ -357,11 +355,8 @@ pub fn audit_spec_with_eval_and_context(
         ));
     }
 
-    let group_caps = playability_caps::inspect_all_group_capabilities(&headline_spec, res.db)?;
-    let maint_groups = playability_caps::non_persistent_maintenance_group_indices_from_caps(
-        &headline_spec,
-        &group_caps,
-    );
+    let maint_groups =
+        playability_caps::non_persistent_maintenance_group_indices(&headline_spec, res.db)?;
     let maint_durations = collect_maintenance_durations(
         &headline_spec,
         &maint_groups,
@@ -382,13 +377,7 @@ pub fn audit_spec_with_eval_and_context(
     )?;
     let pass5 =
         run_pass5_resources_probed(sup, &headline_spec, guardrail_profile, res.keys, &ws_evals)?;
-    let pass6 = pass6_playability::run_pass6_playability_with_durations(
-        &headline_spec,
-        guardrail_profile,
-        &maint_durations,
-        Some(&group_caps),
-        res.db,
-    )?;
+    let pass6 = run_pass6_playability(&headline_spec, guardrail_profile, &maint_durations, res.db)?;
 
     let (pass3, starter_spec) = if opts.skip_starter_gear {
         (None, None)
@@ -401,8 +390,7 @@ pub fn audit_spec_with_eval_and_context(
             graph: res.graph,
             db: res.db,
         };
-        let (p3, s_spec) =
-            pass3_starter_gear::run_pass3_starter_gear_with_spec(&headline_spec, &p3_env, sup)?;
+        let (p3, s_spec) = run_pass3_starter_gear(&headline_spec, &p3_env, sup)?;
         (Some(p3), Some(s_spec))
     };
 
@@ -430,9 +418,7 @@ pub fn audit_spec_with_eval_and_context(
         && pass4.passed
         && pass5.passed
         && pass6.passed
-        && all_findings
-            .iter()
-            .all(|f| f.severity != FindingSeverity::Error);
+        && no_errors(&all_findings);
 
     Ok(AuditWithEval {
         report: AuditReport {

@@ -5,14 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
-use crate::pob::EvalOutput;
 
-use super::output_keys::OutputKeyRegistry;
-use super::playability_caps::{
-    GroupDbCapabilities, inspect_group_db_capabilities, parse_role_and_loop_secs,
-};
+use super::playability_caps::{inspect_group_db_capabilities, parse_role_and_loop_secs};
 use super::profiles::GuardrailProfile;
-use super::types::{AuditFinding, FindingSeverity};
+use super::types::{AuditFinding, no_errors};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkillPlayabilityEntry {
@@ -52,28 +48,7 @@ pub struct Pass6PlayabilityReport {
 pub fn run_pass6_playability(
     spec: &BuildSpec,
     profile: &GuardrailProfile,
-    keys: &OutputKeyRegistry,
-    maintenance_evals: &BTreeMap<usize, EvalOutput>,
-    db: &IndexDb,
-) -> Result<Pass6PlayabilityReport> {
-    let mut durations: BTreeMap<usize, f64> = BTreeMap::new();
-    if keys.is_verified("Duration") {
-        for (&g_idx, eval_out) in maintenance_evals {
-            if let Some(dur) = eval_out.get_f64("Duration")
-                && dur > 0.0
-            {
-                durations.insert(g_idx, dur);
-            }
-        }
-    }
-    run_pass6_playability_with_durations(spec, profile, &durations, None, db)
-}
-
-pub(crate) fn run_pass6_playability_with_durations(
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
     maintenance_durations: &BTreeMap<usize, f64>,
-    precomputed_caps: Option<&[Option<GroupDbCapabilities>]>,
     db: &IndexDb,
 ) -> Result<Pass6PlayabilityReport> {
     let cfg = &profile.playability;
@@ -96,10 +71,7 @@ pub(crate) fn run_pass6_playability_with_durations(
             .or_else(|| group.gems.first().map(|g| g.id.clone()))
             .unwrap_or_else(|| format!("Group {group_idx}"));
 
-        let caps = match precomputed_caps.and_then(|all| all.get(idx).copied().flatten()) {
-            Some(c) => c,
-            None => inspect_group_db_capabilities(group, db)?,
-        };
+        let caps = inspect_group_db_capabilities(group, db)?;
         let is_persistent = caps.is_persistent;
         let raw_role = group.role.trim();
         let (role_base, explicit_loop_secs) = parse_role_and_loop_secs(raw_role, group);
@@ -265,12 +237,8 @@ pub(crate) fn run_pass6_playability_with_durations(
         ));
     }
 
-    let passed = findings
-        .iter()
-        .all(|f| f.severity != FindingSeverity::Error);
-
     Ok(Pass6PlayabilityReport {
-        passed,
+        passed: no_errors(&findings),
         clear_buttons,
         max_clear_buttons: cfg.max_clear_buttons,
         active_combat_buttons,

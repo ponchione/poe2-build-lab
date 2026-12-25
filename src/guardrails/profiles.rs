@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::MilestoneContext;
+use crate::buildspec::{BuildSpec, MilestoneContext};
 use crate::config::WorkspacePaths;
 use crate::db::{ActFilter, IndexDb};
 
@@ -37,6 +37,27 @@ fn lookup_profile_entry<'a, T>(
         let valid: Vec<&str> = map.keys().map(String::as_str).collect();
         anyhow::anyhow!("{label} '{}' (available: {})", key, valid.join(", "))
     })
+}
+
+fn requested_or_own<'a>(requested: Option<&'a str>, own: &'a str, fallback: &'a str) -> &'a str {
+    let own = Some(own.trim()).filter(|s| !s.is_empty());
+    requested.or(own).unwrap_or(fallback)
+}
+
+pub(crate) fn resolve_milestone_name<'a>(
+    override_name: Option<&'a str>,
+    spec: &'a BuildSpec,
+    default_name: &'a str,
+) -> &'a str {
+    requested_or_own(override_name, &spec.meta.milestone, default_name)
+}
+
+pub(crate) fn resolve_profile_name<'a>(
+    override_name: Option<&'a str>,
+    spec: &'a BuildSpec,
+    default_name: &'a str,
+) -> &'a str {
+    requested_or_own(override_name, &spec.meta.profile, default_name)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -317,28 +338,19 @@ impl StarterGearProfileFile {
     /// or Time-Lost variants) or key (`"ruby"`, `"emerald"`, `"sapphire"`), falling back to `"ruby"`.
     pub fn benchmark_jewel_for_base(&self, base_or_key: &str) -> Option<&BenchmarkJewelTemplate> {
         let lower = base_or_key.trim().to_ascii_lowercase();
-        if let Some(j) = self.benchmark_jewels.get(&lower) {
-            return Some(j);
-        }
-        if let Some(j) = self
-            .benchmark_jewels
-            .values()
-            .find(|j| j.base_name.eq_ignore_ascii_case(&lower))
-        {
-            return Some(j);
-        }
-        let color_key = if lower.contains("sapphire") {
-            Some("sapphire")
-        } else if lower.contains("emerald") {
-            Some("emerald")
-        } else if lower.contains("ruby") {
-            Some("ruby")
-        } else {
-            None
-        };
-        color_key
-            .and_then(|k| self.benchmark_jewels.get(k))
-            .or_else(|| self.benchmark_jewels.get("ruby"))
-            .or_else(|| self.benchmark_jewels.values().next())
+        let jewels = &self.benchmark_jewels;
+        let color = ["sapphire", "emerald", "ruby"]
+            .into_iter()
+            .find(|color| lower.contains(color));
+        jewels
+            .get(&lower)
+            .or_else(|| {
+                jewels
+                    .values()
+                    .find(|j| j.base_name.eq_ignore_ascii_case(&lower))
+            })
+            .or_else(|| jewels.get(color?))
+            .or_else(|| jewels.get("ruby"))
+            .or_else(|| jewels.values().next())
     }
 }

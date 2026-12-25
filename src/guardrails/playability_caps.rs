@@ -37,43 +37,26 @@ impl GroupDbCapabilities {
     }
 }
 
-pub(crate) fn inspect_all_group_capabilities(
+pub(crate) fn non_persistent_maintenance_group_indices(
     spec: &BuildSpec,
     db: &IndexDb,
-) -> Result<Vec<Option<GroupDbCapabilities>>> {
-    let cache = GuardrailDbCache::load_or_cached(db)?;
-    Ok(spec
-        .skills
-        .iter()
-        .map(|g| g.enabled.then(|| inspect_group_caps_cached(g, &cache)))
-        .collect())
-}
-
-pub(crate) fn non_persistent_maintenance_group_indices_from_caps(
-    spec: &BuildSpec,
-    caps: &[Option<GroupDbCapabilities>],
-) -> Vec<usize> {
+) -> Result<Vec<usize>> {
     let mut out = Vec::new();
     for (idx, group) in spec.skills.iter().enumerate() {
         if !group.enabled {
             continue;
         }
         let (role_base, explicit_secs) = parse_role_and_loop_secs(group.role.trim(), group);
-        let is_persistent = caps
-            .get(idx)
-            .copied()
-            .flatten()
-            .is_some_and(|c| c.is_persistent);
         if matches!(
             role_base.as_str(),
             "maintenance_buff" | "maintenance" | "maintenance_loop" | "buff"
         ) && explicit_secs.is_none()
-            && !is_persistent
+            && !inspect_group_db_capabilities(group, db)?.is_persistent
         {
             out.push(idx + 1);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Scans all enabled gems in `group` against `data/poe2.db` (`gem`, `skill`, and `support`),

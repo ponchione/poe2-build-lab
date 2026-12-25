@@ -73,27 +73,14 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             derived.character.class
         );
     };
-    let asc_info = if derived.character.ascendancy.is_empty() {
-        None
-    } else {
-        graph
-            .ascendancy(&derived.character.ascendancy)
-            .filter(|a| a.class_name == class_info.name)
-    };
+    let asc_info = graph.class_ascendancy(class_info, &derived.character.ascendancy);
 
     let grants = if opts.derive_tree {
         let asc_cap = u32::from(milestone.ascendancy_points.min(8));
         let (kept_asc, allocated_asc) = if let Some(asc) = asc_info
             && asc_cap > 0
         {
-            select_ascendancy_prefix(
-                graph,
-                target_spec,
-                &class_info.name,
-                asc.id.as_str(),
-                asc.start_node_id,
-                asc_cap,
-            )
+            select_ascendancy_prefix(graph, target_spec, asc, asc_cap)
         } else {
             (Vec::new(), BTreeSet::new())
         };
@@ -127,46 +114,31 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             &grants.alternate_class_start_nodes,
         );
 
-        let asc_ids = asc_info.map(|a| (a.id.as_str(), a.base_ascendancy_id.as_str()));
         let (kept_set0, allocated_set0, set0_used) = select_main_set0_prefix(
             graph,
             target_spec,
             &main_roots,
             &allocated_asc,
-            asc_ids,
+            asc_info,
             set0_cap,
         );
 
         let max_ws_points = ws_cap.min(total_cap.saturating_sub(set0_used));
-
-        let kept_ws1 = select_weapon_set_prefix(
-            graph,
-            target_spec,
-            &target_spec.tree.weapon_set_1,
-            &allocated_set0,
-            &allocated_asc,
-            asc_ids,
-            max_ws_points,
-        );
-        let kept_ws2 = select_weapon_set_prefix(
-            graph,
-            target_spec,
-            &target_spec.tree.weapon_set_2,
-            &allocated_set0,
-            &allocated_asc,
-            asc_ids,
-            max_ws_points,
-        );
-        let kept_ws3 = if grants.additional_weapon_set {
+        let weapon_set_prefix = |target_nodes: &[u32]| {
             select_weapon_set_prefix(
                 graph,
                 target_spec,
-                &target_spec.tree.weapon_set_3,
+                target_nodes,
                 &allocated_set0,
                 &allocated_asc,
-                asc_ids,
+                asc_info,
                 max_ws_points,
             )
+        };
+        let kept_ws1 = weapon_set_prefix(&target_spec.tree.weapon_set_1);
+        let kept_ws2 = weapon_set_prefix(&target_spec.tree.weapon_set_2);
+        let kept_ws3 = if grants.additional_weapon_set {
+            weapon_set_prefix(&target_spec.tree.weapon_set_3)
         } else {
             Vec::new()
         };
@@ -311,11 +283,9 @@ pub(crate) fn build_derived_prefix_spec_with_options(
 
         let kept_item_keys: BTreeSet<&str> = derived.items.iter().map(|i| i.key.as_str()).collect();
         derived.answers.retain(|ans| {
-            if let Some(ref item_key) = ans.item {
-                kept_item_keys.contains(item_key.as_str())
-            } else {
-                true
-            }
+            ans.item
+                .as_deref()
+                .is_none_or(|key| kept_item_keys.contains(key))
         });
     }
 

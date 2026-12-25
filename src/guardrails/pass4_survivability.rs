@@ -10,8 +10,8 @@ use super::output_keys::OutputKeyRegistry;
 use super::pass4_ailments::{EngineAilmentStats, verify_ailment_answer};
 use super::profiles::SurvivabilityFloors;
 use super::types::{
-    AuditFinding, FindingSeverity, detect_staged_channel_dps_from_eval, has_mind_over_matter_spec,
-    is_chaos_inoculation,
+    AuditFinding, detect_staged_channel_dps_from_eval, has_mind_over_matter_spec,
+    is_chaos_inoculation, no_errors,
 };
 
 mod resists;
@@ -405,11 +405,8 @@ pub fn run_pass4_survivability(
         ));
     }
 
-    let passed = findings
-        .iter()
-        .all(|f| f.severity != FindingSeverity::Error);
     Ok(Pass4SurvivabilityReport {
-        passed,
+        passed: no_errors(&findings),
         total_ehp,
         armour,
         evasion,

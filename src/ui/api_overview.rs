@@ -325,7 +325,8 @@ fn build_overview_tree_state(
         let asc_ov = asc_opt
             .and_then(|a| graph.ascendancy(a))
             .map(|a| &a.override_pairs);
-        for (&nid, base_node) in graph.nodes() {
+        for base_node in graph.nodes() {
+            let nid = base_node.skill_id;
             let has_ov = cls_ov.is_some_and(|m| m.contains_key(&nid))
                 || asc_ov.is_some_and(|m| m.contains_key(&nid));
             if !base_node.is_notable && !has_ov {

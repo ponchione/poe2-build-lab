@@ -365,7 +365,7 @@ mod tests {
 
         let keystone_id = graph
             .nodes()
-            .values()
+            .iter()
             .find(|n| n.is_keystone)
             .map(|n| n.skill_id)
             .expect("keystone exists");
@@ -376,7 +376,7 @@ mod tests {
 
         let socket_id = graph
             .nodes()
-            .values()
+            .iter()
             .find(|n| n.is_jewel_socket)
             .map(|n| n.skill_id)
             .expect("jewel socket exists");
@@ -391,7 +391,7 @@ mod tests {
 
         let plain_id = graph
             .nodes()
-            .values()
+            .iter()
             .find(|n| {
                 !node_requires_tier_c_flush(n)
                     && n.clean_stats.iter().all(|s| {

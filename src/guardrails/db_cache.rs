@@ -158,12 +158,14 @@ impl GuardrailDbCache {
             .contains(&title.trim().to_ascii_lowercase())
     }
 
-    pub(crate) fn is_support_gem_id(&self, gem_id: &str) -> Option<bool> {
+    /// Whether `gem_id` names a support gem, judging IDs missing from the index by their text.
+    pub(crate) fn is_support_gem_id(&self, gem_id: &str) -> bool {
         let lower = gem_id.trim().to_ascii_lowercase();
-        if self.support_ids_lower.contains(&lower) {
-            return Some(true);
-        }
-        self.gem_caps_by_id_lower.get(&lower).map(|c| c.is_support)
+        self.support_ids_lower.contains(&lower)
+            || self
+                .gem_caps_by_id_lower
+                .get(&lower)
+                .map_or_else(|| lower.contains("supportgem"), |c| c.is_support)
     }
 }
 
@@ -230,6 +232,24 @@ pub(crate) fn append_static_passive_variant_issues(
         ));
     }
     Ok(())
+}
+
+/// The strings in the JSON array `json[key]`, or none when it is missing or not an array.
+pub(crate) fn json_strs<'a>(
+    json: &'a serde_json::Value,
+    key: &str,
+) -> impl Iterator<Item = &'a str> + use<'a> {
+    json.get(key)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+}
+
+/// Stat lines of a `passive` row: `clean_stats`, or `stats` when the row has none.
+pub(crate) fn passive_row_stats(json: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let has_clean = json.get("clean_stats").is_some();
+    json_strs(json, if has_clean { "clean_stats" } else { "stats" })
 }
 
 fn strip_anoint_tags(line: &str) -> &str {

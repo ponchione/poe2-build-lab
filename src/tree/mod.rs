@@ -100,14 +100,16 @@ pub(crate) mod raw_tree {
         pub(crate) ascendancy_id: Option<String>,
         pub(crate) is_notable: Option<bool>,
         pub(crate) is_multiple_choice_option: Option<bool>,
-        pub(crate) granted_passive_points: Option<FlexU32>,
+        #[serde(deserialize_with = "flex_u32")]
+        pub(crate) granted_passive_points: Option<u32>,
         pub(crate) stats: Vec<String>,
     }
 
     #[derive(Debug, Default, Deserialize)]
     #[serde(default)]
     pub(crate) struct RawVariantEffect {
-        pub(crate) effect: Option<FlexU32>,
+        #[serde(deserialize_with = "flex_u32")]
+        pub(crate) effect: Option<u32>,
         pub(crate) name: Option<String>,
         pub(crate) stats: Option<Vec<String>>,
     }
@@ -116,7 +118,8 @@ pub(crate) mod raw_tree {
     #[serde(default)]
     pub(crate) struct RawUnlockConstraint {
         pub(crate) ascendancy: Option<String>,
-        pub(crate) nodes: Vec<FlexU32>,
+        #[serde(deserialize_with = "flex_u32_vec")]
+        pub(crate) nodes: Vec<u32>,
     }
 
     #[derive(Debug, Default, Deserialize)]
@@ -136,24 +139,30 @@ pub(crate) mod raw_tree {
         pub(crate) is_free: bool,
         pub(crate) is_multiple_choice: bool,
         pub(crate) is_multiple_choice_option: bool,
-        pub(crate) multiple_choice_parent: Option<FlexU32>,
+        #[serde(deserialize_with = "flex_u32")]
+        pub(crate) multiple_choice_parent: Option<u32>,
         pub(crate) is_multiple_choice_variant: bool,
         pub(crate) variant_effects: Vec<RawVariantEffect>,
         pub(crate) unlock_constraint: Option<RawUnlockConstraint>,
-        pub(crate) granted_passive_points: Option<FlexU32>,
-        pub(crate) weapon_passive_points_granted: Option<FlexU32>,
+        #[serde(deserialize_with = "flex_u32")]
+        pub(crate) granted_passive_points: Option<u32>,
+        #[serde(deserialize_with = "flex_u32")]
+        pub(crate) weapon_passive_points_granted: Option<u32>,
         pub(crate) passive_points_granted: Option<i32>,
         pub(crate) stats: Vec<String>,
         pub(crate) recipe: Vec<String>,
         pub(crate) x: Option<f64>,
         pub(crate) y: Option<f64>,
-        #[serde(rename = "in")]
-        pub(crate) in_edges: Vec<FlexU32>,
-        #[serde(rename = "out")]
-        pub(crate) out_edges: Vec<FlexU32>,
-        pub(crate) group: Option<FlexU32>,
-        pub(crate) orbit: Option<FlexU32>,
-        pub(crate) orbit_index: Option<FlexU32>,
+        #[serde(rename = "in", deserialize_with = "flex_u32_vec")]
+        pub(crate) in_edges: Vec<u32>,
+        #[serde(rename = "out", deserialize_with = "flex_u32_vec")]
+        pub(crate) out_edges: Vec<u32>,
+        #[serde(deserialize_with = "flex_u32")]
+        pub(crate) group: Option<u32>,
+        #[serde(deserialize_with = "flex_u32")]
+        pub(crate) orbit: Option<u32>,
+        #[serde(deserialize_with = "flex_u32")]
+        pub(crate) orbit_index: Option<u32>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -180,6 +189,7 @@ pub(crate) mod raw_tree {
         pub(crate) override_pairs: Option<FlexOverridePairs>,
     }
 
+    /// A JSON number or numeric string; any other string reads as no value.
     #[derive(Debug, Deserialize)]
     #[serde(untagged)]
     pub(crate) enum FlexU32 {
@@ -188,13 +198,25 @@ pub(crate) mod raw_tree {
     }
 
     impl FlexU32 {
-        #[inline]
-        pub(crate) fn to_u32(&self) -> Option<u32> {
+        fn to_u32(&self) -> Option<u32> {
             match self {
                 Self::Num(n) => u32::try_from(*n).ok(),
                 Self::Str(s) => s.parse::<u32>().ok(),
             }
         }
+    }
+
+    fn flex_u32<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<u32>, D::Error> {
+        Ok(Option::<FlexU32>::deserialize(deserializer)?.and_then(|v| v.to_u32()))
+    }
+
+    fn flex_u32_vec<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Vec<u32>, D::Error> {
+        let values = Vec::<FlexU32>::deserialize(deserializer)?;
+        Ok(values.iter().filter_map(FlexU32::to_u32).collect())
     }
 
     #[derive(Debug, Deserialize)]

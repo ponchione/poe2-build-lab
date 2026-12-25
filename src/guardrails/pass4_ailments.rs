@@ -7,14 +7,14 @@ use crate::tree::PassiveGraph;
 use crate::tree::item_effects::{item_charm_slot_effect, parse_charm_slot_mod_line};
 
 use super::ailment_match::{
-    collect_item_stat_lines, line_has_ailment_threshold, line_mitigates_ailment,
-    load_item_db_lines, verify_enabled_gem_with_ailment,
+    collect_item_stat_lines, is_elemental_ailment, line_has_ailment_threshold,
+    line_mitigates_ailment, load_item_db_lines, verify_enabled_gem_with_ailment,
 };
-use super::db_cache::item_allocates_passive_name;
+use super::db_cache::{item_allocates_passive_name, passive_row_stats};
 use super::pass4_survivability::AilmentAnswerCheck;
 use super::types::{
     collect_allocated_passives, is_item_equipped_or_socketed, parse_charm_slot_index,
-    resolve_ascendancy_id, strip_canonical_entity_prefix,
+    spec_node_resolver, strip_canonical_entity_prefix,
 };
 
 pub(crate) struct EngineAilmentStats {
@@ -43,52 +43,36 @@ pub(crate) fn verify_ailment_answer(
 ) -> Result<AilmentAnswerCheck> {
     let ail = ailment.trim().to_ascii_lowercase();
 
+    let check = |answered, source: &str, detail| AilmentAnswerCheck {
+        ailment: ailment.to_string(),
+        answered,
+        source: source.to_string(),
+        detail,
+    };
+
     if let Some(detail) = engine_immunity_detail(&ail, stats) {
-        return Ok(AilmentAnswerCheck {
-            ailment: ailment.to_string(),
-            answered: true,
-            source: "engine_immunity".to_string(),
-            detail,
-        });
+        return Ok(check(true, "engine_immunity", detail));
     }
 
-    let matching: Vec<&AilmentAnswer> = spec
-        .answers
-        .iter()
-        .filter(|a| a.ailment.trim().eq_ignore_ascii_case(&ail))
-        .collect();
-
-    if matching.is_empty() {
-        return Ok(AilmentAnswerCheck {
-            ailment: ailment.to_string(),
-            answered: false,
-            source: "missing".to_string(),
-            detail: format!(
-                "required ailment '{ailment}' has neither engine immunity nor a declared [[answers]] entry"
-            ),
-        });
-    }
-
-    let mut last_err = String::new();
-    for ans in matching {
+    let mut last_err = None;
+    for ans in &spec.answers {
+        if !ans.ailment.trim().eq_ignore_ascii_case(&ail) {
+            continue;
+        }
         match verify_single_declared_answer(&ail, ans, spec, stats, graph, db)? {
-            Ok((src, detail)) => {
-                return Ok(AilmentAnswerCheck {
-                    ailment: ailment.to_string(),
-                    answered: true,
-                    source: src,
-                    detail,
-                });
-            }
-            Err(reason) => last_err = reason,
+            Ok((source, detail)) => return Ok(check(true, &source, detail)),
+            Err(reason) => last_err = Some(reason),
         }
     }
-
-    Ok(AilmentAnswerCheck {
-        ailment: ailment.to_string(),
-        answered: false,
-        source: "unverified".to_string(),
-        detail: last_err,
+    Ok(match last_err {
+        Some(reason) => check(false, "unverified", reason),
+        None => check(
+            false,
+            "missing",
+            format!(
+                "required ailment '{ailment}' has neither engine immunity nor a declared [[answers]] entry"
+            ),
+        ),
     })
 }
 
@@ -133,26 +117,21 @@ fn effective_charm_slot_limit(
             total = total.saturating_add(n);
         }
     }
-    let cls = (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc = resolve_ascendancy_id(graph, &spec.character.ascendancy);
-    for nid in collect_allocated_passives(spec, Some(graph)) {
-        if let Some(node) = graph.resolve_node_ref(nid, cls, asc) {
-            let eff = spec
-                .tree
-                .variants
-                .get(&nid)
-                .and_then(|&id| node.variant_effect(id));
-            for line in node
-                .clean_stats
-                .iter()
-                .chain(eff.iter().flat_map(|e| &e.clean_stats))
-            {
-                let lower = line.trim().to_ascii_lowercase();
-                if lower == "cannot use charms" {
-                    return 0;
-                }
-                total = total.saturating_add(parse_charm_slot_mod_line(&lower).unwrap_or(0));
+    let nodes = collect_allocated_passives(spec, Some(graph))
+        .into_iter()
+        .filter_map(spec_node_resolver(graph, spec));
+    for node in nodes {
+        let eff = node.selected_effect(&spec.tree.variants);
+        for line in node
+            .clean_stats
+            .iter()
+            .chain(eff.iter().flat_map(|e| &e.clean_stats))
+        {
+            let lower = line.trim().to_ascii_lowercase();
+            if lower == "cannot use charms" {
+                return 0;
             }
+            total = total.saturating_add(parse_charm_slot_mod_line(&lower).unwrap_or(0));
         }
     }
     total.min(3)
@@ -246,7 +225,6 @@ fn verify_single_declared_answer(
                     "threshold answer for '{ail}' references unallocated or unrelated passive '{id_ref}'"
                 )));
             }
-            let is_elem_ail = matches!(ail, "freeze" | "chill" | "shock" | "ignite" | "burn");
             let ok = if stats.chaos_inoculation {
                 stats.energy_shield > 0.0
                     && match ail {
@@ -254,7 +232,9 @@ fn verify_single_declared_answer(
                             stats.stun_threshold >= stats.energy_shield * 0.5
                                 || stats.stun_avoid >= 50.0
                         }
-                        _ if is_elem_ail => stats.ailment_threshold >= stats.energy_shield * 0.5,
+                        _ if is_elemental_ailment(ail) => {
+                            stats.ailment_threshold >= stats.energy_shield * 0.5
+                        }
                         _ => false,
                     }
             } else {
@@ -263,7 +243,9 @@ fn verify_single_declared_answer(
                         "stun" => {
                             stats.stun_threshold > stats.life * 1.15 || stats.stun_avoid >= 50.0
                         }
-                        _ if is_elem_ail => stats.ailment_threshold > stats.life * 0.6,
+                        _ if is_elemental_ailment(ail) => {
+                            stats.ailment_threshold > stats.life * 0.6
+                        }
                         _ => false,
                     }
             };
@@ -389,18 +371,13 @@ where
     }
 
     let alloc = collect_allocated_passives(spec, None);
-    let cls = (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc = resolve_ascendancy_id(graph, &spec.character.ascendancy);
+    let resolve = spec_node_resolver(graph, spec);
     let parsed_id = norm_ref.parse::<u32>().ok();
 
     for &nid in &alloc {
         let id_matches = parsed_id == Some(nid);
-        if let Some(node) = graph.resolve_node_ref(nid, cls, asc) {
-            let eff = spec
-                .tree
-                .variants
-                .get(&nid)
-                .and_then(|&eid| node.variant_effect(eid));
+        if let Some(node) = resolve(nid) {
+            let eff = node.selected_effect(&spec.tree.variants);
             let name_matches = id_matches
                 || node.name.eq_ignore_ascii_case(norm_ref)
                 || eff.is_some_and(|e| e.name.eq_ignore_ascii_case(norm_ref));
@@ -412,23 +389,14 @@ where
             }
         } else if id_matches
             && let Some(row) = db.get_entity("passive", &nid.to_string(), "")?
-            && row
-                .json
-                .get("clean_stats")
-                .or_else(|| row.json.get("stats"))
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|a| {
-                    a.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .any(&predicate)
-                })
+            && passive_row_stats(&row.json).any(&predicate)
         {
             return Ok(true);
         }
     }
 
     Ok(item_allocates_passive_name(spec, norm_ref)
-        && graph.nodes().values().any(|node| {
+        && graph.nodes().iter().any(|node| {
             (node.is_notable || node.is_blighted)
                 && node.name.eq_ignore_ascii_case(norm_ref)
                 && node.clean_stats.iter().any(|line| predicate(line))

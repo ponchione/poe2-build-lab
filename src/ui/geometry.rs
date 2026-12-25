@@ -286,7 +286,8 @@ impl TreeGeometryCache {
         let mut max_y = f64::NEG_INFINITY;
 
         let mut nodes = Vec::with_capacity(graph.node_count());
-        for (&nid, base_node) in graph.nodes() {
+        for base_node in graph.nodes() {
+            let nid = base_node.skill_id;
             let class_ov = cls.override_pairs.get(&nid).copied();
             let asc_ov = asc_info.and_then(|a| a.override_pairs.get(&nid).copied());
             let node = if class_ov.is_some() || asc_ov.is_some() {

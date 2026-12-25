@@ -12,8 +12,8 @@ use super::db_cache::GuardrailDbCache;
 use super::types::{
     AuditFinding, collect_allocated_passives, find_enabled_matching_gems,
     is_item_equipped_or_socketed, item_matches_header, jewel_slots_for_item_key,
-    parse_charm_slot_index, parse_raw_item_header, passive_matches_target, resolve_ascendancy_id,
-    resolve_gem_or_skill_candidate_ids,
+    parse_charm_slot_index, parse_raw_item_header, passive_matches_target,
+    resolve_gem_or_skill_candidate_ids, spec_node_resolver,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,31 +264,25 @@ fn check_core_passive(
     graph: &PassiveGraph,
     db: &IndexDb,
 ) -> Result<CoreMechanicCheck> {
-    let cls_opt =
-        (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc_opt = resolve_ascendancy_id(graph, &spec.character.ascendancy);
-
     let mut matched_ids: BTreeSet<u32> = BTreeSet::new();
     let mut anoint_present = false;
     if let Ok(nid) = target.parse::<u32>() {
         matched_ids.insert(nid);
     } else {
-        for &nid in allocated_passives {
-            if graph
-                .resolve_node_ref(nid, cls_opt, asc_opt)
-                .is_some_and(|node| passive_matches_target(node, spec, nid, target))
-            {
-                matched_ids.insert(nid);
-            }
-        }
-        for pc in &coverage.passives {
-            if pc.name.eq_ignore_ascii_case(target) {
-                matched_ids.insert(pc.node_id);
-            }
-        }
+        let resolve = spec_node_resolver(graph, spec);
+        matched_ids.extend(allocated_passives.iter().copied().filter(|&nid| {
+            resolve(nid).is_some_and(|node| passive_matches_target(node, spec, target))
+        }));
+        matched_ids.extend(
+            coverage
+                .passives
+                .iter()
+                .filter(|pc| pc.name.eq_ignore_ascii_case(target))
+                .map(|pc| pc.node_id),
+        );
         if super::db_cache::item_allocates_passive_name(spec, target) {
             anoint_present = true;
-            for node in graph.nodes().values() {
+            for node in graph.nodes() {
                 if (node.is_blighted || node.is_notable) && node.name.eq_ignore_ascii_case(target) {
                     matched_ids.insert(node.skill_id);
                 }

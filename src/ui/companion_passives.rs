@@ -152,7 +152,7 @@ fn apply_logged_allocations_inner(
         .filter_map(|sid| {
             res.graph
                 .nodes()
-                .values()
+                .iter()
                 .find(|n| n.string_id.eq_ignore_ascii_case(sid))
                 .map(|n| n.name.clone())
         })

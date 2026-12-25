@@ -8,12 +8,12 @@ use crate::db::IndexDb;
 use crate::pob::{AppliedStateReport, ConfigValue as PobConfigValue};
 use crate::tree::PassiveGraph;
 
-use super::db_cache::{GuardrailDbCache, item_allocates_passive_name};
+use super::db_cache::{GuardrailDbCache, item_allocates_passive_name, passive_row_stats};
 use super::profiles::{GuardrailProfile, MilestoneProfile};
 use super::types::{
     AuditFinding, EvalMetricsSummary, collect_allocated_passives, find_enabled_matching_gems,
-    is_flask_or_charm_slot, is_item_equipped_or_socketed, item_matches_target,
-    passive_matches_target, resolve_ascendancy_id, resolve_gem_or_skill_candidate_ids,
+    is_flask_or_charm_slot, is_item_equipped_or_socketed, item_matches_target, no_errors,
+    passive_matches_target, resolve_gem_or_skill_candidate_ids, spec_node_resolver,
     strip_canonical_entity_prefix,
 };
 
@@ -138,16 +138,15 @@ pub fn run_pass2_config(
         ));
     }
 
-    let mut var_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut var_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for claim in &spec.uptime_claims {
-        *var_counts.entry(claim.var.trim().to_string()).or_insert(0) += 1;
+        *var_counts.entry(claim.var.trim()).or_insert(0) += 1;
     }
 
     let mut claim_evals: Vec<ClaimEvaluation> = Vec::new();
-    let mut valid_claims_by_var: BTreeMap<String, &UptimeClaim> = BTreeMap::new();
+    let mut valid_claim_vars: BTreeSet<&String> = BTreeSet::new();
     let mut burst_only_vars: Vec<String> = Vec::new();
-    let mut burst_only_var_set: BTreeSet<String> = BTreeSet::new();
-    let mut seen_claim_vars: BTreeSet<String> = BTreeSet::new();
+    let mut seen_claim_vars: BTreeSet<&str> = BTreeSet::new();
 
     for claim in &spec.uptime_claims {
         let trimmed_var = claim.var.trim();
@@ -159,9 +158,7 @@ pub fn run_pass2_config(
                 "uptime_claims entry has an empty config var name",
             ));
         }
-        let is_duplicate_occurrence =
-            var_non_empty && !seen_claim_vars.insert(trimmed_var.to_string());
-        if is_duplicate_occurrence {
+        if var_non_empty && !seen_claim_vars.insert(trimmed_var) {
             findings.push(AuditFinding::error(
                 2,
                 "DUPLICATE_UPTIME_CLAIM",
@@ -171,7 +168,7 @@ pub fn run_pass2_config(
                 ),
             ));
         }
-        let has_duplicates = var_counts.get(trimmed_var).copied().unwrap_or(0) > 1;
+        let has_duplicates = var_counts[trimmed_var] > 1;
 
         let uptime_ok = claim.uptime.is_finite() && (0.0..=1.0).contains(&claim.uptime);
         if !uptime_ok {
@@ -197,8 +194,8 @@ pub fn run_pass2_config(
         let is_burst_only = claim_valid && claim.uptime < min_uptime;
 
         if claim_valid {
-            valid_claims_by_var.insert(claim.var.clone(), claim);
-            if is_burst_only && burst_only_var_set.insert(claim.var.clone()) {
+            valid_claim_vars.insert(&claim.var);
+            if is_burst_only {
                 burst_only_vars.push(claim.var.clone());
             }
         }
@@ -261,7 +258,7 @@ pub fn run_pass2_config(
                     key, val_desc
                 ),
             ));
-        } else if !valid_claims_by_var.contains_key(key) {
+        } else if !valid_claim_vars.contains(key) {
             unclaimed_config_keys.push(key.clone());
         }
     }
@@ -294,7 +291,7 @@ pub fn run_pass2_config(
                 ));
             }
             Some(claim) => {
-                if !valid_claims_by_var.contains_key(&claim.var) {
+                if !valid_claim_vars.contains(&claim.var) {
                     unclaimed_flask_or_charm_slots.push(format!("{} ({})", item.key, slot));
                 } else if claim.uptime < min_uptime {
                     burst_only_item_keys.insert(item.key.clone());
@@ -308,8 +305,8 @@ pub fn run_pass2_config(
         let mut headline_spec = spec.clone();
         headline_spec
             .uptime_claims
-            .retain(|c| !burst_only_var_set.contains(&c.var));
-        for var in &burst_only_var_set {
+            .retain(|c| !burst_only_vars.contains(&c.var));
+        for var in &burst_only_vars {
             headline_spec.config.remove(var);
         }
         for item in &mut headline_spec.items {
@@ -334,12 +331,8 @@ pub fn run_pass2_config(
 
     let conditional_review = collect_conditional_review(spec, graph, db)?;
 
-    let passed = findings
-        .iter()
-        .all(|f| f.severity != super::types::FindingSeverity::Error);
-
     let report = Pass2ConfigReport {
-        passed,
+        passed: no_errors(&findings),
         headline_min_uptime: min_uptime,
         non_default_config_keys: applied_state.non_default_config.keys().cloned().collect(),
         unclaimed_config_keys,
@@ -379,12 +372,9 @@ pub(crate) fn verify_claim_source(
                 if let Ok(nid) = target.parse::<u32>() {
                     alloc.contains(&nid)
                 } else {
-                    let cls = Some(spec.character.class.as_str());
-                    let asc = resolve_ascendancy_id(graph, &spec.character.ascendancy);
+                    let resolve = spec_node_resolver(graph, spec);
                     alloc.iter().any(|&nid| {
-                        graph
-                            .resolve_node_ref(nid, cls, asc)
-                            .is_some_and(|n| passive_matches_target(n, spec, nid, target))
+                        resolve(nid).is_some_and(|n| passive_matches_target(n, spec, target))
                     }) || item_allocates_passive_name(spec, target)
                 }
             }
@@ -533,38 +523,26 @@ fn collect_conditional_review(
     db: &IndexDb,
 ) -> Result<Vec<ConditionalEntityReview>> {
     let mut out: Vec<ConditionalEntityReview> = Vec::new();
-    let passive_ids = collect_allocated_passives(spec, None);
-
-    let cls_opt =
-        (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc_opt = resolve_ascendancy_id(graph, &spec.character.ascendancy);
-    for nid in passive_ids {
+    let resolve = spec_node_resolver(graph, spec);
+    for nid in collect_allocated_passives(spec, None) {
         let nid_str = nid.to_string();
-        let (name, cond_lines): (String, Vec<String>) =
-            if let Some(node) = graph.resolve_node_ref(nid, cls_opt, asc_opt) {
-                let lines = node
-                    .clean_stats
-                    .iter()
-                    .filter(|l| is_conditional_stat_line(l))
-                    .cloned()
-                    .collect();
-                (node.name.clone(), lines)
-            } else if let Some(row) = db.get_entity("passive", &nid_str, "")? {
-                let lines = row
-                    .json
-                    .get("clean_stats")
-                    .or_else(|| row.json.get("stats"))
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .filter(|l| is_conditional_stat_line(l))
-                    .map(ToString::to_string)
-                    .collect();
-                (row.name, lines)
-            } else {
-                continue;
-            };
+        let (name, cond_lines): (String, Vec<String>) = if let Some(node) = resolve(nid) {
+            let lines = node
+                .clean_stats
+                .iter()
+                .filter(|l| is_conditional_stat_line(l))
+                .cloned()
+                .collect();
+            (node.name.clone(), lines)
+        } else if let Some(row) = db.get_entity("passive", &nid_str, "")? {
+            let lines = passive_row_stats(&row.json)
+                .filter(|l| is_conditional_stat_line(l))
+                .map(ToString::to_string)
+                .collect();
+            (row.name, lines)
+        } else {
+            continue;
+        };
         if !cond_lines.is_empty() {
             out.push(ConditionalEntityReview {
                 kind: "passive".to_string(),

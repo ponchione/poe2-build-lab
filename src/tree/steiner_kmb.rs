@@ -5,22 +5,8 @@ use super::graph::PassiveGraph;
 use super::steiner::SteinerError;
 
 /// Core Kou–Markowsky–Berman (1981) Steiner tree heuristic over an undirected unweighted graph
-/// with exact iterative redundant-node pruning.
+/// with exact iterative redundant-node pruning. `traversable` is indexed like `graph.nodes()`.
 pub fn solve_kmb_steiner_subgraph(
-    graph: &PassiveGraph,
-    roots: &[u32],
-    terminals: &[u32],
-    traversable: &BTreeSet<u32>,
-) -> Result<(BTreeSet<u32>, usize), SteinerError> {
-    let mut mask = vec![false; graph.dense_len()];
-    traversable
-        .iter()
-        .filter_map(|&id| graph.node_idx(id))
-        .for_each(|i| mask[i as usize] = true);
-    solve_kmb_steiner_dense(graph, roots, terminals, &mask)
-}
-
-pub(crate) fn solve_kmb_steiner_dense(
     graph: &PassiveGraph,
     roots: &[u32],
     terminals: &[u32],
@@ -72,7 +58,7 @@ impl<'a> CachedKmbBfs<'a> {
             .iter()
             .map(|&t| graph.node_idx(t).unwrap_or(u16::MAX))
             .collect();
-        let n = graph.dense_len();
+        let n = graph.node_count();
         Self {
             traversable,
             root_indices,
@@ -102,7 +88,7 @@ impl<'a> CachedKmbBfs<'a> {
         if self.entries[slot].is_some() {
             return;
         }
-        let mut parent = vec![u16::MAX; graph.dense_len()];
+        let mut parent = vec![u16::MAX; graph.node_count()];
         let epoch = self.next_epoch();
         self.queue.clear();
         let mut remaining = 0usize;
@@ -258,7 +244,7 @@ pub(crate) fn solve_kmb_from_cache(
             node_id: cache.all_terms[positions[0]],
         });
     }
-    let n = graph.dense_len();
+    let n = graph.node_count();
     let (mut v_s_mask, mut is_protected, mut known_essential) =
         (vec![false; n], vec![false; n], vec![false; n]);
     let mut v_s_members = Vec::with_capacity(k * 8);

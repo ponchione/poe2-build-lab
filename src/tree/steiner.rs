@@ -10,7 +10,7 @@ use super::graph::{
 };
 use super::legality::validate_tree_inferred;
 pub use super::steiner_kmb::solve_kmb_steiner_subgraph;
-use super::steiner_kmb::{CachedKmbBfs, solve_kmb_from_cache, solve_kmb_steiner_dense};
+use super::steiner_kmb::{CachedKmbBfs, solve_kmb_from_cache};
 
 /// Structured errors returned by the Kou–Markowsky–Berman Steiner backbone solver (§6.10 step 2).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -145,16 +145,7 @@ impl SteinerBackbone {
     /// `BuildSpec` ready for Step 3 greedy fill.
     pub fn apply_to_spec(&self, base_spec: &BuildSpec, graph: &PassiveGraph) -> BuildSpec {
         let mut spec = base_spec.clone();
-        self.apply_tree_onto(&mut spec.tree, &base_spec.tree, graph);
-        spec
-    }
-
-    fn apply_tree_onto(
-        &self,
-        dst: &mut crate::buildspec::TreeSpec,
-        base_tree: &crate::buildspec::TreeSpec,
-        graph: &PassiveGraph,
-    ) {
+        let (dst, base_tree) = (&mut spec.tree, &base_spec.tree);
         let is_free = |n: &&u32| graph.node(**n).is_some_and(|g| g.is_free);
         let mut alloc_set = self.all_set0_nodes();
         alloc_set.extend(base_tree.nodes.iter().filter(is_free));
@@ -188,6 +179,7 @@ impl SteinerBackbone {
             .map(|(&sid, v)| (sid, v.clone()))
             .collect();
         dst.allocation_order.retain(|nid| alloc_set.contains(nid));
+        spec
     }
 }
 
@@ -321,18 +313,13 @@ pub fn solve_steiner_backbone(
         let (mr, an, pa, ac, mut mn, pm) = if let Some(cache) = cache_opt.as_mut()
             && radius_free.is_empty()
         {
-            let (mn, pm) = if trial.is_empty() {
-                (Vec::new(), 0)
-            } else {
-                let pos: Vec<usize> = cache
-                    .all_terms
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, nid)| trial.contains(nid).then_some(i))
-                    .collect();
-                let (a, p) = solve_kmb_from_cache(graph, cache, &pos)?;
-                (a.into_iter().collect(), p)
-            };
+            let pos: Vec<usize> = cache
+                .all_terms
+                .iter()
+                .enumerate()
+                .filter_map(|(i, nid)| trial.contains(nid).then_some(i))
+                .collect();
+            let (mn, pm) = solve_kmb_from_cache(graph, cache, &pos)?;
             (
                 main_roots.clone(),
                 asc_nodes.clone(),
@@ -350,37 +337,18 @@ pub fn solve_steiner_backbone(
                 .copied()
                 .filter(|id| !rfree.contains(id))
                 .collect();
-            let (mn, pm) = if conn_terms.is_empty() {
-                (Vec::new(), 0)
-            } else {
-                let (trav, _) = env.build_main_traversable(&mr, &m_terms, &an, None);
-                let (a, p) = solve_kmb_steiner_dense(graph, &mr, &conn_terms, &trav)?;
-                (a.into_iter().collect(), p)
-            };
+            let (trav, _) = env.build_main_traversable(&mr, &m_terms, &an, None);
+            let (mn, pm) = solve_kmb_steiner_subgraph(graph, &mr, &conn_terms, &trav)?;
             (mr, an, pa, ac, mn, pm)
         };
-        let rfree_final = env.radius_allocatable_terminals(&m_terms, &an);
-        for id in rfree_final {
-            if !mn.contains(&id) {
-                mn.push(id);
-            }
-        }
-        mn.sort_unstable();
-        mn.dedup();
-        let main_point_cost = mn
-            .iter()
-            .filter(|&&id| {
-                graph
-                    .node(id)
-                    .is_some_and(|n| !n.is_free && !n.is_start_node())
-            })
-            .count() as u32;
+        mn.extend(env.radius_allocatable_terminals(&m_terms, &an));
+        let main_point_cost = graph.paid_main_node_count(mn.iter().copied());
         env.validate_backbone(SteinerBackbone {
             class_name: class_info.name.clone(),
             ascendancy: asc_info.map_or_else(String::new, |a| a.id.clone()),
             main_roots: mr,
             ascendancy_root: asc_info.map(|a| a.start_node_id),
-            main_nodes: mn,
+            main_nodes: mn.into_iter().collect(),
             ascendancy_nodes: an,
             required_main_terminals: m_terms.into_iter().collect(),
             required_ascendancy_terminals: a_terms.into_iter().collect(),
@@ -501,9 +469,7 @@ impl<'a> SolveEnv<'a> {
                 .resolve(nid)
                 .ok_or(SteinerError::UnknownRequiredNode { node_id: nid })?;
             if let Some(ref req_asc) = node.unlock_constraint_ascendancy
-                && self
-                    .asc_info
-                    .is_none_or(|a| a.id != *req_asc && a.base_ascendancy_id != *req_asc)
+                && !node.ascendancy_constraint_met(self.asc_info)
             {
                 return Err(SteinerError::UnmetUnlockAscendancy {
                     node_id: nid,
@@ -552,7 +518,7 @@ impl<'a> SolveEnv<'a> {
             let trav = self.build_asc_traversable(asc, asc_terms);
             let term_vec: Vec<u32> = asc_terms.iter().copied().collect();
             let (alloc, pruned) =
-                solve_kmb_steiner_dense(self.graph, &[asc.start_node_id], &term_vec, &trav)?;
+                solve_kmb_steiner_subgraph(self.graph, &[asc.start_node_id], &term_vec, &trav)?;
             (alloc.into_iter().collect::<Vec<_>>(), pruned)
         } else {
             (Vec::new(), 0)
@@ -599,10 +565,10 @@ impl<'a> SolveEnv<'a> {
         let radius_nodes = super::item_effects::collect_radius_allocatable_nodes(
             self.graph,
             self.spec,
-            Some((
-                Some(self.class_info.name.as_str()),
+            (
+                Some(&self.class_info.name),
                 self.asc_info.map(|a| a.id.as_str()),
-            )),
+            ),
             main_terms,
             main_terms,
             asc_nodes.iter().chain(main_terms.iter()).copied(),
@@ -624,7 +590,7 @@ impl<'a> SolveEnv<'a> {
         asc: &AscendancyTreeInfo,
         asc_terms: &BTreeSet<u32>,
     ) -> Vec<bool> {
-        let mut allowed = vec![false; self.graph.dense_len()];
+        let mut allowed = vec![false; self.graph.node_count()];
         if let Some(sidx) = self.graph.node_idx(asc.start_node_id) {
             allowed[sidx as usize] = true;
         }
@@ -641,10 +607,7 @@ impl<'a> SolveEnv<'a> {
                 || n.is_blighted
                 || self.options.blocked_nodes.contains(&nid)
                 || (n.is_multiple_choice_option && !asc_terms.contains(&nid))
-                || n.variant_requirement.is_some_and(|vr| {
-                    !asc_terms.contains(&vr.parent_node_id)
-                        || self.spec.tree.variants.get(&vr.parent_node_id) != Some(&vr.effect_id)
-                })
+                || !n.variant_constraint_met(&self.spec.tree.variants, |p| asc_terms.contains(&p))
                 || !n
                     .unlock_constraint_nodes
                     .iter()
@@ -664,7 +627,7 @@ impl<'a> SolveEnv<'a> {
         asc_nodes: &[u32],
         extra_check: Option<&BTreeSet<u32>>,
     ) -> (Vec<bool>, bool) {
-        let (g, n) = (self.graph, self.graph.dense_len());
+        let (g, n) = (self.graph, self.graph.node_count());
         let (mut allowed, mut guaranteed, mut is_term, mut blocked) = (
             vec![false; n],
             vec![false; n],
@@ -695,6 +658,7 @@ impl<'a> SolveEnv<'a> {
         for &id in &self.options.blocked_nodes {
             mark(&mut blocked, id);
         }
+        let is_guaranteed = |id: u32| g.node_idx(id).is_some_and(|i| guaranteed[i as usize]);
         let mut touches_extra = false;
         for idx in 0..n {
             if allowed[idx] {
@@ -707,22 +671,13 @@ impl<'a> SolveEnv<'a> {
                 || node.is_start_node()
                 || blocked[idx]
                 || (self.options.avoid_unrequested_keystones && node.is_keystone && !is_term[idx])
-                || node
-                    .unlock_constraint_ascendancy
-                    .as_deref()
-                    .is_some_and(|r| {
-                        self.asc_info
-                            .is_none_or(|a| a.id != r && a.base_ascendancy_id != r)
-                    })
+                || !node.ascendancy_constraint_met(self.asc_info)
             {
                 continue;
             }
             if let Some(vr) = node.variant_requirement {
                 touches_extra |= extra_check.is_some_and(|ex| ex.contains(&vr.parent_node_id));
-                if g.node_idx(vr.parent_node_id)
-                    .is_none_or(|pi| !guaranteed[pi as usize])
-                    || self.spec.tree.variants.get(&vr.parent_node_id) != Some(&vr.effect_id)
-                {
+                if !node.variant_constraint_met(&self.spec.tree.variants, is_guaranteed) {
                     continue;
                 }
             }
@@ -732,7 +687,8 @@ impl<'a> SolveEnv<'a> {
                 if !node
                     .unlock_constraint_nodes
                     .iter()
-                    .all(|&req| g.node_idx(req).is_some_and(|ri| guaranteed[ri as usize]))
+                    .copied()
+                    .all(is_guaranteed)
                 {
                     continue;
                 }
@@ -746,26 +702,10 @@ impl<'a> SolveEnv<'a> {
         &self,
         backbone: SteinerBackbone,
     ) -> Result<SteinerBackbone, SteinerError> {
-        let mut light = BuildSpec {
-            meta: Default::default(),
-            character: self.spec.character.clone(),
-            tree: Default::default(),
-            skills: Vec::new(),
-            items: self.spec.items.clone(),
-            runes: Default::default(),
-            starter_gear: Default::default(),
-            objective: Default::default(),
-            answers: Vec::new(),
-            config: Default::default(),
-            custom_modifier_blocks: Vec::new(),
-            spectres: Vec::new(),
-            beast_companions: Vec::new(),
-            uptime_claims: Vec::new(),
-        };
-        backbone.apply_tree_onto(&mut light.tree, &self.spec.tree, self.graph);
+        let candidate = backbone.apply_to_spec(self.spec, self.graph);
         let (_, val) = validate_tree_inferred(
             self.graph,
-            &light,
+            &candidate,
             self.milestone,
             self.options.strict_ws_pool,
         );

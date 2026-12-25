@@ -68,15 +68,12 @@ impl AuditReport {
     }
 
     pub fn headline(&self) -> AuditHeadlineReport {
-        let mut findings = Vec::new();
-        let mut info_findings = 0usize;
-        for f in &self.findings {
-            if f.severity == FindingSeverity::Info {
-                info_findings += 1;
-            } else {
-                findings.push(f.clone());
-            }
-        }
+        let findings: Vec<AuditFinding> = self
+            .findings
+            .iter()
+            .filter(|f| f.severity != FindingSeverity::Info)
+            .cloned()
+            .collect();
         AuditHeadlineReport {
             detail: ReportDetail::Headline,
             passed: self.passed,
@@ -95,8 +92,8 @@ impl AuditReport {
                 resources: self.pass5_resources.as_ref().map(|p| p.passed),
                 playability: self.pass6_playability.as_ref().map(|p| p.passed),
             },
+            info_findings: self.findings.len() - findings.len(),
             findings,
-            info_findings,
             headline_metrics: self.headline_metrics.clone(),
             burst_metrics: self.burst_metrics.clone(),
         }

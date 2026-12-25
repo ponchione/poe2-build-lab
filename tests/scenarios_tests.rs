@@ -34,7 +34,7 @@ use poe2lab::optimizer::{
     propose_anoints, rank_supports,
 };
 use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, EvalOutput, PobSupervisor};
-use poe2lab::regress::{parse_embedded_player_stats, verify_player_stat_parity};
+use poe2lab::regress::{parse_embedded_build_stats, verify_player_stat_parity};
 use poe2lab::tree::{
     EngineTreeGrants, PassiveGraph, SteinerOptions, WeaponSetSplitOptions, WeaponSetSplitResources,
     optimize_weapon_set_split, solve_steiner_backbone, validate_tree,
@@ -1106,8 +1106,9 @@ fn scenario_matrix_xml_round_trip_identity_across_all_eight_archetypes() {
         let default_eval = sup
             .eval(Some(default_ws), Some(default_group))
             .expect("eval default ws for PlayerStat parity");
-        let embedded =
-            parse_embedded_player_stats(&saved_xml_2).expect("parse embedded PlayerStat");
+        let embedded = parse_embedded_build_stats(&saved_xml_2)
+            .expect("parse embedded PlayerStat")
+            .0;
         let parity = verify_player_stat_parity(&embedded, &default_eval);
         assert!(
             parity.ok,
@@ -1178,8 +1179,14 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
     );
     let mut ci_ws_evals = BTreeMap::new();
     ci_ws_evals.insert(1u8, ci_eval);
-    let ci_p5 =
-        run_pass5_resources(&ci_fill.spec, balanced, keys, &ci_ws_evals).expect("CI Pass 5 check");
+    let ci_p5 = run_pass5_resources(
+        &ci_fill.spec,
+        balanced,
+        keys,
+        &ci_ws_evals,
+        &BTreeMap::new(),
+    )
+    .expect("CI Pass 5 check");
     assert!(
         !ci_p5
             .findings
@@ -1779,6 +1786,7 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
         balanced,
         keys,
         &mana_ws_evals,
+        &BTreeMap::new(),
     )
     .expect("Pass 5 mana sustain check");
     assert!(!p5_mana.passed);
@@ -1868,8 +1876,7 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
     assert!(r_p6_full.has_finding_code("UNKNOWN_SKILL_ROLE"));
     assert!(r_p6_full.has_finding_code("SHORT_MAINTENANCE_LOOP"));
 
-    let p6_direct =
-        run_pass6_playability(&pass6_clunk, balanced, keys, &BTreeMap::new(), &db).unwrap();
+    let p6_direct = run_pass6_playability(&pass6_clunk, balanced, &BTreeMap::new(), &db).unwrap();
     assert!(!p6_direct.passed);
 }
 

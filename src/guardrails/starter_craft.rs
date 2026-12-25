@@ -1,5 +1,4 @@
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
 
 use anyhow::Result;
 
@@ -96,8 +95,6 @@ pub(crate) fn craft_deterministic_rare(
     catalog: &StarterGearCatalog,
 ) -> (String, Vec<String>, Vec<String>) {
     let mut candidate_groups: Vec<String> = Vec::new();
-    let mut seen_groups: BTreeSet<String> = BTreeSet::new();
-
     if base.item_type == "Boots"
         && !spec
             .starter_gear
@@ -105,27 +102,22 @@ pub(crate) fn craft_deterministic_rare(
             .iter()
             .any(|p| p.to_ascii_lowercase().contains("movement"))
     {
-        seen_groups.insert("MovementVelocity".to_string());
         candidate_groups.push("MovementVelocity".to_string());
     }
-
-    for prio in &spec.starter_gear.priorities {
-        let mut expanded = expand_priority_groups(prio, starter_profiles);
-        rotate_groups_for_slot(&mut expanded, slot_idx, &spec.character.class);
-        for g in expanded {
-            if seen_groups.insert(g.clone()) {
-                candidate_groups.push(g);
-            }
-        }
-    }
-
-    let fallback_key = fallback_category_for_base(base);
-    if let Some(fallbacks) = starter_profiles.slot_fallback_groups.get(fallback_key) {
-        let mut fb = fallbacks.clone();
-        rotate_groups_for_slot(&mut fb, slot_idx, &spec.character.class);
-        for g in fb {
-            if seen_groups.insert(g.clone()) {
-                candidate_groups.push(g);
+    let priority_groups = spec
+        .starter_gear
+        .priorities
+        .iter()
+        .map(|prio| expand_priority_groups(prio, starter_profiles));
+    let fallback_groups = starter_profiles
+        .slot_fallback_groups
+        .get(fallback_category_for_base(base))
+        .cloned();
+    for mut groups in priority_groups.chain(fallback_groups) {
+        rotate_groups_for_slot(&mut groups, slot_idx, &spec.character.class);
+        for group in groups {
+            if !candidate_groups.contains(&group) {
+                candidate_groups.push(group);
             }
         }
     }
@@ -134,16 +126,12 @@ pub(crate) fn craft_deterministic_rare(
     let max_suffixes = template.max_suffixes.min(3);
     let mut prefix_count = 0usize;
     let mut suffix_count = 0usize;
-    let mut picked_groups: BTreeSet<String> = BTreeSet::new();
     let mut mod_ids: Vec<String> = Vec::new();
     let mut mod_lines: Vec<String> = Vec::new();
 
     for group in &candidate_groups {
         if mod_ids.len() >= template.affix_count {
             break;
-        }
-        if picked_groups.contains(group) {
-            continue;
         }
         let Some(group_mods) = catalog.mods_for_group(group) else {
             continue;
@@ -171,16 +159,18 @@ pub(crate) fn craft_deterministic_rare(
             .saturating_sub(1 + template.tier_offset_from_top);
         let chosen = eligible[tier_idx];
 
-        picked_groups.insert(group.clone());
         if chosen.is_prefix {
             prefix_count += 1;
         } else {
             suffix_count += 1;
         }
         mod_ids.push(chosen.id.clone());
-        for line in &chosen.lines {
-            mod_lines.push(roll_mod_line(line, template.roll_fraction));
-        }
+        mod_lines.extend(
+            chosen
+                .lines
+                .iter()
+                .map(|line| roll_mod_line(line, template.roll_fraction)),
+        );
     }
 
     let mut rolled_implicits: Vec<String> = Vec::new();
@@ -201,22 +191,13 @@ pub(crate) fn craft_deterministic_rare(
     }
 
     let title = format!("Starter {}", slot.replace(' ', ""));
-    let mut raw = String::new();
-    raw.push_str("Rarity: RARE\n");
-    raw.push_str(&title);
-    raw.push('\n');
-    raw.push_str(&base.name);
-    raw.push('\n');
+    let mut raw = format!("Rarity: RARE\n{title}\n{}\n", base.name);
     if template.quality > 0 && supports_quality(&base.item_type) {
         raw.push_str(&format!("Quality: {}\n", template.quality));
     }
     raw.push_str(&format!("Item Level: {}\n", template.item_level));
     raw.push_str(&format!("Implicits: {}\n", rolled_implicits.len()));
-    for imp in &rolled_implicits {
-        raw.push_str(imp);
-        raw.push('\n');
-    }
-    for line in &mod_lines {
+    for line in rolled_implicits.iter().chain(&mod_lines) {
         raw.push_str(line);
         raw.push('\n');
     }
@@ -263,14 +244,9 @@ fn rotate_triple(groups: &mut [String], targets: [&str; 3], shift: usize) {
         .map(|(i, _)| i)
         .collect();
     if positions.len() == 3 {
-        let shift = shift % 3;
-        let orig = [
-            groups[positions[0]].clone(),
-            groups[positions[1]].clone(),
-            groups[positions[2]].clone(),
-        ];
-        for k in 0..3 {
-            groups[positions[k]] = orig[(k + shift) % 3].clone();
+        let orig: Vec<String> = positions.iter().map(|&p| groups[p].clone()).collect();
+        for (k, &p) in positions.iter().enumerate() {
+            groups[p] = orig[(k + shift) % 3].clone();
         }
     }
 }
@@ -293,7 +269,7 @@ fn rotate_groups_for_slot(groups: &mut [String], slot_idx: usize, class_name: &s
     );
 }
 
-fn is_ranged_charm_slot_implicit(imp: &str) -> bool {
+pub(crate) fn is_ranged_charm_slot_implicit(imp: &str) -> bool {
     imp.contains("Charm Slot") && imp.contains('(') && imp.contains('-')
 }
 
@@ -358,22 +334,12 @@ fn try_roll_range_expr(inner: &str, frac: f64) -> Option<String> {
     } else {
         let factor = 10_f64.powi(decimals as i32);
         let rounded = (val * factor).round() / factor;
-        let formatted = format!("{rounded:.prec$}", prec = decimals);
-        Some(trim_trailing_decimal_zeros(&formatted))
+        let formatted = format!("{rounded:.decimals$}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        Some(trimmed.to_string())
     }
 }
 
 fn decimal_places(s: &str) -> usize {
-    match s.find('.') {
-        Some(idx) => s.len().saturating_sub(idx + 1),
-        None => 0,
-    }
-}
-
-fn trim_trailing_decimal_zeros(s: &str) -> String {
-    if !s.contains('.') {
-        return s.to_string();
-    }
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    trimmed.to_string()
+    s.split_once('.').map_or(0, |(_, fraction)| fraction.len())
 }

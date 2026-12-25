@@ -55,7 +55,7 @@ impl<'a> Set0CutBranchCache<'a> {
             class_info.start_node_id,
             &grants.alternate_class_start_nodes,
         );
-        let dense_len = graph.dense_len();
+        let dense_len = graph.node_count();
         let main_root_indices: Vec<u16> = main_roots
             .iter()
             .filter_map(|&nid| graph.node_idx(nid))
@@ -275,7 +275,7 @@ impl<'a> Set0CutBranchCache<'a> {
         max_branch_size: usize,
         protect_required: bool,
     ) -> Vec<&RawCutBranch> {
-        let dense_len = self.graph.dense_len();
+        let dense_len = self.graph.node_count();
         let mut stamps = vec![0u32; dense_len];
         let mut cur_stamp = 0u32;
         let mut branch_mask = vec![false; dense_len];

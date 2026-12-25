@@ -11,7 +11,7 @@ use super::pass4_survivability::{build_resist_check, check_resist_floors};
 pub use super::pass5_sustain::{ClaimedSustainRates, run_pass5_resources_probed};
 pub(crate) use super::pass5_sustain::{SustainResource, claimed_flask_slots};
 use super::profiles::GuardrailProfile;
-use super::types::{AuditFinding, FindingSeverity, is_chaos_inoculation, resolve_primary_ws};
+use super::types::{AuditFinding, is_chaos_inoculation, no_errors, resolve_primary_ws};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeaponSetResourceReport {
@@ -155,18 +155,9 @@ pub fn primary_skill_group_for_ws(spec: &BuildSpec, weapon_set: u8) -> usize {
         })
 }
 
-/// Pass 5 — Dual / multi-weapon-set resources & swap safety (§6.6) with zero claimed flask rates.
+/// Pass 5 — Dual / multi-weapon-set resources & swap safety (§6.6), using PoB2-measured claimed
+/// flask recovery rates per weapon set (a set missing from `claimed_rates` counts as zero).
 pub fn run_pass5_resources(
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    keys: &OutputKeyRegistry,
-    ws_evals: &BTreeMap<u8, EvalOutput>,
-) -> Result<Pass5ResourcesReport> {
-    run_pass5_resources_with_rates(spec, profile, keys, ws_evals, &BTreeMap::new())
-}
-
-/// Pass 5 using PoB2-measured claimed flask recovery rates per weapon set.
-pub fn run_pass5_resources_with_rates(
     spec: &BuildSpec,
     profile: &GuardrailProfile,
     keys: &OutputKeyRegistry,
@@ -188,10 +179,8 @@ pub fn run_pass5_resources_with_rates(
         .or_else(|| profile.survivability.get("endgame"));
 
     let mut ws_reports: Vec<WeaponSetResourceReport> = Vec::new();
-    let mut weapon_sets_checked: Vec<u8> = Vec::new();
 
     for (&ws, eval) in ws_evals {
-        weapon_sets_checked.push(ws);
         let req = |k| keys.require_f64(eval, k);
         let opt = |k| -> Result<f64> { Ok(keys.optional_f64(eval, k)?.unwrap_or(0.0)) };
 
@@ -465,45 +454,31 @@ pub fn run_pass5_resources_with_rates(
         });
     }
 
-    let (max_ehp_swap_drop_pct, max_phys_max_hit_swap_drop_pct, max_elem_max_hit_swap_drop_pct) =
-        if ws_reports.len() >= 2 {
-            (
-                check_swap_metric_drop(
-                    &ws_reports,
-                    |r| r.total_ehp,
-                    res_cfg.max_swap_ehp_drop_pct,
-                    "SWAP_EHP_DROP_EXCEEDED",
-                    "TotalEHP",
-                    &mut findings,
-                ),
-                check_swap_metric_drop(
-                    &ws_reports,
-                    |r| r.phys_max_hit,
-                    res_cfg.max_swap_phys_max_hit_drop_pct,
-                    "SWAP_PHYS_MAX_HIT_DROP_EXCEEDED",
-                    "PhysicalMaximumHitTaken",
-                    &mut findings,
-                ),
-                check_swap_metric_drop(
-                    &ws_reports,
-                    |r| r.worst_elem_max_hit,
-                    res_cfg.max_swap_phys_max_hit_drop_pct,
-                    "SWAP_ELEM_MAX_HIT_DROP_EXCEEDED",
-                    "worst elemental MaximumHitTaken",
-                    &mut findings,
-                ),
-            )
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-
-    let passed = findings
-        .iter()
-        .all(|f| f.severity != FindingSeverity::Error);
+    let mut swap_drop = |metric: fn(&WeaponSetResourceReport) -> f64, limit_pct, code, label| {
+        check_swap_metric_drop(&ws_reports, metric, limit_pct, code, label, &mut findings)
+    };
+    let max_ehp_swap_drop_pct = swap_drop(
+        |r| r.total_ehp,
+        res_cfg.max_swap_ehp_drop_pct,
+        "SWAP_EHP_DROP_EXCEEDED",
+        "TotalEHP",
+    );
+    let max_phys_max_hit_swap_drop_pct = swap_drop(
+        |r| r.phys_max_hit,
+        res_cfg.max_swap_phys_max_hit_drop_pct,
+        "SWAP_PHYS_MAX_HIT_DROP_EXCEEDED",
+        "PhysicalMaximumHitTaken",
+    );
+    let max_elem_max_hit_swap_drop_pct = swap_drop(
+        |r| r.worst_elem_max_hit,
+        res_cfg.max_swap_phys_max_hit_drop_pct,
+        "SWAP_ELEM_MAX_HIT_DROP_EXCEEDED",
+        "worst elemental MaximumHitTaken",
+    );
 
     Ok(Pass5ResourcesReport {
-        passed,
-        weapon_sets_checked,
+        passed: no_errors(&findings),
+        weapon_sets_checked: ws_evals.keys().copied().collect(),
         weapon_sets: ws_reports,
         max_ehp_swap_drop_pct,
         max_phys_max_hit_swap_drop_pct,
@@ -516,7 +491,7 @@ pub fn run_pass5_resources_with_rates(
 
 fn check_swap_metric_drop(
     ws_reports: &[WeaponSetResourceReport],
-    extract: impl Fn(&WeaponSetResourceReport) -> f64,
+    metric: fn(&WeaponSetResourceReport) -> f64,
     limit_pct: f64,
     code: &str,
     label: &str,
@@ -524,11 +499,15 @@ fn check_swap_metric_drop(
 ) -> f64 {
     let (max_val, min_val) = ws_reports
         .iter()
-        .map(extract)
+        .map(metric)
         .fold((0.0_f64, f64::INFINITY), |(hi, lo), v| {
             (hi.max(v), lo.min(v))
         });
-    let drop = pct_drop(max_val, min_val);
+    let drop = if max_val > 0.0 && max_val.is_finite() && min_val.is_finite() {
+        ((max_val - min_val) / max_val) * 100.0
+    } else {
+        0.0
+    };
     if drop > limit_pct + 1e-6 {
         findings.push(AuditFinding::error(
             5,
@@ -539,12 +518,4 @@ fn check_swap_metric_drop(
         ));
     }
     drop
-}
-
-fn pct_drop(max_val: f64, min_val: f64) -> f64 {
-    if max_val > 0.0 && max_val.is_finite() && min_val.is_finite() {
-        ((max_val - min_val) / max_val) * 100.0
-    } else {
-        0.0
-    }
 }

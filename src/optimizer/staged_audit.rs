@@ -133,9 +133,6 @@ pub(super) fn audit_staged_milestones(
             let ms_ctx = milestone_profile.to_milestone_context();
             fit_derived_spirit(sup, p.res.keys, &mut staged.spec, &ms_ctx, p.res.db)
                 .with_context(|| format!("staged audit: failed to fit Spirit for {name}"))?
-                .into_iter()
-                .map(|d| d.skill_name)
-                .collect()
         } else {
             Vec::new()
         };

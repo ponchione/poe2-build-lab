@@ -311,7 +311,7 @@ pub(crate) fn item_charm_slot_effect(item: &ItemSpec) -> Option<usize> {
 pub(crate) fn collect_radius_allocatable_nodes(
     graph: &PassiveGraph,
     spec: &BuildSpec,
-    class_asc: Option<(Option<&str>, Option<&str>)>,
+    (class_name, ascendancy_id): (Option<&str>, Option<&str>),
     keystone_set: &BTreeSet<u32>,
     socket_active_set: &BTreeSet<u32>,
     entwined_source_ids: impl IntoIterator<Item = u32>,
@@ -320,10 +320,7 @@ pub(crate) fn collect_radius_allocatable_nodes(
     let mut out = BTreeSet::new();
     let entwined_radii: BTreeSet<usize> = entwined_source_ids
         .into_iter()
-        .filter_map(|nid| match class_asc {
-            Some((cls, asc)) => graph.resolve_node_ref(nid, cls, asc),
-            None => graph.node(nid),
-        })
+        .filter_map(|nid| graph.resolve_node_ref(nid, class_name, ascendancy_id))
         .filter_map(|n| n.allocate_from_keystone_radius_index)
         .collect();
     for &nid in keystone_set {
@@ -381,7 +378,7 @@ pub(crate) fn collect_radius_allocatable_set0_nodes(
     collect_radius_allocatable_nodes(
         graph,
         spec,
-        None,
+        (None, None),
         alloc_main_set0,
         all_allocated_and_roots,
         all_allocated_and_roots.iter().copied(),

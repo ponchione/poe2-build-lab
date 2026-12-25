@@ -152,16 +152,17 @@ fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
         !graph.neighbors(35653).contains(&35653),
         "self-loop on node 35653 must be dropped"
     );
-    for (id, node) in graph.nodes() {
+    for node in graph.nodes() {
+        let id = node.skill_id;
         if node.is_mastery {
             assert!(
-                graph.neighbors(*id).is_empty(),
+                graph.neighbors(id).is_empty(),
                 "mastery node {id} must have 0 edges"
             );
         }
         if node.is_blighted {
             assert!(
-                graph.neighbors(*id).is_empty(),
+                graph.neighbors(id).is_empty(),
                 "blighted node {id} must have 0 edges"
             );
         }
@@ -214,7 +215,7 @@ print(dkjson.encode({ nodes = nodes, edges = edges, only_image_count = only_imag
         serde_json::from_slice(&out.stdout).expect("parse PoB2 graph dump JSON");
 
     let pob_nodes: BTreeSet<u32> = pob.nodes.into_iter().collect();
-    let rust_nodes: BTreeSet<u32> = graph.nodes().keys().copied().collect();
+    let rust_nodes: BTreeSet<u32> = graph.nodes().iter().map(|n| n.skill_id).collect();
     assert_eq!(pob_nodes.len(), 5_443);
     assert_eq!(pob.only_image_count, 434);
     assert_eq!(
@@ -493,7 +494,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
 
         let ks_id = graph
             .nodes()
-            .values()
+            .iter()
             .filter(|n| n.is_keystone && !n.is_blighted)
             .filter_map(|n| {
                 shortest_main_path(graph, 44683, n.skill_id, false).map(|p| (n.skill_id, p))
@@ -678,7 +679,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
     {
         let (oracle_gated_id, path_to_gated) = graph
             .nodes()
-            .values()
+            .iter()
             .filter(|n| !n.is_mastery && n.unlock_constraint_nodes == [5571])
             .filter_map(|n| {
                 shortest_main_path(graph, 44683, n.skill_id, true).map(|p| (n.skill_id, p))
@@ -918,7 +919,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
 
         let mastery_id = graph
             .nodes()
-            .values()
+            .iter()
             .find(|n| n.is_mastery)
             .expect("mastery node exists")
             .skill_id;
@@ -1686,7 +1687,7 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
     let asc_path = shortest_asc_path(graph, "Mercenary2", 8272).expect("asc path to 8272");
     let (ks_id, ks_path) = graph
         .nodes()
-        .values()
+        .iter()
         .filter(|n| n.is_keystone && !n.is_blighted)
         .filter_map(|n| {
             shortest_main_path(graph, merc_start, n.skill_id, false).map(|p| (n.skill_id, p))
@@ -1695,7 +1696,7 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
         .expect("reachable keystone from Mercenary");
     let (sock_id, sock_path) = graph
         .nodes()
-        .values()
+        .iter()
         .filter(|n| n.has_jewel_radius())
         .filter_map(|n| {
             shortest_main_path(graph, merc_start, n.skill_id, false).map(|p| (n.skill_id, p))

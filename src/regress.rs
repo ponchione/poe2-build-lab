@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -9,9 +9,7 @@ use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
 
 use crate::config::WorkspacePaths;
-use crate::eval::{
-    InputFormat, UpstreamPins, resolve_build_input_in_workspace, try_resolve_raw_xml_fast,
-};
+use crate::eval::{InputFormat, UpstreamPins, resolve_build_input_in_workspace};
 use crate::pob::{EvalOutput, HelloFrame, OutputScalar, PobSupervisor, SkillDpsEntry};
 
 /// Relative tolerance for 6 significant figures (§7 Milestone 1 Parity).
@@ -248,30 +246,11 @@ pub fn values_match_6_sig_figs(actual: f64, expected: f64) -> bool {
     diff <= tol
 }
 
-/// Extract embedded `<PlayerStat stat="..." value="..."/>` elements from `<Build>` inside a
-/// desktop or `SaveDB` PoB2 XML document.
-pub fn parse_embedded_player_stats(xml: &str) -> Result<BTreeMap<String, String>> {
-    parse_embedded_build_stats_inner(xml, true, false).map(|(player, _)| player)
-}
-
-/// Extract embedded `<MinionStat stat="..." value="..."/>` elements from `<Build>` inside a
-/// desktop or `SaveDB` PoB2 XML document (`Modules/Build.lua:1244-1253`).
-pub fn parse_embedded_minion_stats(xml: &str) -> Result<BTreeMap<String, String>> {
-    parse_embedded_build_stats_inner(xml, false, true).map(|(_, minion)| minion)
-}
-
-/// Extract both `<PlayerStat>` and `<MinionStat>` from `<Build>` in a single XML pass,
-/// stopping immediately once `</Build>` closes.
-pub fn parse_embedded_build_stats_both(
+/// Extract the `<PlayerStat>` and `<MinionStat>` `stat`/`value` maps, in that order, from `<Build>`
+/// inside a desktop or `SaveDB` PoB2 XML document (`Modules/Build.lua:1244-1253`), stopping once
+/// `</Build>` closes.
+pub fn parse_embedded_build_stats(
     xml: &str,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
-    parse_embedded_build_stats_inner(xml, true, true)
-}
-
-fn parse_embedded_build_stats_inner(
-    xml: &str,
-    want_player: bool,
-    want_minion: bool,
 ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -283,40 +262,15 @@ fn parse_embedded_build_stats_inner(
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) if depth_in_build == 0 => {
+                depth_in_build = usize::from(e.name().as_ref() == b"Build");
+            }
             Ok(Event::Start(ref e)) => {
-                let name = e.name();
-                let tag = std::str::from_utf8(name.as_ref())
-                    .context("invalid UTF-8 XML tag while reading embedded Build stats")?;
-                if depth_in_build == 0 {
-                    if tag == "Build" {
-                        depth_in_build = 1;
-                    }
-                } else {
-                    depth_in_build += 1;
-                    record_embedded_stat_tag(
-                        tag,
-                        e,
-                        &reader,
-                        want_player,
-                        want_minion,
-                        &mut player_stats,
-                        &mut minion_stats,
-                    )?;
-                }
+                depth_in_build += 1;
+                record_embedded_stat_tag(e, &reader, &mut player_stats, &mut minion_stats)?;
             }
             Ok(Event::Empty(ref e)) if depth_in_build > 0 => {
-                let name = e.name();
-                let tag = std::str::from_utf8(name.as_ref())
-                    .context("invalid UTF-8 XML tag while reading embedded Build stats")?;
-                record_embedded_stat_tag(
-                    tag,
-                    e,
-                    &reader,
-                    want_player,
-                    want_minion,
-                    &mut player_stats,
-                    &mut minion_stats,
-                )?;
+                record_embedded_stat_tag(e, &reader, &mut player_stats, &mut minion_stats)?;
             }
             Ok(Event::End(_)) if depth_in_build > 0 => {
                 depth_in_build -= 1;
@@ -335,35 +289,28 @@ fn parse_embedded_build_stats_inner(
 }
 
 fn record_embedded_stat_tag(
-    tag: &str,
     e: &BytesStart<'_>,
     reader: &Reader<&[u8]>,
-    want_player: bool,
-    want_minion: bool,
     player_stats: &mut BTreeMap<String, String>,
     minion_stats: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let target = match tag {
-        "PlayerStat" if want_player => player_stats,
-        "MinionStat" if want_minion => minion_stats,
+    let target = match e.name().as_ref() {
+        b"PlayerStat" => player_stats,
+        b"MinionStat" => minion_stats,
         _ => return Ok(()),
     };
     let (mut stat_name, mut stat_val) = (None, None);
-    let decoder = reader.decoder();
     for attr in e.attributes() {
         let attr = attr.context("failed to read PlayerStat XML attribute")?;
-        let key = std::str::from_utf8(attr.key.as_ref()).context("invalid UTF-8 attr key")?;
-        if key == "stat" || key == "value" {
-            let val = attr
-                .decode_and_unescape_value(decoder)
-                .context("invalid PlayerStat attr value")?
-                .into_owned();
-            if key == "stat" {
-                stat_name = Some(val);
-            } else {
-                stat_val = Some(val);
-            }
-        }
+        let slot = match attr.key.as_ref() {
+            b"stat" => &mut stat_name,
+            b"value" => &mut stat_val,
+            _ => continue,
+        };
+        let val = attr
+            .decode_and_unescape_value(reader.decoder())
+            .context("invalid PlayerStat attr value")?;
+        *slot = Some(val.into_owned());
     }
     if let (Some(name), Some(val)) = (stat_name, stat_val)
         && !name.is_empty()
@@ -413,95 +360,33 @@ fn verify_stat_map_parity(
     let mut checked = 0usize;
     let mut skipped_nested = Vec::new();
     let mut mismatches = Vec::new();
-    let mut push_mismatch = |stat: &str,
-                             expected: &str,
-                             worker_value: Option<String>,
-                             rel: Option<f64>,
-                             reason: &str| {
-        mismatches.push(PlayerStatMismatch {
-            stat: stat.to_string(),
-            embedded_value: expected.to_string(),
-            worker_value,
-            rel_delta: rel,
-            reason: reason.to_string(),
-        });
-    };
 
     for (stat, raw_expected) in embedded {
-        if let Some(actual_scalar) = outputs.and_then(|m| m.get(stat)) {
+        let mismatch = if let Some(actual) = outputs.and_then(|m| m.get(stat)) {
             checked += 1;
-            match actual_scalar {
-                OutputScalar::Number(actual_num) => match parse_lua_number(raw_expected) {
-                    Some(expected_num) => {
-                        if !values_match_6_sig_figs(*actual_num, expected_num) {
-                            push_mismatch(
-                                stat,
-                                raw_expected,
-                                Some(actual_num.to_string()),
-                                Some(rel_delta(*actual_num, expected_num)),
-                                "numeric value differs beyond 6 significant figures",
-                            );
-                        }
-                    }
-                    None => push_mismatch(
-                        stat,
-                        raw_expected,
-                        Some(actual_num.to_string()),
-                        None,
-                        "embedded stat value is not numeric while worker output is numeric",
-                    ),
-                },
-                OutputScalar::Bool(actual_bool) => {
-                    let expected_bool = raw_expected.eq_ignore_ascii_case("true");
-                    if !expected_bool && !raw_expected.eq_ignore_ascii_case("false") {
-                        push_mismatch(
-                            stat,
-                            raw_expected,
-                            Some(actual_bool.to_string()),
-                            None,
-                            "type mismatch (expected bool)",
-                        );
-                    } else if *actual_bool != expected_bool {
-                        push_mismatch(
-                            stat,
-                            raw_expected,
-                            Some(actual_bool.to_string()),
-                            None,
-                            "boolean value mismatch",
-                        );
-                    }
-                }
-                OutputScalar::String(actual_str) => {
-                    if actual_str != raw_expected {
-                        push_mismatch(
-                            stat,
-                            raw_expected,
-                            Some(actual_str.clone()),
-                            None,
-                            "string value mismatch",
-                        );
-                    }
-                }
-            }
+            embedded_scalar_mismatch(raw_expected, actual)
+                .map(|(rel_delta, reason)| (Some(format_scalar(actual)), rel_delta, reason))
         } else if let Some(actual_nf) = non_finite_outputs.and_then(|m| m.get(stat)) {
             checked += 1;
             let matches = matches!(
                 (parse_lua_number(actual_nf), parse_lua_number(raw_expected)),
                 (Some(a), Some(e)) if values_match_6_sig_figs(a, e)
             );
-            if !matches {
-                push_mismatch(
-                    stat,
-                    raw_expected,
-                    Some(actual_nf.clone()),
-                    None,
-                    "non-finite value mismatch",
-                );
-            }
+            (!matches).then(|| (Some(actual_nf.clone()), None, "non-finite value mismatch"))
         } else if skipped_keys.contains(&stat.as_str()) {
             skipped_nested.push(stat.clone());
+            None
         } else {
-            push_mismatch(stat, raw_expected, None, None, missing_reason);
+            Some((None, None, missing_reason))
+        };
+        if let Some((worker_value, rel_delta, reason)) = mismatch {
+            mismatches.push(PlayerStatMismatch {
+                stat: stat.clone(),
+                embedded_value: raw_expected.clone(),
+                worker_value,
+                rel_delta,
+                reason: reason.to_string(),
+            });
         }
     }
 
@@ -511,6 +396,37 @@ fn verify_stat_map_parity(
         checked,
         skipped_nested,
         mismatches,
+    }
+}
+
+fn embedded_scalar_mismatch(
+    raw_expected: &str,
+    actual: &OutputScalar,
+) -> Option<(Option<f64>, &'static str)> {
+    match actual {
+        OutputScalar::Number(actual) => match parse_lua_number(raw_expected) {
+            Some(expected) => (!values_match_6_sig_figs(*actual, expected)).then(|| {
+                (
+                    Some(rel_delta(*actual, expected)),
+                    "numeric value differs beyond 6 significant figures",
+                )
+            }),
+            None => Some((
+                None,
+                "embedded stat value is not numeric while worker output is numeric",
+            )),
+        },
+        OutputScalar::Bool(actual) => {
+            let expected = raw_expected.eq_ignore_ascii_case("true");
+            if !expected && !raw_expected.eq_ignore_ascii_case("false") {
+                Some((None, "type mismatch (expected bool)"))
+            } else {
+                (*actual != expected).then_some((None, "boolean value mismatch"))
+            }
+        }
+        OutputScalar::String(actual) => {
+            (actual != raw_expected).then_some((None, "string value mismatch"))
+        }
     }
 }
 
@@ -551,10 +467,8 @@ pub fn diff_snapshots(expected: &FixtureSnapshot, actual: &FixtureSnapshot) -> V
 
     diff_scalar_maps(
         "",
-        &expected.outputs,
-        &actual.outputs,
-        Some(&expected.non_finite_outputs),
-        Some(&actual.non_finite_outputs),
+        (&expected.outputs, &expected.non_finite_outputs),
+        (&actual.outputs, &actual.non_finite_outputs),
         &mut diffs,
     );
 
@@ -587,43 +501,32 @@ impl StatVal<'_> {
     }
 }
 
-fn lookup_stat_val<'a>(
-    m: &'a BTreeMap<String, OutputScalar>,
-    nf: Option<&'a BTreeMap<String, String>>,
-    k: &str,
-) -> Option<StatVal<'a>> {
-    m.get(k)
+/// Finite outputs paired with the non-finite ones of the same evaluation.
+type StatMaps<'a> = (
+    &'a BTreeMap<String, OutputScalar>,
+    &'a BTreeMap<String, String>,
+);
+
+fn lookup_stat_val<'a>((finite, non_finite): StatMaps<'a>, k: &str) -> Option<StatVal<'a>> {
+    finite
+        .get(k)
         .map(StatVal::Finite)
-        .or_else(|| nf.and_then(|n| n.get(k)).map(|s| StatVal::NonFinite(s)))
+        .or_else(|| non_finite.get(k).map(|s| StatVal::NonFinite(s)))
 }
 
 fn diff_scalar_maps(
     prefix: &str,
-    expected: &BTreeMap<String, OutputScalar>,
-    actual: &BTreeMap<String, OutputScalar>,
-    expected_nf: Option<&BTreeMap<String, String>>,
-    actual_nf: Option<&BTreeMap<String, String>>,
+    expected: StatMaps<'_>,
+    actual: StatMaps<'_>,
     diffs: &mut Vec<OutputDiff>,
 ) {
-    let mut keys = std::collections::BTreeSet::new();
-    keys.extend(expected.keys().map(String::as_str));
-    keys.extend(actual.keys().map(String::as_str));
-    if let Some(m) = expected_nf {
-        keys.extend(m.keys().map(String::as_str));
-    }
-    if let Some(m) = actual_nf {
-        keys.extend(m.keys().map(String::as_str));
-    }
+    let keys: BTreeSet<&String> = [expected, actual]
+        .into_iter()
+        .flat_map(|(finite, non_finite)| finite.keys().chain(non_finite.keys()))
+        .collect();
     for key in keys {
-        let full_key = if prefix.is_empty() {
-            key.to_string()
-        } else {
-            format!("{prefix}{key}")
-        };
-        match (
-            lookup_stat_val(expected, expected_nf, key),
-            lookup_stat_val(actual, actual_nf, key),
-        ) {
+        let full_key = format!("{prefix}{key}");
+        match (lookup_stat_val(expected, key), lookup_stat_val(actual, key)) {
             (Some(StatVal::Finite(e)), Some(StatVal::Finite(a))) => {
                 if let Some(diff) = compare_scalars(&full_key, e, a) {
                     diffs.push(diff);
@@ -730,7 +633,10 @@ fn diff_minion_outputs(
         (None, None) => {}
         (Some(exp_m), None) => emit_side(exp_m, false),
         (None, Some(act_m)) => emit_side(act_m, true),
-        (Some(exp_m), Some(act_m)) => diff_scalar_maps("minion.", exp_m, act_m, None, None, diffs),
+        (Some(exp_m), Some(act_m)) => {
+            let no_nf = BTreeMap::new();
+            diff_scalar_maps("minion.", (exp_m, &no_nf), (act_m, &no_nf), diffs);
+        }
     }
 }
 
@@ -739,28 +645,22 @@ fn compare_scalars(
     expected: &OutputScalar,
     actual: &OutputScalar,
 ) -> Option<OutputDiff> {
-    match (expected, actual) {
+    let rel = match (expected, actual) {
         (OutputScalar::Number(e), OutputScalar::Number(a)) => {
             if values_match_6_sig_figs(*a, *e) {
-                None
-            } else {
-                Some(OutputDiff::changed_values(
-                    key,
-                    e.to_string(),
-                    a.to_string(),
-                    Some(rel_delta(*a, *e)),
-                ))
+                return None;
             }
+            Some(rel_delta(*a, *e))
         }
-        (OutputScalar::Bool(e), OutputScalar::Bool(a)) if e == a => None,
-        (OutputScalar::String(e), OutputScalar::String(a)) if e == a => None,
-        _ => Some(OutputDiff::changed_values(
-            key,
-            format_scalar(expected),
-            format_scalar(actual),
-            None,
-        )),
-    }
+        _ if expected == actual => return None,
+        _ => None,
+    };
+    Some(OutputDiff::changed_values(
+        key,
+        format_scalar(expected),
+        format_scalar(actual),
+        rel,
+    ))
 }
 
 fn format_scalar(s: &OutputScalar) -> String {
@@ -806,73 +706,73 @@ pub fn discover_fixtures(fixtures_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn prepare_regress_inputs(
-    paths: &WorkspacePaths,
-    opts: &RegressOptions,
-) -> Result<(UpstreamPins, PathBuf, PathBuf, Vec<PathBuf>)> {
-    let lock = paths.load_vendor_lock()?;
-    let upstream = UpstreamPins::from_lock(&lock);
-
-    let fixtures_dir = opts
-        .fixtures_dir
-        .clone()
-        .unwrap_or_else(|| paths.root.join("tests").join("fixtures").join("regress"));
-    let snapshots_dir = fixtures_dir.join("snapshots");
-
-    let fixture_paths = discover_fixtures(&fixtures_dir)?;
-    if fixture_paths.is_empty() {
-        bail!(
-            "no regression fixtures (*.toml, *.json, *.xml) found in {}",
-            fixtures_dir.display()
-        );
-    }
-
-    Ok((upstream, fixtures_dir, snapshots_dir, fixture_paths))
-}
-
-fn run_regress_prepared(
-    paths: &WorkspacePaths,
-    sup: &mut PobSupervisor,
-    opts: &RegressOptions,
+struct RegressInputs {
     upstream: UpstreamPins,
     fixtures_dir: PathBuf,
-    snapshots_dir: PathBuf,
     fixture_paths: Vec<PathBuf>,
-) -> RegressReport {
-    let worker = sup
-        .boot_info()
-        .map(|b| b.hello.clone())
-        .unwrap_or_else(HelloFrame::empty_hello);
+}
 
-    let results: Vec<FixtureRegressResult> = fixture_paths
-        .iter()
-        .map(|path| {
-            evaluate_regression_fixture(
-                paths,
-                sup,
-                path,
-                &snapshots_dir,
-                &upstream,
-                &worker,
-                opts.update_baseline,
-            )
+impl RegressInputs {
+    fn load(paths: &WorkspacePaths, opts: &RegressOptions) -> Result<Self> {
+        let upstream = UpstreamPins::from_lock(&paths.load_vendor_lock()?);
+        let fixtures_dir = opts
+            .fixtures_dir
+            .clone()
+            .unwrap_or_else(|| paths.root.join("tests").join("fixtures").join("regress"));
+        let fixture_paths = discover_fixtures(&fixtures_dir)?;
+        if fixture_paths.is_empty() {
+            bail!(
+                "no regression fixtures (*.toml, *.json, *.xml) found in {}",
+                fixtures_dir.display()
+            );
+        }
+        Ok(Self {
+            upstream,
+            fixtures_dir,
+            fixture_paths,
         })
-        .collect();
+    }
 
-    let total_fixtures = results.len();
-    let passed_fixtures = results.iter().filter(|r| r.ok).count();
-    let failed_fixtures = total_fixtures - passed_fixtures;
+    fn run(
+        self,
+        paths: &WorkspacePaths,
+        sup: &mut PobSupervisor,
+        update_baseline: bool,
+    ) -> RegressReport {
+        let worker = sup
+            .boot_info()
+            .map(|b| b.hello.clone())
+            .unwrap_or_else(HelloFrame::empty_hello);
+        let snapshots_dir = self.fixtures_dir.join("snapshots");
+        let fixtures: Vec<FixtureRegressResult> = self
+            .fixture_paths
+            .iter()
+            .map(|path| {
+                evaluate_regression_fixture(
+                    paths,
+                    sup,
+                    path,
+                    &snapshots_dir,
+                    &self.upstream,
+                    &worker,
+                    update_baseline,
+                )
+            })
+            .collect();
+        let passed_fixtures = fixtures.iter().filter(|r| r.ok).count();
+        let failed_fixtures = fixtures.len() - passed_fixtures;
 
-    RegressReport {
-        ok: failed_fixtures == 0,
-        updated_baselines: opts.update_baseline,
-        fixtures_dir: fixtures_dir.display().to_string(),
-        upstream,
-        worker,
-        total_fixtures,
-        passed_fixtures,
-        failed_fixtures,
-        fixtures: results,
+        RegressReport {
+            ok: failed_fixtures == 0,
+            updated_baselines: update_baseline,
+            fixtures_dir: self.fixtures_dir.display().to_string(),
+            upstream: self.upstream,
+            worker,
+            total_fixtures: fixtures.len(),
+            passed_fixtures,
+            failed_fixtures,
+            fixtures,
+        }
     }
 }
 
@@ -883,34 +783,15 @@ pub fn run_regress_with_supervisor(
     sup: &mut PobSupervisor,
     opts: &RegressOptions,
 ) -> Result<RegressReport> {
-    let (upstream, fixtures_dir, snapshots_dir, fixture_paths) =
-        prepare_regress_inputs(paths, opts)?;
-    Ok(run_regress_prepared(
-        paths,
-        sup,
-        opts,
-        upstream,
-        fixtures_dir,
-        snapshots_dir,
-        fixture_paths,
-    ))
+    Ok(RegressInputs::load(paths, opts)?.run(paths, sup, opts.update_baseline))
 }
 
 /// Run the regression suite across every fixture in `tests/fixtures/regress/` (or a custom directory)
 /// using a single persistent [`PobSupervisor`].
 pub fn run_regress(paths: &WorkspacePaths, opts: &RegressOptions) -> Result<RegressReport> {
-    let (upstream, fixtures_dir, snapshots_dir, fixture_paths) =
-        prepare_regress_inputs(paths, opts)?;
+    let inputs = RegressInputs::load(paths, opts)?;
     let mut sup = PobSupervisor::new(paths.clone(), opts.boot_timeout, opts.request_timeout)?;
-    let report = run_regress_prepared(
-        paths,
-        &mut sup,
-        opts,
-        upstream,
-        fixtures_dir,
-        snapshots_dir,
-        fixture_paths,
-    );
+    let report = inputs.run(paths, &mut sup, opts.update_baseline);
     let _ = sup.shutdown();
     Ok(report)
 }
@@ -934,10 +815,7 @@ fn evaluate_regression_fixture(
         FixtureRegressResult::new(fixture_name.clone(), baseline_path.display().to_string());
 
     let fixture_str = fixture_path.display().to_string();
-    let resolved = match try_resolve_raw_xml_fast(&fixture_str).and_then(|opt| match opt {
-        Some(r) => Ok(r),
-        None => resolve_build_input_in_workspace(&fixture_str, None, Some(paths)),
-    }) {
+    let resolved = match resolve_build_input_in_workspace(&fixture_str, None, Some(paths)) {
         Ok(r) => r,
         Err(err) => return res.fail(BaselineStatus::Error, format!("{err:#}")),
     };
@@ -962,7 +840,7 @@ fn evaluate_regression_fixture(
     res.output_key_count = eval.outputs.len();
 
     if resolved.format == InputFormat::Pob2Xml {
-        match parse_embedded_build_stats_both(&resolved.xml) {
+        match parse_embedded_build_stats(&resolved.xml) {
             Ok((player_emb, minion_emb)) => {
                 res.player_stat_parity =
                     (!player_emb.is_empty()).then(|| verify_player_stat_parity(&player_emb, &eval));
@@ -1002,9 +880,12 @@ fn evaluate_regression_fixture(
         warnings: eval.warnings,
     };
 
-    let player_parity_ok = res.player_stat_parity.as_ref().is_none_or(|p| p.ok);
-    let minion_parity_ok = res.minion_stat_parity.as_ref().is_none_or(|p| p.ok);
-    let parity_ok = player_parity_ok && minion_parity_ok;
+    let failed_parity = [
+        ("PlayerStat", &res.player_stat_parity),
+        ("MinionStat", &res.minion_stat_parity),
+    ]
+    .into_iter()
+    .find_map(|(stat, parity)| parity.as_ref().is_some_and(|p| !p.ok).then_some(stat));
 
     if update_baseline {
         if let Err(err) = write_snapshot(&baseline_path, &current_snapshot) {
@@ -1013,16 +894,10 @@ fn evaluate_regression_fixture(
                 format!("failed to write baseline snapshot: {err}"),
             );
         }
-        res.ok = parity_ok;
+        res.ok = failed_parity.is_none();
         res.baseline_status = BaselineStatus::Updated;
         res.baseline_pob2_rev = Some(upstream.pob2_rev.clone());
-        res.error = if parity_ok {
-            None
-        } else if !player_parity_ok {
-            Some("embedded PlayerStat parity failed".to_string())
-        } else {
-            Some("embedded MinionStat parity failed".to_string())
-        };
+        res.error = failed_parity.map(|stat| format!("embedded {stat} parity failed"));
         return res;
     }
 
@@ -1049,18 +924,15 @@ fn evaluate_regression_fixture(
     } else {
         BaselineStatus::Drifted
     };
-    res.ok = diffs.is_empty() && parity_ok;
+    res.error = failed_parity
+        .map(|stat| format!("embedded {stat} parity mismatch"))
+        .or_else(|| {
+            (!diffs.is_empty())
+                .then(|| "outputs drifted from recorded baseline snapshot".to_string())
+        });
+    res.ok = res.error.is_none();
     res.baseline_pob2_rev = Some(expected_snapshot.upstream.pob2_rev);
     res.diffs = diffs;
-    res.error = if res.ok {
-        None
-    } else if !player_parity_ok {
-        Some("embedded PlayerStat parity mismatch".to_string())
-    } else if !minion_parity_ok {
-        Some("embedded MinionStat parity mismatch".to_string())
-    } else {
-        Some("outputs drifted from recorded baseline snapshot".to_string())
-    };
     res
 }
 

@@ -2,9 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::buildspec::BuildSpec;
 use crate::tree::item_effects::collect_radius_allocatable_set0_nodes;
-use crate::tree::{
-    AscendancyTreeInfo, EngineTreeGrants, PassiveGraph, PassiveNode, VariantRequirement,
-};
+use crate::tree::{AscendancyTreeInfo, EngineTreeGrants, PassiveGraph, PassiveNode};
 
 use super::greedy::{CandidateTargetKind, PathBundle};
 use super::greedy_fast::collect_connected_subset;
@@ -265,25 +263,14 @@ impl<'a> FrontierContext<'a> {
         {
             return false;
         }
-        if let Some(ref req_asc) = node.unlock_constraint_ascendancy
-            && self
-                .asc_info
-                .is_none_or(|a| a.id != *req_asc && a.base_ascendancy_id != *req_asc)
-        {
-            return false;
-        }
-        if let Some(VariantRequirement {
-            parent_node_id,
-            effect_id,
-        }) = node.variant_requirement
-            && (!self.all_allocated_and_roots.contains(&parent_node_id)
-                || self.variants.get(&parent_node_id).copied() != Some(effect_id))
-        {
-            return false;
-        }
-        node.unlock_constraint_nodes
-            .iter()
-            .all(|req| self.all_allocated_and_roots.contains(req))
+        let is_allocated = |id: u32| self.all_allocated_and_roots.contains(&id);
+        node.ascendancy_constraint_met(self.asc_info)
+            && node.variant_constraint_met(self.variants, is_allocated)
+            && node
+                .unlock_constraint_nodes
+                .iter()
+                .copied()
+                .all(is_allocated)
     }
 }
 
@@ -294,13 +281,7 @@ pub(crate) fn build_frontier_context<'a>(
     blocked_nodes: &'a BTreeSet<u32>,
 ) -> Option<FrontierContext<'a>> {
     let class_info = graph.class(&spec.character.class)?;
-    let asc_info = (!spec.character.ascendancy.is_empty())
-        .then(|| {
-            graph
-                .ascendancy(&spec.character.ascendancy)
-                .filter(|a| a.class_name == class_info.name)
-        })
-        .flatten();
+    let asc_info = graph.class_ascendancy(class_info, &spec.character.ascendancy);
     let main_roots: BTreeSet<u32> = std::iter::once(class_info.start_node_id)
         .chain(
             engine_grants

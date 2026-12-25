@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -80,6 +79,22 @@ impl<'a> MilestoneStageContext<'a> {
             strict_ws_pool,
         }
     }
+
+    fn tree_only(
+        milestone: &'a MilestoneProfile,
+        graph: &'a PassiveGraph,
+        strict_ws_pool: bool,
+    ) -> Self {
+        Self {
+            milestone,
+            guardrail: None,
+            starter_profiles: None,
+            graph,
+            index: None,
+            db: None,
+            strict_ws_pool,
+        }
+    }
 }
 
 /// Derive or load a single milestone variant from `target_spec`.
@@ -89,7 +104,8 @@ pub fn derive_milestone_variant(
     ctx: &MilestoneStageContext<'_>,
     stage_index: usize,
 ) -> Result<StagedMilestoneSpec> {
-    derive_milestone_variant_inner(target_spec, base_spec_path, ctx, stage_index, false)
+    let opts = DerivePrefixOptions::all();
+    derive_milestone_variant_inner(target_spec, base_spec_path, ctx, stage_index, opts)
 }
 
 /// Cut `spec`'s passive tree to a legal, connected prefix for a character at `level` under
@@ -100,15 +116,7 @@ pub fn derive_tree_prefix_for_level(
     graph: &PassiveGraph,
     level: u8,
 ) -> Result<BuildSpec> {
-    let ctx = MilestoneStageContext {
-        milestone: milestone_profile,
-        guardrail: None,
-        starter_profiles: None,
-        graph,
-        index: None,
-        db: None,
-        strict_ws_pool: false,
-    };
+    let ctx = MilestoneStageContext::tree_only(milestone_profile, graph, false);
     build_derived_prefix_spec_with_options(spec, &ctx, DerivePrefixOptions::tree_only(Some(level)))
 }
 
@@ -122,16 +130,9 @@ pub fn derive_milestone_tree_only(
     strict_ws_pool: bool,
     stage_index: usize,
 ) -> Result<StagedMilestoneSpec> {
-    let ctx = MilestoneStageContext {
-        milestone: milestone_profile,
-        guardrail: None,
-        starter_profiles: None,
-        graph,
-        index: None,
-        db: None,
-        strict_ws_pool,
-    };
-    derive_milestone_variant_inner(target_spec, base_spec_path, &ctx, stage_index, true)
+    let ctx = MilestoneStageContext::tree_only(milestone_profile, graph, strict_ws_pool);
+    let opts = DerivePrefixOptions::tree_only(None);
+    derive_milestone_variant_inner(target_spec, base_spec_path, &ctx, stage_index, opts)
 }
 
 fn derive_milestone_variant_inner(
@@ -139,7 +140,7 @@ fn derive_milestone_variant_inner(
     base_spec_path: Option<&Path>,
     ctx: &MilestoneStageContext<'_>,
     stage_index: usize,
-    tree_only: bool,
+    opts: DerivePrefixOptions,
 ) -> Result<StagedMilestoneSpec> {
     let milestone_profile = ctx.milestone;
     let target_milestone = if target_spec.meta.milestone.trim().is_empty() {
@@ -164,13 +165,6 @@ fn derive_milestone_variant_inner(
                 || t.weapon_set_2.is_some()
                 || t.weapon_set_3.is_some()
         });
-        let override_has_skills = ov.skills.is_some();
-        let override_has_items = ov.items.is_some();
-        let explicit_config_keys: BTreeSet<String> = ov
-            .config
-            .as_ref()
-            .map(|c| c.keys().cloned().collect())
-            .unwrap_or_default();
 
         let mut spec = BuildSpec::load_with_milestone(base_path, Some(&milestone_profile.name))
             .with_context(|| {
@@ -191,28 +185,21 @@ fn derive_milestone_variant_inner(
             };
         }
 
-        let need_derive = if tree_only {
-            !override_has_tree
-        } else {
-            !override_has_tree || !override_has_skills || !override_has_items
+        let missing = DerivePrefixOptions {
+            level_override: Some(spec.character.level),
+            derive_tree: !override_has_tree,
+            derive_skills: opts.derive_skills && ov.skills.is_none(),
+            derive_items: opts.derive_items && ov.items.is_none(),
         };
         let mut skills_derived = false;
-        if milestone_profile.name != target_milestone && need_derive {
-            let derived_opts = if tree_only {
-                DerivePrefixOptions::tree_only(Some(spec.character.level))
-            } else {
-                DerivePrefixOptions {
-                    level_override: Some(spec.character.level),
-                    derive_tree: !override_has_tree,
-                    derive_skills: !override_has_skills,
-                    derive_items: !override_has_items,
-                }
-            };
-            skills_derived = derived_opts.derive_skills;
-            let mut derived = build_derived_prefix_spec_with_options(&spec, ctx, derived_opts)?;
-            for key in explicit_config_keys {
-                if let Some(val) = spec.config.get(&key) {
-                    derived.config.insert(key, val.clone());
+        if milestone_profile.name != target_milestone
+            && (missing.derive_tree || missing.derive_skills || missing.derive_items)
+        {
+            skills_derived = missing.derive_skills;
+            let mut derived = build_derived_prefix_spec_with_options(&spec, ctx, missing)?;
+            for key in ov.config.iter().flat_map(|c| c.keys()) {
+                if let Some(val) = spec.config.get(key) {
+                    derived.config.insert(key.clone(), val.clone());
                 }
             }
             spec = derived;
@@ -228,16 +215,10 @@ fn derive_milestone_variant_inner(
         spec.meta.milestone = milestone_profile.name.clone();
         (MilestoneVariantSource::TargetSpec, false, spec)
     } else {
-        let derived_opts = if tree_only {
-            DerivePrefixOptions::tree_only(None)
-        } else {
-            DerivePrefixOptions::all()
-        };
-        let derived = build_derived_prefix_spec_with_options(target_spec, ctx, derived_opts)?;
         (
             MilestoneVariantSource::DerivedPrefix,
-            derived_opts.derive_skills,
-            derived,
+            opts.derive_skills,
+            build_derived_prefix_spec_with_options(target_spec, ctx, opts)?,
         )
     };
 
@@ -273,11 +254,9 @@ pub(crate) fn find_sibling_override(base_path: &Path, milestone: &str) -> Option
     stem.filter(|s| !s.is_empty())
         .and_then(find_for)
         .or_else(|| {
-            if stem != Some("spec") && stem != Some("live") {
-                find_for("spec")
-            } else {
-                None
-            }
+            (stem != Some("spec") && stem != Some("live"))
+                .then(|| find_for("spec"))
+                .flatten()
         })
 }
 

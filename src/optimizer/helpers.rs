@@ -11,10 +11,10 @@ use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::eval::InputFormat;
 use crate::guardrails::{
-    AuditFinding, AuditResources, FindingSeverity, GuardrailsFile, MilestonesFile,
-    OutputKeyRegistry, Pass1CoverageReport, StarterGearProfileFile, pass1_coverage,
-    run_pass1_coverage,
+    AuditResources, FindingSeverity, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
+    Pass1CoverageReport, StarterGearProfileFile, charm_limit_pass1, run_pass1_coverage,
 };
+pub(super) use crate::guardrails::{resolve_milestone_name, resolve_profile_name};
 use crate::pob::PobSupervisor;
 use crate::tree::{
     EngineTreeGrants, PassiveGraph, SteinerBackbone, SteinerOptions, solve_steiner_backbone,
@@ -217,39 +217,8 @@ pub(super) fn run_preflight_pass1_check(
     preflight_spec: &BuildSpec,
     milestone_ctx: &MilestoneContext,
 ) -> Result<Pass1CoverageReport> {
-    if let Some(msg) = pass1_coverage::check_charm_limit_violation(preflight_spec) {
-        let total_passives = preflight_spec.tree.nodes.len()
-            + preflight_spec.tree.weapon_set_1.len()
-            + preflight_spec.tree.weapon_set_2.len()
-            + preflight_spec.tree.weapon_set_3.len();
-        let total_items = preflight_spec
-            .items
-            .iter()
-            .filter(|it| {
-                it.slot.as_deref().is_some_and(|s| !s.is_empty())
-                    || preflight_spec.tree.jewels.values().any(|k| k == &it.key)
-            })
-            .count();
-        let total_gems = preflight_spec
-            .skills
-            .iter()
-            .filter(|g| g.enabled)
-            .map(|g| g.gems.iter().filter(|gem| gem.enabled).count())
-            .sum();
-        let finding = AuditFinding::error(1, "ENGINE_LIMIT_CHARMS", msg);
-        return Ok(Pass1CoverageReport {
-            passed: false,
-            engine_unverified: true,
-            total_passives,
-            total_items,
-            total_gems,
-            passive_issues: Vec::new(),
-            item_issues: Vec::new(),
-            gem_issues: Vec::new(),
-            core_mechanics: Vec::new(),
-            engine_limits_hit: vec![finding.message.clone()],
-            findings: vec![finding],
-        });
+    if let Some(report) = charm_limit_pass1(preflight_spec) {
+        return Ok(report);
     }
 
     let preflight_xml = buildspec_to_xml(preflight_spec, milestone_ctx)
@@ -299,32 +268,6 @@ pub(super) fn open_index_db(paths: &WorkspacePaths) -> Result<IndexDb> {
     IndexDb::open_readonly(&default_db_path(paths)).with_context(
         || "failed to open data/poe2.db (run `poe2lab ingest` first to build the mechanics index)",
     )
-}
-
-pub(super) fn resolve_milestone_name<'a>(
-    override_name: Option<&'a str>,
-    spec: &'a BuildSpec,
-    default_name: &'a str,
-) -> &'a str {
-    override_name
-        .or_else(|| {
-            let m = spec.meta.milestone.trim();
-            if m.is_empty() { None } else { Some(m) }
-        })
-        .unwrap_or(default_name)
-}
-
-pub(super) fn resolve_profile_name<'a>(
-    override_name: Option<&'a str>,
-    spec: &'a BuildSpec,
-    default_name: &'a str,
-) -> &'a str {
-    override_name
-        .or_else(|| {
-            let p = spec.meta.profile.trim();
-            if p.is_empty() { None } else { Some(p) }
-        })
-        .unwrap_or(default_name)
 }
 
 pub(super) fn merge_extra_required(spec: &mut BuildSpec, extra_required: &[u32]) {

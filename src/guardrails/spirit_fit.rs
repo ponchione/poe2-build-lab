@@ -16,14 +16,6 @@ use super::pass5_resources::primary_skill_group_for_ws;
 use super::types::AuditFinding;
 use super::{AuditContext, AuditOptions, AuditResources, MilestoneProfile};
 
-pub const DERIVED_SPIRIT_FIT_DROPPED_CODE: &str = "DERIVED_SPIRIT_FIT_DROPPED";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpiritFitDrop {
-    pub group_index: usize,
-    pub skill_name: String,
-}
-
 pub(crate) struct AuditStageTarget<'a> {
     pub(crate) effective_milestone: &'a str,
     pub(crate) milestone_profile: &'a MilestoneProfile,
@@ -75,13 +67,15 @@ pub(crate) fn stage_audit_working_spec(
     }
 }
 
+/// Switches off derived skill groups, last first, until `SpiritUnreserved` is non-negative, and
+/// returns the names of the skills it dropped.
 pub fn fit_derived_spirit(
     sup: &mut PobSupervisor,
     keys: &OutputKeyRegistry,
     spec: &mut BuildSpec,
     ms_ctx: &MilestoneContext,
     db: &IndexDb,
-) -> Result<Vec<SpiritFitDrop>> {
+) -> Result<Vec<String>> {
     if spec.skills.is_empty() {
         return Ok(Vec::new());
     }
@@ -137,11 +131,12 @@ pub fn fit_derived_spirit(
             .map_err(|e| anyhow::anyhow!("Spirit fit output key check failed: {e}"))?;
         if next_unreserved > spirit_unreserved + 1e-6 {
             spirit_unreserved = next_unreserved;
-            let skill_name = skill_group_active_name(&spec.skills[idx], idx + 1, db, &cache)?;
-            drops.push(SpiritFitDrop {
-                group_index: idx + 1,
-                skill_name,
-            });
+            drops.push(skill_group_active_name(
+                &spec.skills[idx],
+                idx + 1,
+                db,
+                &cache,
+            )?);
             if spirit_unreserved >= -1e-6 {
                 break;
             }
@@ -152,42 +147,30 @@ pub fn fit_derived_spirit(
     Ok(drops)
 }
 
-pub fn spirit_fit_info_finding(
-    milestone: &str,
-    total_spirit: f64,
-    drops: &[SpiritFitDrop],
-) -> Option<AuditFinding> {
-    if drops.is_empty() {
-        return None;
-    }
-    let names: Vec<&str> = drops.iter().map(|d| d.skill_name.as_str()).collect();
-    Some(AuditFinding::info(
-        5,
-        DERIVED_SPIRIT_FIT_DROPPED_CODE,
-        format!(
-            "Disabled {} to fit {milestone} Spirit ({total_spirit:.0})",
-            format_name_list(&names)
-        ),
-    ))
-}
-
 pub(crate) fn info_from_eval(
     milestone: &str,
     keys: &OutputKeyRegistry,
     eval: &crate::pob::EvalOutput,
-    drops: &[SpiritFitDrop],
+    dropped_skills: &[String],
 ) -> Result<Option<AuditFinding>> {
-    if drops.is_empty() {
+    if dropped_skills.is_empty() {
         return Ok(None);
     }
     let spirit = keys.optional_f64(eval, "Spirit")?.unwrap_or(0.0);
-    Ok(spirit_fit_info_finding(milestone, spirit, drops))
+    Ok(Some(AuditFinding::info(
+        5,
+        "DERIVED_SPIRIT_FIT_DROPPED",
+        format!(
+            "Disabled {} to fit {milestone} Spirit ({spirit:.0})",
+            format_name_list(dropped_skills)
+        ),
+    )))
 }
 
-fn format_name_list(names: &[&str]) -> String {
+fn format_name_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
-        [only] => (*only).to_string(),
+        [only] => only.clone(),
         [first, second] => format!("{first} and {second}"),
         [head @ .., last] => format!("{}, and {last}", head.join(", ")),
     }
@@ -202,61 +185,31 @@ fn skill_group_active_name(
     let gem = group
         .gems
         .iter()
-        .find(|g| {
-            g.enabled
-                && !cache
-                    .is_support_gem_id(&g.id)
-                    .unwrap_or_else(|| g.id.to_ascii_lowercase().contains("supportgem"))
-        })
+        .find(|g| g.enabled && !cache.is_support_gem_id(&g.id))
         .or_else(|| group.gems.iter().find(|g| g.enabled))
         .or_else(|| group.gems.first());
-    if let Some(gem) = gem {
-        let lookup_id = if !gem.id.trim().is_empty() {
-            Some(gem.id.trim())
-        } else {
-            gem.skill_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        };
-        if let Some(id) = lookup_id {
-            let mut stmt = db.connection().prepare_cached(
-                "SELECT name FROM entities WHERE kind IN ('gem', 'skill', 'support') \
-                 AND (id = ?1 OR pob_id = ?1) LIMIT 1",
-            )?;
-            if let Some(name) = stmt
-                .query_row([id], |r| r.get::<_, String>(0))
-                .optional()?
-                .filter(|n| !n.trim().is_empty())
-            {
-                return Ok(name);
-            }
-        }
-        if let Some(name_spec) = gem
-            .name_spec
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    let label = non_blank(group.label.as_deref());
+    let lookup_id = gem.and_then(|g| non_blank(Some(&g.id)).or(non_blank(g.skill_id.as_deref())));
+    if let Some(id) = lookup_id {
+        let mut stmt = db.connection().prepare_cached(
+            "SELECT name FROM entities WHERE kind IN ('gem', 'skill', 'support') \
+             AND (id = ?1 OR pob_id = ?1) LIMIT 1",
+        )?;
+        if let Some(name) = stmt
+            .query_row([id], |r| r.get::<_, String>(0))
+            .optional()?
+            .filter(|n| !n.trim().is_empty())
         {
-            return Ok(name_spec.to_string());
-        }
-        if let Some(label) = group
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(label.to_string());
-        }
-        if let Some(id) = lookup_id {
-            return Ok(id.to_string());
+            return Ok(name);
         }
     }
-    Ok(group
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("Group {group_index}")))
+    Ok(gem
+        .and_then(|g| non_blank(g.name_spec.as_deref()))
+        .or(label)
+        .or(lookup_id)
+        .map_or_else(|| format!("Group {group_index}"), str::to_string))
+}
+
+fn non_blank(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|s| !s.is_empty())
 }

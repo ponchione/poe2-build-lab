@@ -143,10 +143,10 @@ pub fn apply_logged_passive_allocations(
     let mut outcome = LoggedAllocationOutcome::default();
     for alloc in allocations {
         let sid = &alloc.string_id;
-        let Some((&node_id, node)) = graph
+        let Some(node) = graph
             .nodes()
             .iter()
-            .find(|(_, n)| n.string_id.eq_ignore_ascii_case(sid))
+            .find(|n| n.string_id.eq_ignore_ascii_case(sid))
         else {
             outcome.rejected.push(RejectedAllocation {
                 string_id: sid.clone(),
@@ -156,6 +156,7 @@ pub fn apply_logged_passive_allocations(
             });
             continue;
         };
+        let node_id = node.skill_id;
         if node_pool(spec, node_id).is_some() {
             outcome.applied.push(sid.clone());
             if alloc.after_cursor {

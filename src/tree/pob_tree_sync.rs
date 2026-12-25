@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,8 +12,7 @@ use crate::ingest::{PobTreeJson, parse_granted_passive_points_from_stats, pob2_t
 
 use super::graph::PassiveGraph;
 use super::raw_tree::{
-    FlexU32, RawPassiveNode, RawSkilltreeExport, RawSkilltreeGroup, RawUnlockConstraint,
-    RawVariantEffect,
+    RawPassiveNode, RawSkilltreeExport, RawSkilltreeGroup, RawUnlockConstraint, RawVariantEffect,
 };
 
 type FileStamp = (u64, SystemTime);
@@ -81,7 +80,6 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
     let numeric = pob.numeric_nodes();
     let asc_map = pob.ascendancy_name_to_internal_id();
     let mc_parents = pob.multiple_choice_parents(&numeric);
-    let valid_ids: HashSet<u32> = numeric.keys().copied().collect();
 
     for (idx, g_opt) in pob.groups.iter().enumerate() {
         if let Some(g) = g_opt
@@ -94,30 +92,29 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
     let mut incoming: HashMap<u32, Vec<u32>> = HashMap::new();
     for (&u, pnode) in &numeric {
         for conn in &pnode.connections {
-            if conn.id != u && valid_ids.contains(&conn.id) {
+            if conn.id != u && numeric.contains_key(&conn.id) {
                 incoming.entry(conn.id).or_default().push(u);
             }
         }
     }
 
-    raw.nodes.retain(|(id, _)| valid_ids.contains(id));
+    raw.nodes.retain(|(id, _)| numeric.contains_key(id));
 
-    let mut by_id: HashMap<u32, usize> = HashMap::with_capacity(raw.nodes.len());
-    for (idx, (id, _)) in raw.nodes.iter().enumerate() {
-        by_id.insert(*id, idx);
-    }
+    let by_id: HashMap<u32, usize> = raw
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, _))| (*id, idx))
+        .collect();
 
     for (&nid, pnode) in &numeric {
-        let out_edges: Vec<FlexU32> = pnode
+        let out_edges: Vec<u32> = pnode
             .connections
             .iter()
-            .filter(|c| c.id != nid && valid_ids.contains(&c.id))
-            .map(|c| FlexU32::Num(u64::from(c.id)))
+            .filter(|c| c.id != nid && numeric.contains_key(&c.id))
+            .map(|c| c.id)
             .collect();
-        let in_edges: Vec<FlexU32> = incoming
-            .get(&nid)
-            .map(|vs| vs.iter().map(|&v| FlexU32::Num(u64::from(v))).collect())
-            .unwrap_or_default();
+        let in_edges = incoming.remove(&nid).unwrap_or_default();
 
         if let Some(&slot) = by_id.get(&nid) {
             let rn = &mut raw.nodes[slot].1;
@@ -130,18 +127,10 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
             if !pnode.is_multiple_choice_variant {
                 rn.variant_effects.clear();
             }
-            if let Some(&pid) = mc_parents.get(&nid) {
-                rn.multiple_choice_parent = Some(FlexU32::Num(u64::from(pid)));
-            }
-            if let Some(g) = pnode.group {
-                rn.group = Some(FlexU32::Num(u64::from(g)));
-            }
-            if let Some(o) = pnode.orbit {
-                rn.orbit = Some(FlexU32::Num(u64::from(o)));
-            }
-            if let Some(oi) = pnode.orbit_index {
-                rn.orbit_index = Some(FlexU32::Num(u64::from(oi)));
-            }
+            rn.multiple_choice_parent = mc_parents.get(&nid).copied().or(rn.multiple_choice_parent);
+            rn.group = pnode.group.or(rn.group);
+            rn.orbit = pnode.orbit.or(rn.orbit);
+            rn.orbit_index = pnode.orbit_index.or(rn.orbit_index);
             continue;
         }
 
@@ -150,7 +139,7 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
                 .variant_options()
                 .into_iter()
                 .map(|opt| RawVariantEffect {
-                    effect: Some(FlexU32::Num(u64::from(opt.effect_id))),
+                    effect: Some(opt.effect_id),
                     name: Some(opt.name),
                     stats: Some(opt.stats),
                 })
@@ -166,17 +155,11 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
                 .map(|a| asc_map.get(a).cloned().unwrap_or_else(|| a.to_string()));
             RawUnlockConstraint {
                 ascendancy: asc,
-                nodes: uc
-                    .nodes
-                    .iter()
-                    .map(|&n| FlexU32::Num(u64::from(n)))
-                    .collect(),
+                nodes: uc.nodes.clone(),
             }
         });
 
-        let (x, y) = pob
-            .node_position(pnode)
-            .map_or((None, None), |(px, py)| (Some(px), Some(py)));
+        let (x, y) = pob.node_position(pnode).unzip();
 
         let new_node = RawPassiveNode {
             id: pnode.string_id.clone(),
@@ -196,12 +179,11 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
             is_free: pnode.is_free_allocate,
             is_multiple_choice: pnode.is_multiple_choice,
             is_multiple_choice_option: pnode.is_multiple_choice_option,
-            multiple_choice_parent: mc_parents.get(&nid).map(|&p| FlexU32::Num(u64::from(p))),
+            multiple_choice_parent: mc_parents.get(&nid).copied(),
             is_multiple_choice_variant: pnode.is_multiple_choice_variant,
             variant_effects,
             unlock_constraint,
-            granted_passive_points: parse_granted_passive_points_from_stats(&pnode.stats)
-                .map(|v| FlexU32::Num(u64::from(v))),
+            granted_passive_points: parse_granted_passive_points_from_stats(&pnode.stats),
             weapon_passive_points_granted: None,
             passive_points_granted: None,
             stats: pnode.stats.clone(),
@@ -210,9 +192,9 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
             y,
             in_edges,
             out_edges,
-            group: pnode.group.map(|g| FlexU32::Num(u64::from(g))),
-            orbit: pnode.orbit.map(|o| FlexU32::Num(u64::from(o))),
-            orbit_index: pnode.orbit_index.map(|oi| FlexU32::Num(u64::from(oi))),
+            group: pnode.group,
+            orbit: pnode.orbit,
+            orbit_index: pnode.orbit_index,
         };
         raw.nodes.push((nid, new_node));
     }

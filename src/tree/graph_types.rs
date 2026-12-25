@@ -145,11 +145,37 @@ impl PassiveNode {
         self.is_jewel_socket && !self.is_sinister_socket() && !self.is_contain_jewel_socket()
     }
 
+    /// True unless this node requires an ascendancy (`unlockConstraint.ascendancy`) that `active`
+    /// neither is nor extends.
+    pub fn ascendancy_constraint_met(&self, active: Option<&AscendancyTreeInfo>) -> bool {
+        self.unlock_constraint_ascendancy
+            .as_deref()
+            .is_none_or(|req| active.is_some_and(|asc| asc.matches_id(req)))
+    }
+
+    /// True unless this node requires a parent variant node that is unallocated or has another
+    /// effect selected in `variants`.
+    pub fn variant_constraint_met(
+        &self,
+        variants: &BTreeMap<u32, u32>,
+        is_allocated: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        self.variant_requirement.is_none_or(|vr| {
+            is_allocated(vr.parent_node_id)
+                && variants.get(&vr.parent_node_id) == Some(&vr.effect_id)
+        })
+    }
+
     /// Returns true if `effect_id` is a valid variant selection for this node.
     pub fn variant_effect(&self, effect_id: u32) -> Option<&VariantEffect> {
         self.variant_effects
             .iter()
             .find(|eff| eff.effect_id == effect_id)
+    }
+
+    /// The effect `variants` (`tree.variants`) selects on this node, if it is valid.
+    pub fn selected_effect(&self, variants: &BTreeMap<u32, u32>) -> Option<&VariantEffect> {
+        self.variant_effect(*variants.get(&self.skill_id)?)
     }
 
     /// Returns a clone of this node with `override_data` applied as content replacement,
@@ -221,6 +247,13 @@ pub struct AscendancyTreeInfo {
     pub base_ascendancy_id: String,
     /// Target real passive node ID -> `skillOverrides` skill ID.
     pub override_pairs: BTreeMap<u32, u32>,
+}
+
+impl AscendancyTreeInfo {
+    /// True for this ascendancy's own ID and for the base ascendancy whose nodes it shares.
+    pub fn matches_id(&self, ascendancy_id: &str) -> bool {
+        ascendancy_id == self.id || ascendancy_id == self.base_ascendancy_id
+    }
 }
 
 /// Summary statistics for a loaded [`super::PassiveGraph`].

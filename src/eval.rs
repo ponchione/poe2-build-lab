@@ -214,11 +214,17 @@ fn try_parse_xml_or_share_code(
 /// Resolve a CLI or API build input (`spec.toml`, `spec.json`, `.xml`, file containing a share
 /// code, raw inline XML, or raw PoB2 share code) into PoB2 XML ready for `PobSupervisor::load_xml`,
 /// loading `profiles/milestones.toml` from `paths` (or auto-discovered workspace when `paths` is `None`).
+/// XML and share codes with no `milestone` override are returned as written, without parsing a spec.
 pub fn resolve_build_input_in_workspace(
     input: &str,
     milestone: Option<&str>,
     paths: Option<&WorkspacePaths>,
 ) -> Result<ResolvedBuildInput> {
+    if milestone.is_none()
+        && let Some(raw) = try_resolve_raw_xml_fast(input)?
+    {
+        return Ok(raw);
+    }
     let loaded = load_buildspec_input(input, milestone, paths)?;
     let (resolved_milestone, xml) = resolve_loaded_xml(&loaded, milestone)?;
     let xml = xml.into_owned();
@@ -230,7 +236,7 @@ pub fn resolve_build_input_in_workspace(
     })
 }
 
-pub(crate) fn try_resolve_raw_xml_fast(input: &str) -> Result<Option<ResolvedBuildInput>> {
+fn try_resolve_raw_xml_fast(input: &str) -> Result<Option<ResolvedBuildInput>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -309,13 +315,7 @@ pub fn evaluate_with_supervisor(
 
     let lock = paths.load_vendor_lock()?;
     let upstream = UpstreamPins::from_lock(&lock);
-    let resolved = if opts.milestone.is_none()
-        && let Some(fast) = try_resolve_raw_xml_fast(input)?
-    {
-        fast
-    } else {
-        resolve_build_input_in_workspace(input, opts.milestone.as_deref(), Some(paths))?
-    };
+    let resolved = resolve_build_input_in_workspace(input, opts.milestone.as_deref(), Some(paths))?;
 
     evaluate_xml_with_supervisor(
         sup,

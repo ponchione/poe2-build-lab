@@ -6,13 +6,10 @@ use crate::buildspec::{BuildSpec, ItemSpec};
 use crate::pob::{DeltaOverride, DeltaRequestOptions, EvalOutput, PobSupervisor};
 
 use super::output_keys::OutputKeyRegistry;
-use super::pass5_resources::{Pass5ResourcesReport, run_pass5_resources_with_rates};
+use super::pass5_resources::{Pass5ResourcesReport, run_pass5_resources};
 use super::profiles::GuardrailProfile;
 use super::types::{item_matches_target, parse_raw_item_header, strip_canonical_entity_prefix};
 
-const MANA_FLASK_PERSIST_MOD: &str = "effect is not removed when unreserved mana is filled";
-const LIFE_FLASK_PERSIST_MOD: &str =
-    "life flask effects are not removed when unreserved life is filled";
 const PROBE_OUTPUT_KEYS: &[&str] = &["ManaRegenRecovery", "LifeRegenRecovery"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +35,8 @@ impl SustainResource {
 
     fn persist_mod(self) -> &'static str {
         match self {
-            Self::Mana => MANA_FLASK_PERSIST_MOD,
-            Self::Life => LIFE_FLASK_PERSIST_MOD,
+            Self::Mana => "effect is not removed when unreserved mana is filled",
+            Self::Life => "life flask effects are not removed when unreserved life is filled",
         }
     }
 
@@ -128,14 +125,6 @@ pub(crate) fn claimed_flask_slots(
     by_slot.into_iter().collect()
 }
 
-fn min_claimed_uptime(slots: &[(String, f64)]) -> Option<f64> {
-    slots
-        .iter()
-        .map(|(_, u)| *u)
-        .reduce(f64::min)
-        .filter(|u| u.is_finite())
-}
-
 pub(crate) fn probe_claimed_sustain_rates(
     sup: &mut PobSupervisor,
     spec: &BuildSpec,
@@ -143,17 +132,17 @@ pub(crate) fn probe_claimed_sustain_rates(
     keys: &OutputKeyRegistry,
     ws_evals: &BTreeMap<u8, EvalOutput>,
 ) -> Result<BTreeMap<u8, ClaimedSustainRates>> {
-    let mana_uptime =
-        min_claimed_uptime(&claimed_flask_slots(spec, profile, SustainResource::Mana));
-    let life_uptime =
-        min_claimed_uptime(&claimed_flask_slots(spec, profile, SustainResource::Life));
-    let active_resources: Vec<(SustainResource, f64)> = [
-        mana_uptime.map(|u| (SustainResource::Mana, u)),
-        life_uptime.map(|u| (SustainResource::Life, u)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let active_resources: Vec<(SustainResource, f64)> =
+        [SustainResource::Mana, SustainResource::Life]
+            .into_iter()
+            .filter_map(|resource| {
+                let slots = claimed_flask_slots(spec, profile, resource);
+                Some((
+                    resource,
+                    slots.into_iter().map(|(_, u)| u).reduce(f64::min)?,
+                ))
+            })
+            .collect();
     if active_resources.is_empty() || ws_evals.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -218,5 +207,5 @@ pub fn run_pass5_resources_probed(
     ws_evals: &BTreeMap<u8, EvalOutput>,
 ) -> Result<Pass5ResourcesReport> {
     let claimed_rates = probe_claimed_sustain_rates(sup, spec, profile, keys, ws_evals)?;
-    run_pass5_resources_with_rates(spec, profile, keys, ws_evals, &claimed_rates)
+    run_pass5_resources(spec, profile, keys, ws_evals, &claimed_rates)
 }

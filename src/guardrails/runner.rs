@@ -14,7 +14,7 @@ use crate::tree::{PassiveGraph, TreeValidationReport};
 use super::db_cache::GuardrailDbCache;
 use super::milestone_staging::{canonical_milestone_index, has_sibling_milestone_override};
 use super::output_keys::OutputKeyRegistry;
-use super::pass1_coverage::Pass1CoverageReport;
+use super::pass1_coverage::{Pass1CoverageReport, check_charm_limit_violation};
 use super::playability_caps::{DEFAULT_RANGED_ENEMY_DISTANCE, apply_default_ranged_enemy_distance};
 use super::profiles::{GuardrailsFile, MilestoneProfile, MilestonesFile, StarterGearProfileFile};
 use super::types::{AuditFinding, is_item_equipped_or_socketed};
@@ -79,9 +79,7 @@ pub(crate) fn enforce_milestone_gem_and_support_caps(
             if !gem.enabled {
                 continue;
             }
-            let is_support = cache
-                .is_support_gem_id(&gem.id)
-                .unwrap_or_else(|| gem.id.to_ascii_lowercase().contains("supportgem"));
+            let is_support = cache.is_support_gem_id(&gem.id);
             if group.source.is_some() && (gem.id.trim().is_empty() || (gem_idx == 0 && !is_support))
             {
                 continue;
@@ -157,42 +155,32 @@ pub(crate) fn build_early_exit_audit(
     }
 }
 
-pub(crate) fn build_charm_limit_pass1(
-    working_spec: &BuildSpec,
-    msg: String,
-    findings: &mut Vec<AuditFinding>,
-) -> Pass1CoverageReport {
-    let total_passives = working_spec.tree.nodes.len()
-        + working_spec.tree.weapon_set_1.len()
-        + working_spec.tree.weapon_set_2.len()
-        + working_spec.tree.weapon_set_3.len();
-    let total_items = working_spec
-        .items
-        .iter()
-        .filter(|it| is_item_equipped_or_socketed(working_spec, it))
-        .count();
-    let total_gems = working_spec
-        .skills
-        .iter()
-        .filter(|g| g.enabled)
-        .flat_map(|g| g.gems.iter())
-        .filter(|g| g.enabled)
-        .count();
-    let charm_finding = AuditFinding::error(1, "ENGINE_LIMIT_CHARMS", msg.clone());
-    findings.push(charm_finding.clone());
-    Pass1CoverageReport {
+/// The failed Pass 1 report for a build that equips more charms than PoB2 can load, if it does.
+pub(crate) fn charm_limit_pass1(spec: &BuildSpec) -> Option<Pass1CoverageReport> {
+    let msg = check_charm_limit_violation(spec)?;
+    Some(Pass1CoverageReport {
         passed: false,
         engine_unverified: true,
-        total_passives,
-        total_items,
-        total_gems,
-        passive_issues: Vec::new(),
-        item_issues: Vec::new(),
-        gem_issues: Vec::new(),
-        core_mechanics: Vec::new(),
+        total_passives: spec.tree.nodes.len()
+            + spec.tree.weapon_set_1.len()
+            + spec.tree.weapon_set_2.len()
+            + spec.tree.weapon_set_3.len(),
+        total_items: spec
+            .items
+            .iter()
+            .filter(|it| is_item_equipped_or_socketed(spec, it))
+            .count(),
+        total_gems: spec
+            .skills
+            .iter()
+            .filter(|g| g.enabled)
+            .flat_map(|g| g.gems.iter())
+            .filter(|g| g.enabled)
+            .count(),
+        findings: vec![AuditFinding::error(1, "ENGINE_LIMIT_CHARMS", msg.clone())],
         engine_limits_hit: vec![msg],
-        findings: vec![charm_finding],
-    }
+        ..Default::default()
+    })
 }
 
 pub(crate) fn collect_maintenance_durations(

@@ -211,7 +211,8 @@ Implicits: 1
 
     let mut sup = common::lock_supervisor();
     let report = run_pass3_starter_gear(&spec, &pass3_env("early-maps", &db), &mut sup)
-        .expect("run_pass3_starter_gear on Quarterstaff");
+        .expect("run_pass3_starter_gear on Quarterstaff")
+        .0;
 
     assert!(
         !report
@@ -348,7 +349,8 @@ Grants Skill: Spear Throw
     w1.raw = "Rarity: RARE\nStorm Pike\nAkoyan Spear\nImplicits: 0\n".to_string();
     let mut sup = common::lock_supervisor();
     let report = run_pass3_starter_gear(&spec, &pass3_env("early-maps", &db), &mut sup)
-        .expect("run_pass3_starter_gear on Spear");
+        .expect("run_pass3_starter_gear on Spear")
+        .0;
     assert!(
         !report
             .findings
@@ -471,7 +473,8 @@ Grants Skill: Level 18 Skeletal Warrior Minion
 
     let mut sup = common::lock_supervisor();
     let report = run_pass3_starter_gear(&spec, &pass3_env("early-maps", &db), &mut sup)
-        .expect("run_pass3_starter_gear on Sceptre");
+        .expect("run_pass3_starter_gear on Sceptre")
+        .0;
     assert!(
         !report
             .findings
@@ -946,8 +949,10 @@ Excess Life Recovery added as Guard for 10 seconds
 
     let mut sup = common::lock_supervisor();
     let env = pass3_env("early-maps", &db);
-    let rep_leaked = run_pass3_starter_gear(&spec, &env, &mut sup).unwrap();
-    let rep_clean = run_pass3_starter_gear(&clean_baseline, &env, &mut sup).unwrap();
+    let rep_leaked = run_pass3_starter_gear(&spec, &env, &mut sup).unwrap().0;
+    let rep_clean = run_pass3_starter_gear(&clean_baseline, &env, &mut sup)
+        .unwrap()
+        .0;
 
     let metrics_leaked = rep_leaked.metrics.unwrap_or_else(|| {
         panic!(
@@ -990,7 +995,8 @@ Nearby enemies explode into celebratory confetti dealing 999% damage
 
     let mut sup = common::lock_supervisor();
     let report = run_pass3_starter_gear(&spec, &pass3_env("endgame", &db), &mut sup)
-        .expect("run_pass3_starter_gear with runtime-unparsed build_enabler");
+        .expect("run_pass3_starter_gear with runtime-unparsed build_enabler")
+        .0;
 
     assert!(
         !report.passed,

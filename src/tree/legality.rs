@@ -178,13 +178,7 @@ fn infer_from_tree_internal<'a>(
     let Some(class_info) = graph.class(&spec.character.class) else {
         return (grants, None);
     };
-    let asc_info = (!spec.character.ascendancy.is_empty())
-        .then(|| {
-            graph
-                .ascendancy(&spec.character.ascendancy)
-                .filter(|a| a.class_name == class_info.name)
-        })
-        .flatten();
+    let asc_info = graph.class_ascendancy(class_info, &spec.character.ascendancy);
     let ctx = TreeCtx {
         graph,
         spec,
@@ -194,14 +188,9 @@ fn infer_from_tree_internal<'a>(
         items_by_key,
     };
 
-    let n_dense = graph.dense_len();
+    let n_dense = graph.node_count();
     let mut alloc_mode = vec![u8::MAX; n_dense];
-    let mut alloc_indices = Vec::with_capacity(
-        spec.tree.nodes.len()
-            + spec.tree.weapon_set_1.len()
-            + spec.tree.weapon_set_2.len()
-            + spec.tree.weapon_set_3.len(),
-    );
+    let mut alloc_indices = Vec::new();
     let mut has_conflict = false;
     let mut conflicted = Vec::new();
     for (mode, list) in tree_lists(spec) {
@@ -441,22 +430,20 @@ fn apply_node_grants(
     if node.grants_additional_weapon_set {
         grants.additional_weapon_set = true;
     }
-    for cls_name in &node.alternate_class_starts {
-        if let Some(start_id) = graph.start_node_for_class_name(cls_name) {
-            grants.alternate_class_start_nodes.insert(start_id);
-        }
-    }
+    let mut unlock_starts = |class_names: &[String]| {
+        grants.alternate_class_start_nodes.extend(
+            class_names
+                .iter()
+                .filter_map(|name| graph.start_node_for_class_name(name)),
+        );
+    };
+    unlock_starts(&node.alternate_class_starts);
 
     if node.is_multiple_choice_variant
-        && let Some(&effect_id) = spec.tree.variants.get(&node.skill_id)
-        && let Some(eff) = node.variant_effect(effect_id)
+        && let Some(eff) = node.selected_effect(&spec.tree.variants)
     {
+        unlock_starts(&eff.alternate_class_starts);
         grants.extra_points += eff.granted_passive_points;
-        for cls_name in &eff.alternate_class_starts {
-            if let Some(start_id) = graph.start_node_for_class_name(cls_name) {
-                grants.alternate_class_start_nodes.insert(start_id);
-            }
-        }
     }
 }
 
@@ -805,7 +792,7 @@ fn validate_tree_with_context<'a>(
         );
     }
 
-    let n_dense = graph.dense_len();
+    let n_dense = graph.node_count();
     let mut valid_alloc_mode = vec![u8::MAX; n_dense];
     let (mut ws_counts, mut used_by_mode) = ([0u32; 4], [0u32; 4]);
     let (mut asc_alloc_count, mut asc_used, mut free_allocated, mut mc_opts_allocated) =
@@ -836,7 +823,7 @@ fn validate_tree_with_context<'a>(
         }
         if node.ascendancy_id.is_some() {
             asc_alloc_count += 1;
-        } else if (mode as usize) < 4 {
+        } else {
             ws_counts[mode as usize] += 1;
         }
         if node.is_free {
@@ -852,15 +839,13 @@ fn validate_tree_with_context<'a>(
             } else {
                 asc_used += 1;
             }
-        } else if (mode as usize) < 4 {
+        } else {
             used_by_mode[mode as usize] += 1;
         }
     }
 
     if !engine_grants.additional_weapon_set {
-        let mut ws3_nodes = spec.tree.weapon_set_3.clone();
-        ws3_nodes.sort_unstable();
-        ws3_nodes.dedup();
+        let ws3_nodes = sorted_unique(&spec.tree.weapon_set_3);
         if !ws3_nodes.is_empty() {
             err!(
                 4,
@@ -962,8 +947,7 @@ fn validate_tree_with_context<'a>(
                 || radius_ref.contains(idx)
                 || match mode {
                     0 => reachable_set0_ref.contains(idx),
-                    1..=3 => reachable_ws[(mode - 1) as usize].contains(idx),
-                    _ => false,
+                    _ => reachable_ws[(mode - 1) as usize].contains(idx),
                 };
             if !ok {
                 failed_main.push((nid, idx, mode));
@@ -1071,19 +1055,13 @@ fn validate_tree_with_context<'a>(
             spec.character.level
         );
     }
-    for (set_num, used, raw_nodes) in [
-        (1u8, ws1_used, &spec.tree.weapon_set_1),
-        (2u8, ws2_used, &spec.tree.weapon_set_2),
-        (3u8, ws3_used, &spec.tree.weapon_set_3),
-    ] {
+    for (set_num, raw_nodes) in tree_lists(spec).into_iter().skip(1) {
+        let used = used_by_mode[set_num as usize];
         if used > ws_cap {
-            let mut ids = raw_nodes.clone();
-            ids.sort_unstable();
-            ids.dedup();
             err!(
                 3,
                 VC::WeaponSetPointsOverspent,
-                ids,
+                sorted_unique(raw_nodes),
                 "Weapon Set {set_num} allocates {used} passives, exceeding cap {ws_cap} (Q={q} + C={c})"
             );
         }
@@ -1142,12 +1120,7 @@ fn validate_tree_with_context<'a>(
                     Some(_) => {}
                 }
             }
-            let asc_unmet = node
-                .unlock_constraint_ascendancy
-                .as_deref()
-                .is_some_and(|req_asc| {
-                    asc_info.is_none_or(|a| a.id != req_asc && a.base_ascendancy_id != req_asc)
-                });
+            let asc_unmet = !node.ascendancy_constraint_met(asc_info);
             if !missing_reqs.is_empty() || !ws_incompatible_reqs.is_empty() || asc_unmet {
                 let mut parts = Vec::new();
                 if !missing_reqs.is_empty() {
@@ -1524,24 +1497,22 @@ fn tree_lists(spec: &BuildSpec) -> [(u8, &[u32]); 4] {
     ]
 }
 
+fn sorted_unique(ids: &[u32]) -> Vec<u32> {
+    BTreeSet::from_iter(ids.iter().copied())
+        .into_iter()
+        .collect()
+}
+
 fn build_main_roots(
     graph: &PassiveGraph,
     class_start_id: u32,
     alt_starts: &BTreeSet<u32>,
 ) -> Vec<u16> {
-    let mut roots = Vec::with_capacity(1 + alt_starts.len());
-    if let Some(start_idx) = graph.node_idx(class_start_id) {
-        roots.push(start_idx);
-    }
-    for &alt_start in alt_starts {
-        if let Some(alt_idx) = graph.node_idx(alt_start)
-            && graph.node_by_idx(alt_idx).is_class_start()
-            && !roots.contains(&alt_idx)
-        {
-            roots.push(alt_idx);
-        }
-    }
-    roots
+    graph
+        .main_roots(class_start_id, alt_starts)
+        .into_iter()
+        .filter_map(|id| graph.node_idx(id))
+        .collect()
 }
 
 struct RadiusFixpointOpts<'a> {
@@ -1560,7 +1531,7 @@ fn run_set0_radius_fixpoint<'a, 'b>(
     set0_ok: impl Fn(u16, &DenseSet) -> bool,
 ) -> (DenseSet, DenseSet, DenseSet) {
     let graph = ctx.graph;
-    let n = graph.dense_len();
+    let n = graph.node_count();
     let (mut active, mut bfs, mut next, mut combined, mut radius) = (
         DenseSet::new(n),
         DenseSet::new(n),
@@ -1791,16 +1762,11 @@ fn compute_reachable_asc_strict_dense(
                 && !n.is_blighted
                 && !n.is_ascendancy_start
                 && graph.node_belongs_to_ascendancy(n, asc)
-                && n.unlock_constraint_ascendancy
-                    .as_deref()
-                    .is_none_or(|r| r == asc.id || r == asc.base_ascendancy_id)
+                && n.ascendancy_constraint_met(Some(asc))
                 && n.unlock_constraint_nodes
                     .iter()
                     .all(|&req| req == asc.start_node_id || in_out(req))
-                && n.variant_requirement.is_none_or(|vr| {
-                    in_out(vr.parent_node_id)
-                        && ctx.spec.tree.variants.get(&vr.parent_node_id) == Some(&vr.effect_id)
-                })
+                && n.variant_constraint_met(&ctx.spec.tree.variants, in_out)
                 && (!n.is_multiple_choice_option || n.multiple_choice_parent.is_none_or(in_out))
         });
         let converged = !has_self_dep || next_buf.members.len() == out.members.len();
@@ -1819,34 +1785,21 @@ fn node_constraints_met_dense(
     reachable_set0: &DenseSet,
     reachable_ws: Option<&DenseSet>,
 ) -> bool {
-    if node
-        .unlock_constraint_ascendancy
-        .as_deref()
-        .is_some_and(|r| {
-            ctx.asc_info
-                .is_none_or(|a| a.id != r && a.base_ascendancy_id != r)
+    node.ascendancy_constraint_met(ctx.asc_info)
+        && node.unlock_constraint_nodes.iter().all(|&req_id| {
+            req_id == ctx.class_start_id
+                || ctx.asc_info.is_some_and(|a| req_id == a.start_node_id)
+                || ctx.graph.node_idx(req_id).is_some_and(|ri| {
+                    reachable_asc.contains(ri)
+                        || reachable_set0.contains(ri)
+                        || reachable_ws.is_some_and(|ws| ws.contains(ri))
+                })
         })
-    {
-        return false;
-    }
-    for &req_id in &node.unlock_constraint_nodes {
-        let ok = req_id == ctx.class_start_id
-            || ctx.asc_info.is_some_and(|a| req_id == a.start_node_id)
-            || ctx.graph.node_idx(req_id).is_some_and(|ri| {
-                reachable_asc.contains(ri)
-                    || reachable_set0.contains(ri)
-                    || reachable_ws.is_some_and(|ws| ws.contains(ri))
-            });
-        if !ok {
-            return false;
-        }
-    }
-    node.variant_requirement.is_none_or(|vr| {
-        ctx.graph
-            .node_idx(vr.parent_node_id)
-            .is_some_and(|pi| reachable_asc.contains(pi))
-            && ctx.spec.tree.variants.get(&vr.parent_node_id) == Some(&vr.effect_id)
-    })
+        && node.variant_constraint_met(&ctx.spec.tree.variants, |parent_id| {
+            ctx.graph
+                .node_idx(parent_id)
+                .is_some_and(|pi| reachable_asc.contains(pi))
+        })
 }
 
 fn collect_active_socketed_jewels_dense<'a>(

@@ -4,6 +4,7 @@ use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
 use crate::ingest::clean_skilltree_stat_text;
 
+use super::db_cache::json_strs;
 use super::types::{
     find_enabled_matching_gems, parse_raw_item_header, resolve_gem_or_skill_candidate_ids,
     strip_canonical_entity_prefix,
@@ -52,25 +53,16 @@ pub(crate) fn verify_enabled_gem_with_ailment(
             continue;
         };
         collect_gem_or_skill_texts(&row.json, &mut texts);
-        if let Some(ge_id) = row
+        let granted_effect_id = row
             .json
             .get("granted_effect_id")
-            .and_then(serde_json::Value::as_str)
-            && let Some(skill_row) = db.get_entity("skill", ge_id, "")?
+            .and_then(serde_json::Value::as_str);
+        for effect_id in granted_effect_id
+            .into_iter()
+            .chain(json_strs(&row.json, "additional_granted_effect_ids"))
         {
-            collect_gem_or_skill_texts(&skill_row.json, &mut texts);
-        }
-        if let Some(extra_ids) = row
-            .json
-            .get("additional_granted_effect_ids")
-            .and_then(serde_json::Value::as_array)
-        {
-            for eid_val in extra_ids {
-                if let Some(eid) = eid_val.as_str()
-                    && let Some(skill_row) = db.get_entity("skill", eid, "")?
-                {
-                    collect_gem_or_skill_texts(&skill_row.json, &mut texts);
-                }
+            if let Some(skill_row) = db.get_entity("skill", effect_id, "")? {
+                collect_gem_or_skill_texts(&skill_row.json, &mut texts);
             }
         }
 
@@ -95,13 +87,8 @@ fn collect_gem_or_skill_texts(json: &serde_json::Value, out: &mut Vec<String>) {
     if let Some(desc) = json.get("description").and_then(serde_json::Value::as_str) {
         push_non_empty_parts(desc, &['.', '\n'], out);
     }
-    if let Some(add) = json
-        .get("additional_descriptions")
-        .and_then(serde_json::Value::as_array)
-    {
-        for desc in add.iter().filter_map(serde_json::Value::as_str) {
-            push_non_empty_parts(desc, &['.', '\n'], out);
-        }
+    for desc in json_strs(json, "additional_descriptions") {
+        push_non_empty_parts(desc, &['.', '\n'], out);
     }
     if let Some(cov) = json
         .get("coverage_lines")
@@ -116,7 +103,7 @@ fn collect_gem_or_skill_texts(json: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-fn is_elemental_ailment(ail: &str) -> bool {
+pub(crate) fn is_elemental_ailment(ail: &str) -> bool {
     matches!(ail, "freeze" | "chill" | "shock" | "ignite" | "burn")
 }
 
@@ -146,13 +133,9 @@ pub(crate) fn line_has_ailment_threshold(text: &str, ail: &str) -> bool {
         return false;
     }
     match ail {
-        "stun" => {
-            lower.contains("stun threshold")
-                || (lower.contains("stun") && lower.contains("threshold"))
-        }
+        "stun" => lower.contains("stun"),
         _ if is_elemental_ailment(ail) => {
-            lower.contains("elemental ailment threshold")
-                || lower.contains("ailment threshold")
+            lower.contains("ailment threshold")
                 || ailment_keywords(ail).iter().any(|kw| lower.contains(kw))
         }
         _ => ailment_keywords(ail).iter().any(|kw| lower.contains(kw)),
@@ -189,21 +172,14 @@ pub(crate) fn line_mitigates_ailment(line: &str, ail: &str) -> bool {
 fn ailment_keywords(ail: &str) -> &'static [&'static str] {
     match ail {
         "freeze" => &["freeze", "frozen", "thawing"],
-        "bleed" | "bleeding" => &["bleed", "bleeding", "staunching"],
-        "poison" => &["poison", "poisoned", "antidote"],
-        "stun" => &[
-            "stun",
-            "stunned",
-            "heavy stun",
-            "light stun",
-            "stone charm",
-            "unwavering",
-        ],
-        "shock" => &["shock", "shocked", "grounding"],
-        "ignite" | "burn" => &["ignite", "ignited", "burn", "dousing"],
-        "chill" => &["chill", "chilled"],
-        "slow" => &["slow", "slowed", "silver charm"],
-        "curse" => &["curse", "cursed", "cleansing"],
+        "bleed" | "bleeding" => &["bleed", "staunching"],
+        "poison" => &["poison", "antidote"],
+        "stun" => &["stun", "stone charm", "unwavering"],
+        "shock" => &["shock", "grounding"],
+        "ignite" | "burn" => &["ignite", "burn", "dousing"],
+        "chill" => &["chill"],
+        "slow" => &["slow", "silver charm"],
+        "curse" => &["curse", "cleansing"],
         _ => &["ailment"],
     }
 }
@@ -250,13 +226,7 @@ pub(crate) fn load_item_db_lines(raw: &str, db: &IndexDb) -> Result<Vec<String>>
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&row)
         {
             for &field in fields {
-                if let Some(arr) = val.get(field).and_then(serde_json::Value::as_array) {
-                    lines.extend(
-                        arr.iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .map(str::to_string),
-                    );
-                }
+                lines.extend(json_strs(&val, field).map(str::to_string));
             }
         }
     }

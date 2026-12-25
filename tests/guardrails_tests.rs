@@ -227,7 +227,7 @@ fn output_key_registry_fails_loudly_on_unverified_or_missing_keys() {
 
     let mut ws_evals = BTreeMap::new();
     ws_evals.insert(1u8, empty_eval);
-    let p5_err = run_pass5_resources(&spec, balanced, keys, &ws_evals)
+    let p5_err = run_pass5_resources(&spec, balanced, keys, &ws_evals, &BTreeMap::new())
         .expect_err("Pass 5 must fail loudly on missing verified keys");
     assert!(
         p5_err.to_string().contains("Spirit"),
@@ -1310,7 +1310,8 @@ Amethyst Ring
         crate::common::set_output(&mut ws1_eval, "ManaLeechRateTotal", 0.0);
         let mut ws_evals = BTreeMap::new();
         ws_evals.insert(1u8, ws1_eval);
-        let p5 = run_pass5_resources(&fake_mana_spec, balanced, keys, &ws_evals).unwrap();
+        let p5 = run_pass5_resources(&fake_mana_spec, balanced, keys, &ws_evals, &BTreeMap::new())
+            .unwrap();
         assert!(
             p5.findings
                 .iter()
@@ -1523,7 +1524,6 @@ Amethyst Ring
     fn f7_m12_pass6_db_role_validation_multi_gem_scan_ws2_duration_and_unknown_role() {
         let paths = workspace_paths();
         let db = open_db();
-        let keys = shared_keys();
         let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
         let balanced = guardrails.get("balanced").unwrap();
 
@@ -1570,7 +1570,7 @@ Amethyst Ring
             vec![make_gem("Metadata/Items/Gem/SkillGemFireball", 14)],
         ));
 
-        let p6 = run_pass6_playability(&spec, balanced, keys, &BTreeMap::new(), &db).unwrap();
+        let p6 = run_pass6_playability(&spec, balanced, &BTreeMap::new(), &db).unwrap();
         assert!(!p6.passed);
         assert!(p6.findings.iter().any(|f| f.code == "UNKNOWN_SKILL_ROLE"));
         let unverified_count = p6
@@ -1656,7 +1656,7 @@ Withered Wand
         let mut ws_evals = BTreeMap::new();
         ws_evals.insert(1u8, ci_eval.clone());
 
-        let p5 = run_pass5_resources(&spec, balanced, keys, &ws_evals).unwrap();
+        let p5 = run_pass5_resources(&spec, balanced, keys, &ws_evals, &BTreeMap::new()).unwrap();
         assert!(!p5.passed, "CI + LifePerSecondCost > 0 must fail Pass 5");
         assert!(
             !p5.weapon_sets[0].life_sustain_covered,
@@ -1670,7 +1670,9 @@ Withered Wand
 
         let mut relaxed_sustain = balanced.clone();
         relaxed_sustain.resources.require_mana_sustain = false;
-        let p5_uncond = run_pass5_resources(&spec, &relaxed_sustain, keys, &ws_evals).unwrap();
+        let p5_uncond =
+            run_pass5_resources(&spec, &relaxed_sustain, keys, &ws_evals, &BTreeMap::new())
+                .unwrap();
         assert!(!p5_uncond.passed);
         assert!(
             p5_uncond
@@ -1683,7 +1685,8 @@ Withered Wand
 
         crate::common::set_output(&mut ci_eval, "LifePerSecondCost", 0.0);
         ws_evals.insert(1u8, ci_eval);
-        let p5_ok = run_pass5_resources(&spec, balanced, keys, &ws_evals).unwrap();
+        let p5_ok =
+            run_pass5_resources(&spec, balanced, keys, &ws_evals, &BTreeMap::new()).unwrap();
         assert!(
             !p5_ok
                 .findings
@@ -2379,8 +2382,8 @@ fn audit_ci_ignores_incidental_life_recovery_and_eternal_youth_counts_life_recha
     let ey_id = graph
         .nodes()
         .iter()
-        .find(|(_, n)| n.is_keystone && n.name.eq_ignore_ascii_case("Eternal Youth"))
-        .map(|(&id, _)| id)
+        .find(|n| n.is_keystone && n.name.eq_ignore_ascii_case("Eternal Youth"))
+        .map(|n| n.skill_id)
         .expect("Eternal Youth keystone in graph");
     let mut ey_spec = BuildSpec::from_file(&common::fixture_path(
         "regress/shadow_infiltrator_endgame.toml",
