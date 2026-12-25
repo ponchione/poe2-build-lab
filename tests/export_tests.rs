@@ -2464,12 +2464,17 @@ fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
     let index = shared_export_index();
     let graph = common::shared_graph();
     let fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let loaded = poe2lab::buildspec::load_buildspec_input(
+    let mut loaded = poe2lab::buildspec::load_buildspec_input(
         &fixture.display().to_string(),
         Some("endgame"),
         Some(&paths),
     )
     .expect("load shadow fixture");
+    loaded.spec.items.push(poe2lab::buildspec::ItemSpec {
+        slot: Some("Weapon 2 Swap".to_string()),
+        raw: "Rarity: NORMAL\nHardwood Targe".to_string(),
+        ..Default::default()
+    });
 
     let tiers = LootTiers::load_from_workspace(&paths).expect("loot tiers");
     let generate = |level: u8, targets: &[GearTarget], strictness: FilterStrictness| {
@@ -2498,7 +2503,7 @@ fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
     }))
     .expect("gear target");
     let measured = generate(20, std::slice::from_ref(&target), FilterStrictness::Regular);
-    assert!(!measured.weapon_types.is_empty());
+    assert!(measured.weapon_types.iter().any(|class| class == "Targes"));
     assert!(!measured.armour_archetypes.is_empty());
 
     let boots = |base, rarity, area| {

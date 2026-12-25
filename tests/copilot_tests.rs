@@ -411,8 +411,8 @@ fn item_eval_surfaces_unparsed_lines_spirit_delta_and_triset_weapon_eval() {
         body_report
             .unparsed_lines
             .iter()
-            .any(|l| { l.contains("Lightning Damage from Hits also Contributes to Flammability") }),
-        "expected unparsed Lightning-Ignite line, got unparsed={:?} partial={:?}",
+            .any(|l| l.contains("Glory generation")),
+        "expected unparsed Glory line, got unparsed={:?} partial={:?}",
         body_report.unparsed_lines,
         body_report.partial_lines
     );

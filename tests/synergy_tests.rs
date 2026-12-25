@@ -91,7 +91,14 @@ fn assert_report_invariants(db: &IndexDb, context: &str, report: &SynergyReport)
     );
 
     let multi_slot_types = ["Charm", "Ring", "Jewel", "One Hand Mace", "Sceptre"];
-    let off_hands = ["Shield", "Focus", "Quiver"];
+    let off_hands = [
+        "Buckler",
+        "Targe",
+        "Crest Shield",
+        "Tower Shield",
+        "Focus",
+        "Quiver",
+    ];
 
     for (idx, pair) in report.pairs.iter().enumerate() {
         assert_eq!(pair.rank, idx + 1, "{context}: non-sequential rank");

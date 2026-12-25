@@ -87,7 +87,7 @@ pub struct PassiveNode {
     /// Class names whose starting point this node unlocks (`AlternateClassStart`).
     pub alternate_class_starts: Vec<String>,
     /// PoB2 1-based jewel radius index granted by `AllocateFromNodeRadius` for Keystones
-    /// (e.g. Oracle `Entwined Realities` 32905 -> `Some(2)` for Medium radius).
+    /// (e.g. Oracle `Entwined Realities` 32905 -> `Some(4)` for Very Large radius).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocate_from_keystone_radius_index: Option<usize>,
     pub x: Option<f64>,

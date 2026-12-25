@@ -3,7 +3,7 @@ use std::ops::RangeInclusive;
 
 use crate::buildspec::{BuildSpec, milestone_display_label};
 use crate::character::validate::non_empty_trimmed;
-use crate::db::IndexDb;
+use crate::db::{IndexDb, is_shield_type};
 use crate::guardrails::MilestoneProfile;
 use crate::pob::OutputScalar;
 
@@ -118,7 +118,7 @@ fn build_profile(
             continue;
         }
         match catalog.detect_item_base_type(&item.raw).as_deref() {
-            Some("Shield") => has_shield = true,
+            Some(base) if is_shield_type(base) => has_shield = true,
             Some("Quiver" | "Focus") | None => {}
             Some(base) => {
                 weapon_classes.insert(base.to_string());

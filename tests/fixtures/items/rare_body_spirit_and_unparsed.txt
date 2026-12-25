@@ -16,5 +16,5 @@ Item Level: 82
 +15 to Spirit
 +40% to Lightning Resistance
 +28% to Chaos Resistance
-Lightning Damage from Hits also Contributes to Flammability and Ignite Magnitudes
+15% increased Glory generation
 +1 to maximum number of Elemental Infusions

@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use crate::character::validate::non_empty_trimmed;
 use crate::copilot::gem_db::{DbGemLevel1, gem_attr, is_spirit_gem, rounded_u32};
-use crate::db::{IndexDb, ReadonlyDbCache};
+use crate::db::{IndexDb, ReadonlyDbCache, is_shield_type};
 
 #[derive(Deserialize)]
 struct LeanStatSetLines {
@@ -149,7 +149,10 @@ impl OptionalGemCatalog {
                     attr: gem_attr(parsed.color),
                     tier: rounded_u32(parsed.tier),
                     gem_type,
-                    weapon_types: trimmed_set(&parsed.weapon_types),
+                    weapon_types: trimmed_set(&parsed.weapon_types)
+                        .into_iter()
+                        .filter(|t| !is_shield_type(t))
+                        .collect(),
                     skill_types: trimmed_set(&parsed.skill_types),
                     tags: trimmed_set(&parsed.tags)
                         .iter()
@@ -257,8 +260,8 @@ fn trimmed_set(values: &[String]) -> BTreeSet<String> {
 
 fn normalize_item_class(raw: &str) -> &str {
     match raw.trim() {
-        "Staves" | "Quarterstaves" => "Staff",
-        "Shields" | "Bucklers" => "Shield",
+        "Staves" => "Staff",
+        "Quarterstaves" => "Quarterstaff",
         s => s.strip_suffix('s').unwrap_or(s),
     }
 }

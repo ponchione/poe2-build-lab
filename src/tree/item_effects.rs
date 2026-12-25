@@ -432,7 +432,7 @@ mod tests {
         let er_set0: BTreeSet<u32> = [51749].into_iter().collect();
         let er_all: BTreeSet<u32> = [32905, 51749].into_iter().collect();
         let expected_er: BTreeSet<u32> = graph
-            .nodes_in_keystone_radius(51749, 2)
+            .nodes_in_keystone_radius(51749, 4)
             .into_iter()
             .filter(|id| graph.node(*id).is_some_and(|n| !n.is_keystone))
             .collect();

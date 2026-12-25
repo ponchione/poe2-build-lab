@@ -3,6 +3,7 @@ use std::cmp::Reverse;
 use anyhow::Result;
 
 use crate::buildspec::{BuildSpec, ItemSpec};
+use crate::db::is_shield_type;
 
 use super::profiles::{StarterGearMilestoneTemplate, StarterGearProfileFile};
 use super::starter_catalog::{DbBaseEntry, StarterGearCatalog};
@@ -78,7 +79,7 @@ pub(crate) fn default_base_type_for_slot(slot: &str) -> &'static str {
         "Ring 1" | "Ring 2" | "Ring 3" => "Ring",
         "Belt" => "Belt",
         "Weapon 1" | "Weapon 1 Swap" | "Weapon 1 Set 3" => "One Hand Sword",
-        "Weapon 2" | "Weapon 2 Swap" | "Weapon 2 Set 3" => "Shield",
+        "Weapon 2" | "Weapon 2 Swap" | "Weapon 2 Set 3" => "Tower Shield",
         "Arm 1" | "Arm 2" | "Leg 1" | "Leg 2" => "Transcendent Limb",
         "Prospero's Coin 1" | "Prospero's Coin 2" => "Prospero's Coin",
         _ => "Ring",
@@ -274,17 +275,16 @@ pub(crate) fn is_ranged_charm_slot_implicit(imp: &str) -> bool {
 }
 
 fn fallback_category_for_base(base: &DbBaseEntry) -> &'static str {
-    match (base.item_type.as_str(), base.sub_type.as_deref()) {
-        ("Staff", Some("Warstaff")) => "weapon_attack",
-        ("Wand" | "Staff", _) => "weapon_spell",
-        ("Sceptre", _) => "weapon_sceptre",
-        ("Trap", _) => "weapon_trap",
-        ("Focus", _) => "offhand_focus",
-        ("Quiver", _) => "offhand_quiver",
-        ("Shield", _) => "offhand_shield",
-        ("Boots", _) => "boots",
-        ("Helmet" | "Body Armour" | "Gloves", _) => "armour",
-        ("Amulet" | "Ring" | "Belt", _) => "jewellery",
+    match base.item_type.as_str() {
+        "Wand" | "Staff" => "weapon_spell",
+        "Sceptre" => "weapon_sceptre",
+        "Trap" => "weapon_trap",
+        "Focus" => "offhand_focus",
+        "Quiver" => "offhand_quiver",
+        t if is_shield_type(t) => "offhand_shield",
+        "Boots" => "boots",
+        "Helmet" | "Body Armour" | "Gloves" => "armour",
+        "Amulet" | "Ring" | "Belt" => "jewellery",
         _ if base.tags.contains("weapon") => "weapon_attack",
         _ => "armour",
     }

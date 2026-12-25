@@ -142,20 +142,17 @@ impl PobTreeJson {
         map
     }
 
-    pub fn group_coords(&self, gid: u32) -> Option<(f64, f64)> {
-        let idx = usize::try_from(gid.checked_sub(1)?).ok()?;
-        let g = self.groups.get(idx)?.as_ref()?;
-        Some((g.x, g.y))
-    }
-
     pub fn node_position(&self, node: &PobTreeNode) -> Option<(f64, f64)> {
-        let gid = node.group?;
+        let gid = usize::try_from(node.group?.checked_sub(1)?).ok()?;
         let orbit = usize::try_from(node.orbit?).ok()?;
         let oidx = usize::try_from(node.orbit_index?).ok()?;
-        let (gx, gy) = self.group_coords(gid)?;
+        let group = self.groups.get(gid)?.as_ref()?;
         let radius = *self.constants.orbit_radii.get(orbit)?;
         let angle = *self.constants.orbit_angles_by_orbit.get(orbit)?.get(oidx)?;
-        Some((gx + angle.sin() * radius, gy - angle.cos() * radius))
+        Some((
+            group.x + angle.sin() * radius,
+            group.y - angle.cos() * radius,
+        ))
     }
 
     pub fn numeric_nodes(&self) -> BTreeMap<u32, &PobTreeNode> {

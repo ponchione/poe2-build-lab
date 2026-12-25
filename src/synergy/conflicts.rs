@@ -1,3 +1,5 @@
+use crate::db::is_shield_type;
+
 use super::types::{CandidateRecord, PassiveOverrideMap};
 
 /// Equipment slot category used to reject mutually exclusive unique pairs (H9).
@@ -158,7 +160,7 @@ pub(super) fn derive_unique_slot(
         "boots" => Some(UniqueEquipSlot::Boots),
         "gloves" => Some(UniqueEquipSlot::Gloves),
         "helmet" => Some(UniqueEquipSlot::Helmet),
-        "shield" => Some(UniqueEquipSlot::Shield),
+        t if is_shield_type(t) => Some(UniqueEquipSlot::Shield),
         "focus" => Some(UniqueEquipSlot::Focus),
         "quiver" => Some(UniqueEquipSlot::Quiver),
         "flask" => {

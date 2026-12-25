@@ -109,10 +109,10 @@
 		<PlayerStat stat="EffectiveMovementSpeedMod" value="1.2"/>
 		<PlayerStat stat="MovementSpeedWhileUsingSkill" value="0.36"/>
 		<PlayerStat stat="PresenceRadiusMetres" value="4"/>
-		<PlayerStat stat="FullDPS" value="2998.4492290819"/>
+		<PlayerStat stat="FullDPS" value="3446.3085205206"/>
 		<PlayerStat stat="FullDotDPS" value="0"/>
 		<FullDPSSkill skillPart="" source="" stat="Lightning Arrow" value="2033.6880264545"/>
-		<FullDPSSkill skillPart="" source="" stat="Cyclone" value="964.7612026274"/>
+		<FullDPSSkill skillPart="" source="" stat="Cyclone" value="1412.6204940661"/>
 		<PlayerStat stat="PowerCharges" value="0"/>
 		<PlayerStat stat="PowerChargesMax" value="3"/>
 		<PlayerStat stat="FrenzyCharges" value="0"/>

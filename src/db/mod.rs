@@ -25,6 +25,13 @@ pub use query::{
 pub use schema::*;
 pub use skill_types::*;
 
+/// Whether PoB2 files a base under one of its four shield item types.
+pub(crate) fn is_shield_type(item_type: &str) -> bool {
+    ["Buckler", "Targe", "Crest Shield", "Tower Shield"]
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(item_type))
+}
+
 pub fn default_db_path(paths: &WorkspacePaths) -> PathBuf {
     paths.root.join("data").join("poe2.db")
 }

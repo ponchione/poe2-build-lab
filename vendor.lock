@@ -4,13 +4,12 @@
 [pob2]
 repo = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2.git"
 branch = "dev"
-rev = "253ac8a8f8c1025aadfff9aa19175c06a7dcfb76"
+rev = "cce19dded62c037ef570ebbcb7080dc18adb83cb"
 
 [skilltree]
 repo = "https://github.com/grindinggear/poe2-skilltree-export.git"
 branch = "main"
-tag = "1.0.0"
-rev = "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18"
+rev = "1a72b08b75823aae3110523a81f164a99511e7e7"
 
 [luajit]
 repo = "https://github.com/LuaJIT/LuaJIT.git"

@@ -52,7 +52,7 @@ fn load_mod_types_map(db: &IndexDb) -> BTreeMap<String, String> {
     out
 }
 
-fn load_base_type_and_sub(db: &IndexDb, base_name: &str) -> (String, Option<String>) {
+fn load_base_type(db: &IndexDb, base_name: &str) -> String {
     let json_str: String = db
         .connection()
         .query_row(
@@ -62,16 +62,7 @@ fn load_base_type_and_sub(db: &IndexDb, base_name: &str) -> (String, Option<Stri
         )
         .unwrap_or_else(|e| panic!("missing base '{base_name}' in poe2.db: {e}"));
     let val: JsonValue = serde_json::from_str(&json_str).unwrap();
-    let item_type = val
-        .get("type")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-    let sub_type = val
-        .get("sub_type")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-    (item_type, sub_type)
+    val["type"].as_str().unwrap_or("").to_string()
 }
 
 fn has_unparsed_base_implicit(db: &IndexDb, base_name: &str) -> bool {
@@ -173,16 +164,14 @@ Implicits: 1
             .iter()
             .find(|it| it.slot.as_deref() == Some(slot))
             .unwrap_or_else(|| panic!("missing generated item for {slot}"));
-        let (itype, sub) = load_base_type_and_sub(&db, &g.base_name);
-        assert_eq!(itype, "Staff", "{slot} should stay Staff type");
+        let itype = load_base_type(&db, &g.base_name);
         assert_eq!(
-            sub.as_deref(),
-            Some("Warstaff"),
-            "{slot} must remain Warstaff sub_type (never caster Staff)"
+            itype, "Quarterstaff",
+            "{slot} must stay a Quarterstaff (never caster Staff)"
         );
         assert!(
             !has_unparsed_base_implicit(&db, &g.base_name),
-            "{slot} selected '{}' which still has an unparsed implicit when clean Warstaff bases exist",
+            "{slot} selected '{}' which still has an unparsed implicit when clean Quarterstaff bases exist",
             g.base_name
         );
         assert_eq!(
@@ -191,20 +180,20 @@ Implicits: 1
         );
         assert!(
             g.mod_ids.iter().any(|id| id.contains("PhysicalDamage")),
-            "{slot} Warstaff must roll weapon_attack PhysicalDamage mods, got {:?} ({:?})",
+            "{slot} Quarterstaff must roll weapon_attack PhysicalDamage mods, got {:?} ({:?})",
             g.mod_ids,
             g.mod_lines
         );
         assert!(
             g.mod_ids.iter().any(|id| id.contains("AttackSpeed")),
-            "{slot} Warstaff must roll weapon_attack AttackSpeed mod, got {:?}",
+            "{slot} Quarterstaff must roll weapon_attack AttackSpeed mod, got {:?}",
             g.mod_ids
         );
         assert!(
             !g.mod_ids
                 .iter()
                 .any(|id| id.contains("MoreSpellDamage") || id.contains("CastSpeed")),
-            "{slot} Warstaff must NOT route to weapon_spell mods: {:?}",
+            "{slot} Quarterstaff must NOT route to weapon_spell mods: {:?}",
             g.mod_ids
         );
     }
@@ -219,7 +208,7 @@ Implicits: 1
             .findings
             .iter()
             .any(|f| f.code == "STARTER_ITEM_UNPARSED_LINE" || f.code == "STARTER_GEAR_LOAD_FAILED"),
-        "clean Warstaff starter gear must load with 0 unparsed lines; findings={:?}",
+        "clean Quarterstaff starter gear must load with 0 unparsed lines; findings={:?}",
         report.findings
     );
     let metrics = report.metrics.expect("Pass 3 metrics present");

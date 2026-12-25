@@ -11,9 +11,7 @@ use crate::db::skilltree_data_path;
 use crate::ingest::{PobTreeJson, parse_granted_passive_points_from_stats, pob2_tree_json_path};
 
 use super::graph::PassiveGraph;
-use super::raw_tree::{
-    RawPassiveNode, RawSkilltreeExport, RawSkilltreeGroup, RawUnlockConstraint, RawVariantEffect,
-};
+use super::raw_tree::{RawPassiveNode, RawSkilltreeExport, RawUnlockConstraint, RawVariantEffect};
 
 type FileStamp = (u64, SystemTime);
 type CachedGraphKey = (PathBuf, Option<PathBuf>);
@@ -81,14 +79,6 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
     let asc_map = pob.ascendancy_name_to_internal_id();
     let mc_parents = pob.multiple_choice_parents(&numeric);
 
-    for (idx, g_opt) in pob.groups.iter().enumerate() {
-        if let Some(g) = g_opt
-            && let Ok(gid) = u32::try_from(idx + 1)
-        {
-            raw.groups.insert(gid, RawSkilltreeGroup { x: g.x, y: g.y });
-        }
-    }
-
     let mut incoming: HashMap<u32, Vec<u32>> = HashMap::new();
     for (&u, pnode) in &numeric {
         for conn in &pnode.connections {
@@ -128,9 +118,9 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
                 rn.variant_effects.clear();
             }
             rn.multiple_choice_parent = mc_parents.get(&nid).copied().or(rn.multiple_choice_parent);
-            rn.group = pnode.group.or(rn.group);
-            rn.orbit = pnode.orbit.or(rn.orbit);
-            rn.orbit_index = pnode.orbit_index.or(rn.orbit_index);
+            if let Some((x, y)) = pob.node_position(pnode) {
+                (rn.x, rn.y) = (Some(x), Some(y));
+            }
             continue;
         }
 
@@ -192,9 +182,6 @@ pub(crate) fn reconcile_raw_tree_with_pob(raw: &mut RawSkilltreeExport, pob: &Po
             y,
             in_edges,
             out_edges,
-            group: pnode.group,
-            orbit: pnode.orbit,
-            orbit_index: pnode.orbit_index,
         };
         raw.nodes.push((nid, new_node));
     }

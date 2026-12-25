@@ -13,10 +13,9 @@ pub use super::graph_types::{
 };
 use super::pob_tree_sync::{load_cached_graph_for_workspace, reconcile_raw_tree_with_pob};
 use super::raw_tree::{
-    FlexOverridePairs, POB_JEWEL_DISTANCE_MULTIPLIER, POB_JEWEL_RADII, POB_ORBIT_RADII,
-    RawSkilltreeAscendancy, RawSkilltreeExport, VOICES_SINISTER_SOCKET_ALIASES, calc_orbit_angles,
-    extract_allocate_from_keystone_radius, extract_alternate_class_starts,
-    has_additional_weapon_set_stat,
+    FlexOverridePairs, POB_JEWEL_DISTANCE_MULTIPLIER, POB_JEWEL_RADII, RawSkilltreeAscendancy,
+    RawSkilltreeExport, VOICES_SINISTER_SOCKET_ALIASES, extract_allocate_from_keystone_radius,
+    extract_alternate_class_starts, has_additional_weapon_set_stat,
 };
 
 /// Looks `node_id` up in an id-indexed table whose empty slots hold `u16::MAX`.
@@ -47,7 +46,6 @@ pub struct PassiveGraph {
     adj_offsets: Vec<u32>,
     adj_targets_id: Vec<u32>,
     adj_targets_idx: Vec<u16>,
-    pob_positions_dense: Vec<Option<(f64, f64)>>,
     radius_eligible_by_x: Vec<(f64, f64, u32)>,
     ascendancy_nodes_by_asc: HashMap<String, Vec<u32>>,
     class_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>>,
@@ -139,59 +137,21 @@ impl PassiveGraph {
         let lookup_idx = |nid: u32| dense_idx(&id_to_idx, nid);
 
         let mut variant_effect_owner: HashMap<u32, u32> = HashMap::new();
-        let mut orbit_max_index: Vec<u32> = Vec::new();
         for (skill_id, rn) in &raw_real {
             if rn.is_multiple_choice_variant {
                 for eff_id in rn.variant_effects.iter().filter_map(|eff| eff.effect) {
                     variant_effect_owner.insert(eff_id, *skill_id);
                 }
             }
-            if let (Some(orbit), Some(oidx)) = (rn.orbit, rn.orbit_index) {
-                let oi = orbit as usize;
-                if orbit_max_index.len() <= oi {
-                    orbit_max_index.resize(oi + 1, 1);
-                }
-                orbit_max_index[oi] = orbit_max_index[oi].max(oidx);
-            }
         }
 
-        let orbit_angles: Vec<Vec<f64>> = orbit_max_index
-            .iter()
-            .enumerate()
-            .map(|(orbit, &max_idx)| {
-                let count = if orbit == 0 {
-                    max_idx.max(1)
-                } else {
-                    max_idx.max(1).div_ceil(12) * 12
-                };
-                calc_orbit_angles(count)
-            })
-            .collect();
-
         let mut nodes: Vec<PassiveNode> = Vec::with_capacity(raw_real.len());
-        let mut pob_positions_dense: Vec<Option<(f64, f64)>> = Vec::with_capacity(raw_real.len());
         let mut raw_adj_edges: Vec<(u32, u32)> = Vec::with_capacity(raw_real.len() * 2);
         let mut class_index_to_start: HashMap<u32, u32> = HashMap::new();
         let mut asc_id_to_start: HashMap<String, u32> = HashMap::new();
         let mut multiple_choice_children: HashMap<u32, Vec<u32>> = HashMap::new();
 
         for (skill_id, rn) in raw_real {
-            let pos = if let (Some(gid), Some(orbit), Some(oidx)) =
-                (rn.group, rn.orbit, rn.orbit_index)
-                && let Some(g) = raw.groups.get(&gid)
-                && let Some(&radius) = POB_ORBIT_RADII.get(orbit as usize)
-                && let Some(angle) = orbit_angles
-                    .get(orbit as usize)
-                    .and_then(|arr| arr.get(oidx as usize))
-            {
-                let gx = (g.x * 100.0).round() / 100.0;
-                let gy = (g.y * 100.0).round() / 100.0;
-                Some((gx + angle.sin() * radius, gy - angle.cos() * radius))
-            } else {
-                rn.x.zip(rn.y)
-            };
-            pob_positions_dense.push(pos);
-
             if !rn.is_mastery {
                 for v in rn.in_edges.into_iter().chain(rn.out_edges) {
                     if v != skill_id && lookup_idx(v).is_some() {
@@ -511,7 +471,7 @@ impl PassiveGraph {
         let mut radius_eligible_by_x: Vec<(f64, f64, u32)> = Vec::with_capacity(n_nodes);
         let mut nodes_by_raw_asc: HashMap<&str, Vec<u32>> = HashMap::new();
 
-        for (i, node) in nodes.iter().enumerate() {
+        for node in &nodes {
             let nid = node.skill_id;
             if let Some(ref aid) = node.ascendancy_id {
                 nodes_by_raw_asc.entry(aid.as_str()).or_default().push(nid);
@@ -533,7 +493,7 @@ impl PassiveGraph {
                 && !node.is_start_node()
                 && !node.is_jewel_socket
                 && node.ascendancy_id.is_none()
-                && let Some((nx, ny)) = pob_positions_dense[i]
+                && let Some((nx, ny)) = node.x.zip(node.y)
             {
                 radius_eligible_by_x.push((nx, ny, nid));
             }
@@ -570,7 +530,6 @@ impl PassiveGraph {
             adj_offsets,
             adj_targets_id,
             adj_targets_idx,
-            pob_positions_dense,
             radius_eligible_by_x,
             ascendancy_nodes_by_asc,
             class_overridden_nodes,
@@ -697,14 +656,6 @@ impl PassiveGraph {
             })
     }
 
-    /// Returns the PoB2 orbit-derived `(x, y)` position of `node_id` (`PassiveTree.lua:572-577`),
-    /// matching PoB2's `nodesInRadius` geometry 1:1.
-    #[inline]
-    pub fn pob_position(&self, node_id: u32) -> Option<(f64, f64)> {
-        self.node_idx(node_id)
-            .and_then(|i| self.pob_positions_dense[i as usize])
-    }
-
     /// Case-insensitive lookup for a non-blighted Keystone node by display name.
     pub fn keystone_by_name(&self, name: &str) -> Option<&PassiveNode> {
         let key = name.trim().to_ascii_lowercase();
@@ -810,7 +761,7 @@ impl PassiveGraph {
         else {
             return Vec::new();
         };
-        let Some((cx, cy)) = self.pob_position(center_id) else {
+        let Some((cx, cy)) = self.node(center_id).and_then(|n| n.x.zip(n.y)) else {
             return Vec::new();
         };
         let mult = POB_JEWEL_DISTANCE_MULTIPLIER;
@@ -955,8 +906,8 @@ mod tests {
     fn dense_graph_index_and_resolve_node_ref_parity() {
         let paths = WorkspacePaths::discover(None).expect("workspace");
         let graph = PassiveGraph::load_from_workspace(&paths).expect("load graph");
-        assert_eq!(graph.node_count(), 5_443);
-        assert_eq!(graph.edge_count(), 5_701);
+        assert_eq!(graph.node_count(), 5_459);
+        assert_eq!(graph.edge_count(), 5_720);
 
         for node in graph.nodes() {
             let nid = node.skill_id;
@@ -996,10 +947,11 @@ mod tests {
             .skill_id;
         let in_large = graph.nodes_in_socket_radius(socket_id, 3);
         assert!(!in_large.is_empty());
-        let (sx, sy) = graph.pob_position(socket_id).expect("socket pos");
+        let position = |id| graph.node(id).and_then(|n| n.x.zip(n.y)).expect("position");
+        let (sx, sy) = position(socket_id);
         let r_sq = 1500.0_f64 * 1500.0_f64;
         for &cand in &in_large {
-            let (cx, cy) = graph.pob_position(cand).expect("cand pos");
+            let (cx, cy) = position(cand);
             let d2 = (cx - sx) * (cx - sx) + (cy - sy) * (cy - sy);
             assert!(d2 <= r_sq);
         }

@@ -78,18 +78,10 @@ pub(crate) mod raw_tree {
     #[derive(Debug, Deserialize)]
     pub(crate) struct RawSkilltreeExport {
         pub(crate) classes: Vec<RawSkilltreeClass>,
-        #[serde(default)]
-        pub(crate) groups: HashMap<u32, RawSkilltreeGroup>,
         #[serde(deserialize_with = "deserialize_real_nodes")]
         pub(crate) nodes: Vec<(u32, RawPassiveNode)>,
         #[serde(default, rename = "skillOverrides")]
         pub(crate) skill_overrides: HashMap<u32, RawSkillOverride>,
-    }
-
-    #[derive(Debug, Deserialize)]
-    pub(crate) struct RawSkilltreeGroup {
-        pub(crate) x: f64,
-        pub(crate) y: f64,
     }
 
     #[derive(Debug, Default, Deserialize)]
@@ -157,12 +149,6 @@ pub(crate) mod raw_tree {
         pub(crate) in_edges: Vec<u32>,
         #[serde(rename = "out", deserialize_with = "flex_u32_vec")]
         pub(crate) out_edges: Vec<u32>,
-        #[serde(deserialize_with = "flex_u32")]
-        pub(crate) group: Option<u32>,
-        #[serde(deserialize_with = "flex_u32")]
-        pub(crate) orbit: Option<u32>,
-        #[serde(deserialize_with = "flex_u32")]
-        pub(crate) orbit_index: Option<u32>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -302,10 +288,6 @@ pub(crate) mod raw_tree {
         deserializer.deserialize_map(NodesVisitor)
     }
 
-    pub(crate) const POB_ORBIT_RADII: [f64; 10] = [
-        0.0, 82.0, 162.0, 335.0, 493.0, 662.0, 846.0, 251.0, 1080.0, 1322.0,
-    ];
-
     pub(crate) const POB_JEWEL_DISTANCE_MULTIPLIER: f64 = 0.84;
 
     pub(crate) const POB_JEWEL_RADII: [(f64, f64); 16] = [
@@ -334,30 +316,6 @@ pub(crate) mod raw_tree {
         "voices_jewel_slot4",
         "voices_jewel_slot5",
     ];
-
-    pub(crate) fn calc_orbit_angles(nodes_in_orbit: u32) -> Vec<f64> {
-        match nodes_in_orbit {
-            16 => [
-                0.0_f64, 30.0, 45.0, 60.0, 90.0, 120.0, 135.0, 150.0, 180.0, 210.0, 225.0, 240.0,
-                270.0, 300.0, 315.0, 330.0,
-            ]
-            .into_iter()
-            .map(f64::to_radians)
-            .collect(),
-            40 => [
-                0.0_f64, 10.0, 20.0, 30.0, 40.0, 45.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0,
-                120.0, 130.0, 135.0, 140.0, 150.0, 160.0, 170.0, 180.0, 190.0, 200.0, 210.0, 220.0,
-                225.0, 230.0, 240.0, 250.0, 260.0, 270.0, 280.0, 290.0, 300.0, 310.0, 315.0, 320.0,
-                330.0, 340.0, 350.0,
-            ]
-            .into_iter()
-            .map(f64::to_radians)
-            .collect(),
-            n => (0..=n)
-                .map(|i| (360.0 * f64::from(i) / f64::from(n)).to_radians())
-                .collect(),
-        }
-    }
 
     pub(crate) fn has_additional_weapon_set_stat(clean_stats: &[String]) -> bool {
         clean_stats.iter().any(|entry| {

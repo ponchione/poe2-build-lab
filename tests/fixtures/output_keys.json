@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "upstream": {"pob2_rev": "18719539359dcfdc7a8121d88dbc6c2ca60ad816", "skilltree_rev": "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18", "luajit_rev": "2460b3ff93a1c955de3d62cfc825de7d68dc272e", "luautf8_rev": "1bb70d45208d4033dcc75efee968be70534dd3ab"},
-  "pob2_version": "0.26.0",
+  "upstream": {"pob2_rev": "cce19dded62c037ef570ebbcb7080dc18adb83cb", "skilltree_rev": "1a72b08b75823aae3110523a81f164a99511e7e7", "luajit_rev": "2460b3ff93a1c955de3d62cfc825de7d68dc272e", "luautf8_rev": "1bb70d45208d4033dcc75efee968be70534dd3ab"},
+  "pob2_version": "0.28.1",
   "tree_version": "1_0",
-  "total_keys": 975,
+  "total_keys": 976,
   "keys": {
     "AbsorptionCharges": {"value_type": "number"},
     "AbsorptionChargesMax": {"value_type": "number"},
@@ -487,6 +487,7 @@
     "KnockbackChanceOnCrit": {"value_type": "number"},
     "KnockbackChanceOnHit": {"value_type": "number"},
     "Life": {"value_type": "number"},
+    "LifeBeforeChaosInoculation": {"value_type": "number"},
     "LifeCancellableReservation": {"value_type": "number"},
     "LifeCost": {"value_type": "number"},
     "LifeDegen": {"value_type": "number"},

@@ -109,11 +109,11 @@ fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
     let graph = common::shared_graph();
     let stats = graph.stats();
 
-    assert_eq!(graph.node_count(), 5_443, "exact 5,443 real passive nodes");
+    assert_eq!(graph.node_count(), 5_459, "exact 5,459 real passive nodes");
     assert_eq!(
         graph.edge_count(),
-        5_701,
-        "exact 5,701 cleaned symmetric edges"
+        5_720,
+        "exact 5,720 cleaned symmetric edges"
     );
     assert_eq!(
         stats.playable_classes, 10,
@@ -123,10 +123,10 @@ fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
         stats.named_ascendancies, 27,
         "27 named ascendancies (including Witch3b)"
     );
-    assert_eq!(stats.notables, 1_326);
+    assert_eq!(stats.notables, 1_328);
     assert_eq!(stats.keystones, 38);
     assert_eq!(stats.jewel_sockets, 67);
-    assert_eq!(stats.masteries, 434);
+    assert_eq!(stats.masteries, 436);
     assert_eq!(stats.generic_attributes, 305);
     assert_eq!(stats.blighted, 23);
     assert_eq!(stats.free_nodes, 29);
@@ -216,8 +216,8 @@ print(dkjson.encode({ nodes = nodes, edges = edges, only_image_count = only_imag
 
     let pob_nodes: BTreeSet<u32> = pob.nodes.into_iter().collect();
     let rust_nodes: BTreeSet<u32> = graph.nodes().iter().map(|n| n.skill_id).collect();
-    assert_eq!(pob_nodes.len(), 5_443);
-    assert_eq!(pob.only_image_count, 434);
+    assert_eq!(pob_nodes.len(), 5_459);
+    assert_eq!(pob.only_image_count, 436);
     assert_eq!(
         rust_nodes, pob_nodes,
         "PassiveGraph node IDs must match PoB2 spec.nodes 1:1"
@@ -225,7 +225,7 @@ print(dkjson.encode({ nodes = nodes, edges = edges, only_image_count = only_imag
 
     let pob_edges: BTreeSet<(u32, u32)> = pob.edges.into_iter().map(|[a, b]| (a, b)).collect();
     let rust_edges: BTreeSet<(u32, u32)> = graph.edges().iter().copied().collect();
-    assert_eq!(pob_edges.len(), 5_701);
+    assert_eq!(pob_edges.len(), 5_720);
     assert_eq!(
         rust_edges, pob_edges,
         "PassiveGraph undirected edges must match PoB2 spec.nodes[*].linked 1:1"

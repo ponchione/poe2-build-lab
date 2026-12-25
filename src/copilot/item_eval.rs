@@ -8,6 +8,7 @@ use crate::buildspec::{BuildSpec, InputFormat, is_live_spec_path};
 use crate::character::live_gear::{is_slot_occupied, parse_jewel_slot_node_id};
 use crate::character::snapshot::boot_supervisor_with;
 use crate::config::WorkspacePaths;
+use crate::db::is_shield_type;
 use crate::eval::UpstreamPins;
 use crate::guardrails::types::parse_charm_slot_index;
 use crate::guardrails::{
@@ -899,7 +900,7 @@ fn weapon_slot_warning(valid_info: &ValidSlotsResult, slot_name: &str, ws: u8) -
         && !(valid_info.flag_state.giants_blood
             && matches!(
                 item_type,
-                "Two Handed Axe" | "Two Handed Mace" | "Two Handed Sword"
+                "Two Hand Axe" | "Two Hand Mace" | "Two Hand Sword"
             ))
         && !(valid_info.flag_state.lord_of_the_wilds && item_type == "Talisman");
     if !is_sceptre && eff_two_handed {
@@ -914,7 +915,7 @@ fn weapon_slot_warning(valid_info: &ValidSlotsResult, slot_name: &str, ws: u8) -
     } else {
         w2_info.base_name.as_str()
     };
-    let caster_off_hand = matches!(w2_type, "Focus" | "Shield" | "Sceptre");
+    let caster_off_hand = matches!(w2_type, "Focus" | "Sceptre") || is_shield_type(w2_type);
 
     if is_sceptre {
         caster_off_hand.then(|| format!(

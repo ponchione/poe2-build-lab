@@ -86,7 +86,6 @@ struct DbRuneJson {
 struct DbBaseJson {
     #[serde(rename = "type")]
     item_type: String,
-    sub_type: Option<String>,
     tags: Vec<String>,
     weapon: Option<JsonValue>,
     armour: Option<JsonValue>,
@@ -176,7 +175,6 @@ pub(super) fn resolve_item_augment_info(db: &IndexDb, item_raw: &str) -> Option<
     let b: DbBaseJson = serde_json::from_str(&raw_json).ok()?;
 
     let item_type = b.item_type.trim().to_ascii_lowercase();
-    let sub_type = b.sub_type.as_deref().map(|s| s.trim().to_ascii_lowercase());
     let has_caster_tag = b.tags.iter().any(|t| {
         t.eq_ignore_ascii_case("wand")
             || t.eq_ignore_ascii_case("staff")
@@ -193,20 +191,6 @@ pub(super) fn resolve_item_augment_info(db: &IndexDb, item_raw: &str) -> Option<
         None
     };
 
-    let specific_type = if sub_type.as_deref() == Some("warstaff") {
-        "quarterstaff".to_string()
-    } else if item_type == "shield" {
-        match sub_type.as_deref() {
-            Some("armour") => "tower shield".to_string(),
-            Some("evasion") => "buckler".to_string(),
-            Some("armour/evasion") => "targe".to_string(),
-            Some("armour/energy shield") => "crest shield".to_string(),
-            _ => item_type,
-        }
-    } else {
-        item_type
-    };
-
     let override_type = item_raw.lines().find_map(|line| {
         let lower = line.trim().to_ascii_lowercase();
         let rest =
@@ -215,7 +199,7 @@ pub(super) fn resolve_item_augment_info(db: &IndexDb, item_raw: &str) -> Option<
     });
     let (broad_type, specific_type) = match override_type {
         Some(gained) => (Some("armour"), gained),
-        None => (broad_type, specific_type),
+        None => (broad_type, item_type),
     };
 
     Some(BaseAugmentInfo {
