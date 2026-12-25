@@ -28,7 +28,13 @@ pub fn solve_tree_with_supervisor(
     base_spec: &BuildSpec,
     opts: &SolveTreeOptions,
 ) -> Result<SolveTreeReport> {
-    let cfg = TreeStagesConfig::from_solve_options(opts);
+    let cfg = TreeStagesConfig {
+        search: &opts.search,
+        run_greedy_and_beyond: !opts.backbone_only,
+        run_attributes: !opts.skip_attributes,
+        run_weapon_set_split: opts.run_weapon_set_split,
+        record_optimize_notes: false,
+    };
     let mut completed = match run_tree_pipeline_stages(sup, res, base_spec, &cfg)? {
         TreeStagesOutcome::Aborted(aborted) => {
             let aborted = *aborted;
@@ -40,7 +46,7 @@ pub fn solve_tree_with_supervisor(
                 input_format,
                 profile: aborted.header.effective_profile_name,
                 milestone: aborted.header.effective_milestone,
-                seed: opts.seed,
+                seed: opts.search.seed,
                 upstream: aborted.header.upstream,
                 worker: aborted.header.worker_hello,
                 preflight_pass1: Some(aborted.header.preflight_pass1),
@@ -68,7 +74,7 @@ pub fn solve_tree_with_supervisor(
         res.graph,
         &completed.spec,
         &milestone_ctx,
-        opts.strict_ws_pool,
+        opts.search.strict_ws_pool,
     );
     if !tree_legality.legal {
         let codes: Vec<&str> = tree_legality
@@ -95,7 +101,7 @@ pub fn solve_tree_with_supervisor(
         graph: res.graph,
         run,
         base_spec,
-        extra_required: &opts.extra_required,
+        extra_required: &opts.search.extra_required,
         ascendancy: &completed.ascendancy,
         backbone: &completed.backbone,
         greedy_fill: completed.greedy_fill.as_ref(),
@@ -103,12 +109,12 @@ pub fn solve_tree_with_supervisor(
         attr_prune: completed.attr_prune.as_ref(),
         weapon_set_split: completed.weapon_set_split.as_ref(),
         final_spec: &completed.spec,
-        strict_ws_pool: opts.strict_ws_pool,
+        strict_ws_pool: opts.search.strict_ws_pool,
     });
     let written_spec_path = write_optional_outputs(
         &completed.spec,
         Some(&provenance),
-        opts.out_spec_path.as_deref(),
+        opts.search.out_spec_path.as_deref(),
     )?;
     let mut timings = completed.header.timings;
     timings.total_ms = completed.header.total_started.elapsed().as_millis() as u64;
@@ -121,7 +127,7 @@ pub fn solve_tree_with_supervisor(
         input_format,
         profile: completed.header.effective_profile_name,
         milestone: completed.header.effective_milestone,
-        seed: opts.seed,
+        seed: opts.search.seed,
         upstream: completed.header.upstream,
         worker: completed.header.worker_hello,
         preflight_pass1: Some(completed.header.preflight_pass1),
@@ -148,12 +154,12 @@ pub fn run_solve_tree(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<SolveTreeReport> {
-    validate_exploration_noise(opts.exploration_noise)?;
+    validate_exploration_noise(opts.search.exploration_noise)?;
     with_booted_supervisor(
         paths,
         boot_timeout,
         request_timeout,
-        || OptimizerWorkspace::load(paths, input, opts.milestone.as_deref()),
+        || OptimizerWorkspace::load(paths, input, opts.search.milestone.as_deref()),
         |sup, ws| {
             solve_tree_with_supervisor(
                 sup,

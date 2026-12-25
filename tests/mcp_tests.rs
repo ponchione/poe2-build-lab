@@ -959,12 +959,6 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
         mcp_audit, cli_audit_default,
         "MCP `audit` (default strict_ws_pool=false) must match CLI default `--json`"
     );
-    let cli_audit_no_strict =
-        run_cli_json(&["audit", &shadow_fixture, "--no-strict-ws-pool"], true);
-    assert_eq!(
-        mcp_audit, cli_audit_no_strict,
-        "MCP `audit` (default strict_ws_pool=false) must match CLI `--no-strict-ws-pool --json`"
-    );
 
     let mcp_audit_strict = client.call_tool_json(
         "audit",

@@ -23,8 +23,8 @@ use crate::export::{ExportOptions, StagingMode, run_export_with_resources};
 use crate::optimizer::{
     AnointMetric, AnointOptions, AscendancyMode, OptimizeHeadlineReport, OptimizeOptions,
     OptimizeReport, SensitivityServiceReport, SolveTreeHeadlineReport, SolveTreeOptions,
-    SolveTreeReport, SupportsServiceReport, node_report, optimize_spec_with_supervisor,
-    solve_tree_with_supervisor,
+    SolveTreeReport, SupportsServiceReport, TreeSearchOptions, node_report,
+    optimize_spec_with_supervisor, solve_tree_with_supervisor,
 };
 use crate::pob::headline::{Detailed, ReportDetail};
 use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, run_radar};
@@ -150,6 +150,33 @@ macro_rules! define_solver_args {
                 validate_enum_opt(self.benchmark_jewel.as_deref(), "benchmark_jewel", JEWELS)?;
                 validate_exploration_noise(self.exploration_noise)?;
                 validate_positive_opt(self.request_timeout_secs, "request_timeout_secs")
+            }
+
+            fn search(
+                &mut self,
+                profile: Option<String>,
+                milestone: Option<String>,
+            ) -> TreeSearchOptions {
+                TreeSearchOptions {
+                    profile: self.profile.take().or(profile),
+                    milestone,
+                    seed: self.seed,
+                    exploration_noise: self.exploration_noise,
+                    extra_required: std::mem::take(&mut self.extra_required),
+                    blocked_nodes: self.blocked_nodes.drain(..).collect(),
+                    ascendancy_mode: AscendancyMode::from_enumerate_flag(self.enumerate_ascendancy),
+                    include_unverified_ascendancy: self.include_unverified_ascendancy,
+                    max_bundle_cost: self.max_bundle_cost,
+                    max_candidates_per_step: self.max_candidates,
+                    max_main_points: self.max_main_points,
+                    allow_keystones: self.allow_keystones,
+                    fill_remaining_small_nodes: self.fill_remaining_small_nodes,
+                    benchmark_jewel: self.benchmark_jewel.take(),
+                    weapon_set_split_options: WeaponSetSplitOptions::default(),
+                    strict_ws_pool: self.strict_ws_pool,
+                    allow_unverified: self.allow_unverified,
+                    out_spec_path: self.out.take(),
+                }
             }
         }
     };
@@ -1023,32 +1050,15 @@ fn execute_item_eval(
 fn execute_solve_tree(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
-    a: SolveTreeToolArgs,
+    mut a: SolveTreeToolArgs,
 ) -> Result<Detailed<SolveTreeReport, SolveTreeHeadlineReport>> {
-    let ms = a.milestone.or(target.default_milestone);
+    let ms = a.milestone.take().or(target.default_milestone);
     let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
     let opts = SolveTreeOptions {
-        profile: a.profile.or(target.default_profile),
-        milestone: ms,
-        seed: a.seed,
-        exploration_noise: a.exploration_noise,
-        extra_required: a.extra_required,
-        blocked_nodes: a.blocked_nodes.into_iter().collect(),
-        ascendancy_mode: AscendancyMode::from_enumerate_flag(a.enumerate_ascendancy),
-        include_unverified_ascendancy: a.include_unverified_ascendancy,
+        search: a.search(target.default_profile, ms),
         backbone_only: a.backbone_only,
-        max_bundle_cost: a.max_bundle_cost,
-        max_candidates_per_step: a.max_candidates,
-        max_main_points: a.max_main_points,
-        allow_keystones: a.allow_keystones,
-        fill_remaining_small_nodes: a.fill_remaining_small_nodes,
-        benchmark_jewel: a.benchmark_jewel,
         skip_attributes: a.skip_attributes,
         run_weapon_set_split: a.weapon_set_split,
-        weapon_set_split_options: WeaponSetSplitOptions::default(),
-        strict_ws_pool: a.strict_ws_pool,
-        allow_unverified: a.allow_unverified,
-        out_spec_path: a.out,
     };
     ctx.with_audit_resources(a.request_timeout_secs, |sup, res, _| {
         let graph = res.graph;
@@ -1060,32 +1070,16 @@ fn execute_solve_tree(
 fn execute_optimize(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
-    a: OptimizeToolArgs,
+    mut a: OptimizeToolArgs,
 ) -> Result<Detailed<OptimizeReport, OptimizeHeadlineReport>> {
-    let ms = a.milestone.or(target.default_milestone);
+    let ms = a.milestone.take().or(target.default_milestone);
     let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
+    let mut search = a.search(target.default_profile, ms);
+    search.weapon_set_split_options.max_rounds = a.ws_max_rounds;
+    search.weapon_set_split_options.max_branch_size = a.ws_max_branch_size;
     let opts = OptimizeOptions {
-        profile: a.profile.or(target.default_profile),
-        milestone: ms,
-        seed: a.seed,
-        exploration_noise: a.exploration_noise,
-        extra_required: a.extra_required,
-        blocked_nodes: a.blocked_nodes.into_iter().collect(),
-        ascendancy_mode: AscendancyMode::from_enumerate_flag(a.enumerate_ascendancy),
-        include_unverified_ascendancy: a.include_unverified_ascendancy,
-        max_bundle_cost: a.max_bundle_cost,
-        max_candidates_per_step: a.max_candidates,
-        max_main_points: a.max_main_points,
-        allow_keystones: a.allow_keystones,
-        fill_remaining_small_nodes: a.fill_remaining_small_nodes,
-        benchmark_jewel: a.benchmark_jewel,
+        search,
         skip_weapon_set_split: a.skip_weapon_set_split,
-        weapon_set_split_options: WeaponSetSplitOptions {
-            max_rounds: a.ws_max_rounds,
-            max_branch_size: a.ws_max_branch_size,
-            strict_ws_pool: a.strict_ws_pool,
-            ..Default::default()
-        },
         skip_anoint: a.skip_anoint,
         anoint_options: AnointOptions {
             metric: a.anoint_metric,
@@ -1094,9 +1088,6 @@ fn execute_optimize(
             ..Default::default()
         },
         apply_top_anoint: a.apply_anoint,
-        strict_ws_pool: a.strict_ws_pool,
-        allow_unverified: a.allow_unverified,
-        out_spec_path: a.out,
     };
     ctx.with_audit_resources(a.request_timeout_secs, |sup, res, _| {
         let graph = res.graph;

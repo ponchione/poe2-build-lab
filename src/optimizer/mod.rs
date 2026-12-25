@@ -91,7 +91,7 @@ pub use tree_headline::{OptimizeHeadlineReport, SolveTreeHeadlineReport};
 pub use types::{
     AscendancyMode, AscendancyStageOptions, OptimizeOptions, OptimizeReport,
     SensitivityServiceReport, ServiceInput, SolveTreeOptions, SolveTreeReport, StageEvalEnv,
-    SupportsServiceReport,
+    SupportsServiceReport, TreeSearchOptions,
 };
 pub use what_if::{
     WhatIfOptions, WhatIfReport, WhatIfRow, run_what_if_service, what_if_with_supervisor,

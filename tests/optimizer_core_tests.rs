@@ -13,9 +13,10 @@ use poe2lab::optimizer::greedy::{ObjectiveOutputs, evaluate_outputs_objective};
 use poe2lab::optimizer::{
     AscendancyMode, AttrPruneCandidate, AttrPruneConfig, AttrPruneScreen, AttrPruneVerdict,
     AttributeSolverConfig, CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics,
-    SolveTreeOptions, StageEvalEnv, boss_scoring_spec, enumerate_candidate_bundles, greedy_fill,
-    measure_clear_primary_none_dps, prune_attribute_only_picks, score_candidate_bundles,
-    solve_attributes, solve_attributes_joint, solve_tree_with_supervisor,
+    SolveTreeOptions, StageEvalEnv, TreeSearchOptions, boss_scoring_spec,
+    enumerate_candidate_bundles, greedy_fill, measure_clear_primary_none_dps,
+    prune_attribute_only_picks, score_candidate_bundles, solve_attributes, solve_attributes_joint,
+    solve_tree_with_supervisor,
 };
 use poe2lab::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, EvalOutput, OutputScalar};
 use poe2lab::tree::{
@@ -2447,11 +2448,14 @@ Implicits: 0
     let mut sup = common::lock_supervisor();
 
     let solve_opts = SolveTreeOptions {
-        profile: Some("balanced".to_string()),
-        milestone: Some("act6".to_string()),
-        extra_required: vec![58397],
-        ascendancy_mode: AscendancyMode::FromSpec,
-        max_candidates_per_step: Some(45),
+        search: TreeSearchOptions {
+            profile: Some("balanced".to_string()),
+            milestone: Some("act6".to_string()),
+            extra_required: vec![58397],
+            ascendancy_mode: AscendancyMode::FromSpec,
+            max_candidates_per_step: Some(45),
+            ..Default::default()
+        },
         run_weapon_set_split: false,
         ..Default::default()
     };

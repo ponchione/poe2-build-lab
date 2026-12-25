@@ -34,7 +34,7 @@ pub fn run_check_tree(
         &graph,
         &target.input,
         milestone.as_deref(),
-        args.strict_ws.enabled(),
+        args.strict_ws.strict_ws_pool,
     )?;
     emit_status(
         &cli_report,

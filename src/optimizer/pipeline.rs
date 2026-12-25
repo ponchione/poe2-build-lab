@@ -36,19 +36,25 @@ pub fn optimize_spec_with_supervisor(
     opts: &OptimizeOptions,
 ) -> Result<OptimizeReport> {
     let effective_milestone = resolve_milestone_name(
-        opts.milestone.as_deref(),
+        opts.search.milestone.as_deref(),
         base_spec,
         &res.milestones.default_milestone,
     );
     let effective_profile_name = resolve_profile_name(
-        opts.profile.as_deref(),
+        opts.search.profile.as_deref(),
         base_spec,
         &res.guardrails.default_profile,
     );
     let guardrail_profile = res.guardrails.get(effective_profile_name)?;
     let floors = guardrail_profile.survivability_for_milestone(effective_milestone)?;
 
-    let cfg = TreeStagesConfig::from_optimize_options(opts);
+    let cfg = TreeStagesConfig {
+        search: &opts.search,
+        run_greedy_and_beyond: true,
+        run_attributes: true,
+        run_weapon_set_split: !opts.skip_weapon_set_split,
+        record_optimize_notes: true,
+    };
     let completed = match run_tree_pipeline_stages(sup, res, base_spec, &cfg)? {
         TreeStagesOutcome::Aborted(aborted) => {
             let aborted = *aborted;
@@ -62,7 +68,7 @@ pub fn optimize_spec_with_supervisor(
                 input_format,
                 profile: aborted.header.effective_profile_name,
                 milestone: aborted.header.effective_milestone,
-                seed: opts.seed,
+                seed: opts.search.seed,
                 upstream: aborted.header.upstream,
                 worker: aborted.header.worker_hello,
                 preflight_pass1: Some(aborted.header.preflight_pass1),
@@ -154,7 +160,7 @@ pub fn optimize_spec_with_supervisor(
         input_format,
         profile: &completed.header.effective_profile_name,
         target_milestone: &completed.header.effective_milestone,
-        strict_ws_pool: opts.strict_ws_pool,
+        strict_ws_pool: opts.search.strict_ws_pool,
         upstream: &completed.header.upstream,
     };
     let final_audit_params = FinalAuditParams {
@@ -235,7 +241,7 @@ pub fn optimize_spec_with_supervisor(
         graph: res.graph,
         run,
         base_spec,
-        extra_required: &opts.extra_required,
+        extra_required: &opts.search.extra_required,
         ascendancy: &completed.ascendancy,
         backbone: &completed.backbone,
         greedy_fill: Some(&fill),
@@ -243,13 +249,13 @@ pub fn optimize_spec_with_supervisor(
         attr_prune: completed.attr_prune.as_ref(),
         weapon_set_split: completed.weapon_set_split.as_ref(),
         final_spec: &current_spec,
-        strict_ws_pool: opts.strict_ws_pool,
+        strict_ws_pool: opts.search.strict_ws_pool,
     });
 
     let written_spec_path = write_optional_outputs(
         &current_spec,
         Some(&provenance),
-        opts.out_spec_path.as_deref(),
+        opts.search.out_spec_path.as_deref(),
     )?;
     timings.total_ms = completed.header.total_started.elapsed().as_millis() as u64;
 
@@ -263,7 +269,7 @@ pub fn optimize_spec_with_supervisor(
         input_format,
         profile: completed.header.effective_profile_name,
         milestone: completed.header.effective_milestone,
-        seed: opts.seed,
+        seed: opts.search.seed,
         upstream: completed.header.upstream,
         worker: completed.header.worker_hello,
         preflight_pass1: Some(completed.header.preflight_pass1),
@@ -297,12 +303,12 @@ pub fn run_optimize(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<OptimizeReport> {
-    validate_exploration_noise(opts.exploration_noise)?;
+    validate_exploration_noise(opts.search.exploration_noise)?;
     with_booted_supervisor(
         paths,
         boot_timeout,
         request_timeout,
-        || OptimizerWorkspace::load(paths, input, opts.milestone.as_deref()),
+        || OptimizerWorkspace::load(paths, input, opts.search.milestone.as_deref()),
         |sup, ws| {
             optimize_spec_with_supervisor(
                 sup,

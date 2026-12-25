@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -11,9 +10,9 @@ use crate::guardrails::{
 };
 use crate::pob::{HelloFrame, PobSupervisor};
 use crate::tree::{
-    SteinerBackbone, SteinerOptions, TreeValidationReport, WeaponSetSplitOptions,
-    WeaponSetSplitReport, WeaponSetSplitResources, optimize_weapon_set_split,
-    solve_steiner_backbone, validate_tree_inferred,
+    SteinerBackbone, SteinerOptions, TreeValidationReport, WeaponSetSplitReport,
+    WeaponSetSplitResources, optimize_weapon_set_split, solve_steiner_backbone,
+    validate_tree_inferred,
 };
 
 use super::ascendancy::resolve_ascendancy_stage;
@@ -30,86 +29,16 @@ use super::helpers::{
     validate_exploration_noise,
 };
 use super::types::{
-    AscendancyMode, AscendancyStageOptions, AscendancyStageReport, OptimizeOptions,
-    PipelineTimingsMs, SolveTreeOptions, StageEvalEnv,
+    AscendancyMode, AscendancyStageOptions, AscendancyStageReport, PipelineTimingsMs, StageEvalEnv,
+    TreeSearchOptions,
 };
 
 pub(super) struct TreeStagesConfig<'a> {
-    pub(super) profile: Option<&'a str>,
-    pub(super) milestone: Option<&'a str>,
-    pub(super) seed: u64,
-    pub(super) exploration_noise: f64,
-    pub(super) extra_required: &'a [u32],
-    pub(super) blocked_nodes: &'a BTreeSet<u32>,
-    pub(super) ascendancy_mode: AscendancyMode,
-    pub(super) include_unverified_ascendancy: bool,
-    pub(super) max_bundle_cost: u32,
-    pub(super) max_candidates_per_step: Option<usize>,
-    pub(super) max_main_points: Option<u32>,
-    pub(super) allow_keystones: bool,
-    pub(super) fill_remaining_small_nodes: bool,
-    pub(super) benchmark_jewel: Option<&'a str>,
-    pub(super) strict_ws_pool: bool,
-    pub(super) allow_unverified: bool,
+    pub(super) search: &'a TreeSearchOptions,
     pub(super) run_greedy_and_beyond: bool,
     pub(super) run_attributes: bool,
     pub(super) run_weapon_set_split: bool,
-    pub(super) weapon_set_split_options: &'a WeaponSetSplitOptions,
     pub(super) record_optimize_notes: bool,
-}
-
-impl<'a> TreeStagesConfig<'a> {
-    pub(super) fn from_solve_options(opts: &'a SolveTreeOptions) -> Self {
-        Self {
-            profile: opts.profile.as_deref(),
-            milestone: opts.milestone.as_deref(),
-            seed: opts.seed,
-            exploration_noise: opts.exploration_noise,
-            extra_required: &opts.extra_required,
-            blocked_nodes: &opts.blocked_nodes,
-            ascendancy_mode: opts.ascendancy_mode,
-            include_unverified_ascendancy: opts.include_unverified_ascendancy,
-            max_bundle_cost: opts.max_bundle_cost,
-            max_candidates_per_step: opts.max_candidates_per_step,
-            max_main_points: opts.max_main_points,
-            allow_keystones: opts.allow_keystones,
-            fill_remaining_small_nodes: opts.fill_remaining_small_nodes,
-            benchmark_jewel: opts.benchmark_jewel.as_deref(),
-            strict_ws_pool: opts.strict_ws_pool,
-            allow_unverified: opts.allow_unverified,
-            run_greedy_and_beyond: !opts.backbone_only,
-            run_attributes: !opts.skip_attributes,
-            run_weapon_set_split: opts.run_weapon_set_split,
-            weapon_set_split_options: &opts.weapon_set_split_options,
-            record_optimize_notes: false,
-        }
-    }
-
-    pub(super) fn from_optimize_options(opts: &'a OptimizeOptions) -> Self {
-        Self {
-            profile: opts.profile.as_deref(),
-            milestone: opts.milestone.as_deref(),
-            seed: opts.seed,
-            exploration_noise: opts.exploration_noise,
-            extra_required: &opts.extra_required,
-            blocked_nodes: &opts.blocked_nodes,
-            ascendancy_mode: opts.ascendancy_mode,
-            include_unverified_ascendancy: opts.include_unverified_ascendancy,
-            max_bundle_cost: opts.max_bundle_cost,
-            max_candidates_per_step: opts.max_candidates_per_step,
-            max_main_points: opts.max_main_points,
-            allow_keystones: opts.allow_keystones,
-            fill_remaining_small_nodes: opts.fill_remaining_small_nodes,
-            benchmark_jewel: opts.benchmark_jewel.as_deref(),
-            strict_ws_pool: opts.strict_ws_pool,
-            allow_unverified: opts.allow_unverified,
-            run_greedy_and_beyond: true,
-            run_attributes: true,
-            run_weapon_set_split: !opts.skip_weapon_set_split,
-            weapon_set_split_options: &opts.weapon_set_split_options,
-            record_optimize_notes: true,
-        }
-    }
 }
 
 pub(super) struct TreeStagesHeader {
@@ -154,7 +83,7 @@ pub(super) fn run_tree_pipeline_stages(
     base_spec: &BuildSpec,
     cfg: &TreeStagesConfig<'_>,
 ) -> Result<TreeStagesOutcome> {
-    validate_exploration_noise(cfg.exploration_noise)?;
+    validate_exploration_noise(cfg.search.exploration_noise)?;
     let total_started = Instant::now();
     let mut timings = PipelineTimingsMs::default();
     if let Some(b) = sup.boot_info() {
@@ -167,17 +96,23 @@ pub(super) fn run_tree_pipeline_stages(
 
     res.milestones.verify_against_db(res.db)?;
 
-    let effective_milestone =
-        resolve_milestone_name(cfg.milestone, base_spec, &res.milestones.default_milestone);
+    let effective_milestone = resolve_milestone_name(
+        cfg.search.milestone.as_deref(),
+        base_spec,
+        &res.milestones.default_milestone,
+    );
     let milestone_profile = res.milestones.get(effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
 
-    let effective_profile_name =
-        resolve_profile_name(cfg.profile, base_spec, &res.guardrails.default_profile);
+    let effective_profile_name = resolve_profile_name(
+        cfg.search.profile.as_deref(),
+        base_spec,
+        &res.guardrails.default_profile,
+    );
     let guardrail_profile = res.guardrails.get(effective_profile_name)?;
 
     let mut working_spec = base_spec.clone();
-    merge_extra_required(&mut working_spec, cfg.extra_required);
+    merge_extra_required(&mut working_spec, &cfg.search.extra_required);
     let kept_attribute_nodes = kept_required_attribute_nodes(res.graph, &working_spec);
     let mut notes: Vec<String> = Vec::new();
     if apply_default_ranged_enemy_distance(&mut working_spec, res.db)? && cfg.record_optimize_notes
@@ -193,9 +128,9 @@ pub(super) fn run_tree_pipeline_stages(
         res.graph,
         &working_spec,
         &milestone_ctx,
-        cfg.ascendancy_mode,
-        cfg.blocked_nodes,
-        cfg.strict_ws_pool,
+        cfg.search.ascendancy_mode,
+        &cfg.search.blocked_nodes,
+        cfg.search.strict_ws_pool,
     )
     .context("Stage 0 preflight backbone preparation failed")?;
     let preflight_pass1 =
@@ -213,12 +148,12 @@ pub(super) fn run_tree_pipeline_stages(
         notes,
     };
 
-    if cfg.run_greedy_and_beyond && engine_unverified && !cfg.allow_unverified {
+    if cfg.run_greedy_and_beyond && engine_unverified && !cfg.search.allow_unverified {
         let (_, tree_legality) = validate_tree_inferred(
             res.graph,
             &preflight_spec,
             &milestone_ctx,
-            cfg.strict_ws_pool,
+            cfg.search.strict_ws_pool,
         );
         header.timings.total_ms = total_started.elapsed().as_millis() as u64;
         let aborted_reason = format_unverified_abort_reason(&header.preflight_pass1);
@@ -229,7 +164,7 @@ pub(super) fn run_tree_pipeline_stages(
             tree_legality,
         })));
     }
-    if cfg.record_optimize_notes && engine_unverified && cfg.allow_unverified {
+    if cfg.record_optimize_notes && engine_unverified && cfg.search.allow_unverified {
         header.notes.push(
             "proceeding with --allow-unverified despite Pass 1 engine_unverified flag; results are exploratory and will fail final audit"
                 .to_string(),
@@ -244,10 +179,10 @@ pub(super) fn run_tree_pipeline_stages(
     };
 
     let asc_opts = AscendancyStageOptions {
-        mode: cfg.ascendancy_mode,
-        include_unverified_nodes: cfg.include_unverified_ascendancy,
-        blocked_nodes: cfg.blocked_nodes.clone(),
-        strict_ws_pool: cfg.strict_ws_pool,
+        mode: cfg.search.ascendancy_mode,
+        include_unverified_nodes: cfg.search.include_unverified_ascendancy,
+        blocked_nodes: cfg.search.blocked_nodes.clone(),
+        strict_ws_pool: cfg.search.strict_ws_pool,
         ..Default::default()
     };
     let ascendancy =
@@ -255,15 +190,15 @@ pub(super) fn run_tree_pipeline_stages(
     header.timings.ascendancy_ms = ascendancy.duration_ms;
 
     let t_steiner = Instant::now();
-    let backbone = if cfg.ascendancy_mode == AscendancyMode::FromSpec
+    let backbone = if cfg.search.ascendancy_mode == AscendancyMode::FromSpec
         && let Some(reused) = preflight_backbone
     {
         reused
     } else {
         let steiner_opts = SteinerOptions {
-            blocked_nodes: cfg.blocked_nodes.clone(),
+            blocked_nodes: cfg.search.blocked_nodes.clone(),
             preserve_existing_ascendancy: true,
-            strict_ws_pool: cfg.strict_ws_pool,
+            strict_ws_pool: cfg.search.strict_ws_pool,
             enforce_budget: true,
             ..Default::default()
         };
@@ -286,7 +221,7 @@ pub(super) fn run_tree_pipeline_stages(
     let mut ws_res = None;
 
     let attr_cfg = AttributeSolverConfig {
-        strict_ws_pool: cfg.strict_ws_pool,
+        strict_ws_pool: cfg.search.strict_ws_pool,
         kept_attribute_nodes,
         ..Default::default()
     };
@@ -304,16 +239,16 @@ pub(super) fn run_tree_pipeline_stages(
     if cfg.run_greedy_and_beyond {
         let t_greedy = Instant::now();
         let greedy_cfg = GreedyFillConfig {
-            seed: cfg.seed,
-            exploration_noise: cfg.exploration_noise,
-            max_bundle_cost: cfg.max_bundle_cost,
-            max_candidates_per_step: cfg.max_candidates_per_step,
-            max_main_points: cfg.max_main_points,
-            allow_keystones: cfg.allow_keystones,
-            fill_remaining_small_nodes: cfg.fill_remaining_small_nodes,
-            strict_ws_pool: cfg.strict_ws_pool,
-            benchmark_jewel: cfg.benchmark_jewel.map(ToString::to_string),
-            blocked_nodes: cfg.blocked_nodes.clone(),
+            seed: cfg.search.seed,
+            exploration_noise: cfg.search.exploration_noise,
+            max_bundle_cost: cfg.search.max_bundle_cost,
+            max_candidates_per_step: cfg.search.max_candidates_per_step,
+            max_main_points: cfg.search.max_main_points,
+            allow_keystones: cfg.search.allow_keystones,
+            fill_remaining_small_nodes: cfg.search.fill_remaining_small_nodes,
+            strict_ws_pool: cfg.search.strict_ws_pool,
+            benchmark_jewel: cfg.search.benchmark_jewel.clone(),
+            blocked_nodes: cfg.search.blocked_nodes.clone(),
         };
         let fill = greedy_fill(
             &stage_env,
@@ -363,10 +298,10 @@ pub(super) fn run_tree_pipeline_stages(
 
         if cfg.run_weapon_set_split {
             let t_ws = Instant::now();
-            let mut ws_opts = cfg.weapon_set_split_options.clone();
+            let mut ws_opts = cfg.search.weapon_set_split_options.clone();
             ws_opts.profile = Some(effective_profile_name.to_string());
             ws_opts.milestone = Some(effective_milestone.to_string());
-            ws_opts.strict_ws_pool = cfg.strict_ws_pool;
+            ws_opts.strict_ws_pool = cfg.search.strict_ws_pool;
             let ws_resources = WeaponSetSplitResources::from_audit(res);
             let split = optimize_weapon_set_split(sup, &ws_resources, &current_spec, &ws_opts)
                 .context("Stage 5 weapon-set split failed")?;
@@ -413,7 +348,7 @@ pub(super) fn run_tree_pipeline_stages(
         &mut current_spec,
         Some(&backbone),
         greedy_res.as_ref(),
-        cfg.strict_ws_pool,
+        cfg.search.strict_ws_pool,
     );
 
     Ok(TreeStagesOutcome::Completed(Box::new(

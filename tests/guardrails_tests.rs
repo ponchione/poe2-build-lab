@@ -2239,28 +2239,6 @@ fn audit_default_allows_quest_points_on_set0_and_strict_ws_pool_is_opt_in() {
     );
     assert!(json_def["pass1_coverage"].is_object());
 
-    let out_no_strict = poe2lab_cmd()
-        .args([
-            "audit",
-            spec_str,
-            "--milestone",
-            "act1",
-            "--no-strict-ws-pool",
-            "--json",
-        ])
-        .output()
-        .expect("run poe2lab audit --no-strict-ws-pool");
-    let json_no_strict: JsonValue =
-        serde_json::from_slice(&out_no_strict.stdout).expect("parse no-strict json");
-    assert_eq!(
-        json_no_strict["tree_legality"]["legal"],
-        JsonValue::Bool(true)
-    );
-    assert_eq!(
-        json_no_strict["tree_legality"]["budget"]["strict_ws_pool"],
-        JsonValue::Bool(false)
-    );
-
     let out_strict = poe2lab_cmd()
         .args([
             "audit",
@@ -2291,12 +2269,6 @@ fn audit_default_allows_quest_points_on_set0_and_strict_ws_pool_is_opt_in() {
             .iter()
             .any(|v| v["code"] == "STRICT_WS_POOL_OVERSPENT")
     );
-
-    let out_conflict = poe2lab_cmd()
-        .args(["audit", spec_str, "--strict-ws-pool", "--no-strict-ws-pool"])
-        .output()
-        .expect("run poe2lab audit conflicting strict flags");
-    assert!(!out_conflict.status.success());
 }
 
 #[test]

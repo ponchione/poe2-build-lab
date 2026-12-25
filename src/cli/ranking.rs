@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Args;
 
 use super::optimize::fmt_delta_pct;
-use super::{SpecTargetArgs, WorkerTimeoutArgs60, emit, short_rev};
+use super::{SpecTargetArgs, WorkerTimeoutArgs, emit, short_rev};
 use crate::config::WorkspacePaths;
 use crate::optimizer::{
     SensitivityOptions, SensitivityServiceReport, SensitivitySortBy, SupportRankMetric,
@@ -74,7 +74,7 @@ pub struct SupportsArgs {
     pub detail: ReportDetail,
 
     #[command(flatten)]
-    pub timeouts: WorkerTimeoutArgs60,
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 #[derive(Debug, Args)]
@@ -107,7 +107,7 @@ pub struct SensitivityArgs {
     pub detail: ReportDetail,
 
     #[command(flatten)]
-    pub timeouts: WorkerTimeoutArgs60,
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 pub fn run_supports_cli(

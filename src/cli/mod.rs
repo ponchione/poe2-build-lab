@@ -184,18 +184,8 @@ impl BuildTargetArgs {
 #[derive(Debug, Args)]
 pub struct StrictWsPoolArgs {
     /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
-    #[arg(long, conflicts_with = "no_strict_ws_pool")]
+    #[arg(long)]
     pub strict_ws_pool: bool,
-
-    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
-    #[arg(long, conflicts_with = "strict_ws_pool")]
-    pub no_strict_ws_pool: bool,
-}
-
-impl StrictWsPoolArgs {
-    pub(super) fn enabled(&self) -> bool {
-        self.strict_ws_pool && !self.no_strict_ws_pool
-    }
 }
 
 #[derive(Debug, Args)]
@@ -205,31 +195,11 @@ pub struct WorkerTimeoutArgs {
     pub boot_timeout_secs: u64,
 
     /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
-}
-
-impl WorkerTimeoutArgs {
-    pub(super) fn durations(&self) -> (Duration, Duration) {
-        (
-            Duration::from_secs(self.boot_timeout_secs),
-            Duration::from_secs(self.request_timeout_secs),
-        )
-    }
-}
-
-#[derive(Debug, Args)]
-pub struct WorkerTimeoutArgs60 {
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
     #[arg(long, default_value_t = 60)]
     pub request_timeout_secs: u64,
 }
 
-impl WorkerTimeoutArgs60 {
+impl WorkerTimeoutArgs {
     pub(super) fn durations(&self) -> (Duration, Duration) {
         (
             Duration::from_secs(self.boot_timeout_secs),

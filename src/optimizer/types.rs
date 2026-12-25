@@ -155,9 +155,9 @@ pub struct ObjectiveComparison {
     pub passed_full_audit: bool,
 }
 
-/// Options for `poe2lab solve-tree` (Stages 1–4 + optional Stage 5 weapon-set split).
+/// Tree search options shared by `poe2lab solve-tree` and `poe2lab optimize`.
 #[derive(Debug, Clone)]
-pub struct SolveTreeOptions {
+pub struct TreeSearchOptions {
     pub profile: Option<String>,
     pub milestone: Option<String>,
     pub seed: u64,
@@ -168,25 +168,21 @@ pub struct SolveTreeOptions {
     pub blocked_nodes: BTreeSet<u32>,
     pub ascendancy_mode: AscendancyMode,
     pub include_unverified_ascendancy: bool,
-    /// Stop after Stage 2 KMB Steiner backbone (with Tier C verification) without running greedy fill.
-    pub backbone_only: bool,
     pub max_bundle_cost: u32,
     pub max_candidates_per_step: Option<usize>,
     pub max_main_points: Option<u32>,
     pub allow_keystones: bool,
     pub fill_remaining_small_nodes: bool,
     pub benchmark_jewel: Option<String>,
-    pub skip_attributes: bool,
-    pub run_weapon_set_split: bool,
     pub weapon_set_split_options: WeaponSetSplitOptions,
     pub strict_ws_pool: bool,
     /// Allow optimizing builds flagged `engine_unverified` by Pass 1 (default `false` per §6.6).
     pub allow_unverified: bool,
-    /// Optional output path to write the solved `BuildSpec` (`.toml` or `.json`).
+    /// Optional output path to write the resulting `BuildSpec` (`.toml` or `.json`).
     pub out_spec_path: Option<PathBuf>,
 }
 
-impl Default for SolveTreeOptions {
+impl Default for TreeSearchOptions {
     fn default() -> Self {
         Self {
             profile: None,
@@ -197,21 +193,28 @@ impl Default for SolveTreeOptions {
             blocked_nodes: BTreeSet::new(),
             ascendancy_mode: AscendancyMode::FromSpec,
             include_unverified_ascendancy: false,
-            backbone_only: false,
             max_bundle_cost: 10,
             max_candidates_per_step: None,
             max_main_points: None,
             allow_keystones: true,
             fill_remaining_small_nodes: true,
             benchmark_jewel: None,
-            skip_attributes: false,
-            run_weapon_set_split: false,
             weapon_set_split_options: WeaponSetSplitOptions::default(),
             strict_ws_pool: false,
             allow_unverified: false,
             out_spec_path: None,
         }
     }
+}
+
+/// Options for `poe2lab solve-tree` (Stages 1–4 + optional Stage 5 weapon-set split).
+#[derive(Debug, Clone, Default)]
+pub struct SolveTreeOptions {
+    pub search: TreeSearchOptions,
+    /// Stop after Stage 2 KMB Steiner backbone (with Tier C verification) without running greedy fill.
+    pub backbone_only: bool,
+    pub skip_attributes: bool,
+    pub run_weapon_set_split: bool,
 }
 
 /// Complete report returned by `poe2lab solve-tree`.
@@ -253,65 +256,15 @@ pub struct SolveTreeReport {
 }
 
 /// Options for the full M5 optimization pipeline (`poe2lab optimize`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OptimizeOptions {
-    pub profile: Option<String>,
-    pub milestone: Option<String>,
-    pub seed: u64,
-    pub exploration_noise: f64,
-    /// Additional required passive node IDs merged with `spec.tree.required`.
-    pub extra_required: Vec<u32>,
-    /// Non-traversable passive node IDs.
-    pub blocked_nodes: BTreeSet<u32>,
-    pub ascendancy_mode: AscendancyMode,
-    pub include_unverified_ascendancy: bool,
-    pub max_bundle_cost: u32,
-    pub max_candidates_per_step: Option<usize>,
-    pub max_main_points: Option<u32>,
-    pub allow_keystones: bool,
-    pub fill_remaining_small_nodes: bool,
-    pub benchmark_jewel: Option<String>,
+    pub search: TreeSearchOptions,
     pub skip_weapon_set_split: bool,
-    pub weapon_set_split_options: WeaponSetSplitOptions,
     pub skip_anoint: bool,
     pub anoint_options: AnointOptions,
     /// When `true` and the #1 proposed anoint passes Tier C Amulet verification, apply
     /// `Allocates <Notable>` directly to the equipped Amulet before the final audit.
     pub apply_top_anoint: bool,
-    pub strict_ws_pool: bool,
-    /// Allow optimizing builds flagged `engine_unverified` by Pass 1 (default `false` per §6.6).
-    pub allow_unverified: bool,
-    /// Optional output path to write the optimized `BuildSpec` (`.toml` or `.json`).
-    pub out_spec_path: Option<PathBuf>,
-}
-
-impl Default for OptimizeOptions {
-    fn default() -> Self {
-        Self {
-            profile: None,
-            milestone: None,
-            seed: 0,
-            exploration_noise: 0.0,
-            extra_required: Vec::new(),
-            blocked_nodes: BTreeSet::new(),
-            ascendancy_mode: AscendancyMode::FromSpec,
-            include_unverified_ascendancy: false,
-            max_bundle_cost: 10,
-            max_candidates_per_step: None,
-            max_main_points: None,
-            allow_keystones: true,
-            fill_remaining_small_nodes: true,
-            benchmark_jewel: None,
-            skip_weapon_set_split: false,
-            weapon_set_split_options: WeaponSetSplitOptions::default(),
-            skip_anoint: false,
-            anoint_options: AnointOptions::default(),
-            apply_top_anoint: false,
-            strict_ws_pool: false,
-            allow_unverified: false,
-            out_spec_path: None,
-        }
-    }
 }
 
 /// Complete report returned by the full M5 pipeline (`poe2lab optimize`).

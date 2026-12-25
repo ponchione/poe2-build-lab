@@ -5,14 +5,14 @@ use anyhow::Result;
 use clap::Args;
 
 use super::{
-    SpecTargetArgs, StrictWsPoolArgs, WorkerTimeoutArgs60, emit_status, legal_label, print_upstream,
+    SpecTargetArgs, StrictWsPoolArgs, WorkerTimeoutArgs, emit_status, legal_label, print_upstream,
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::MetricDelta;
 use crate::guardrails::FindingSeverity;
 use crate::optimizer::{
     AnointMetric, AnointOptions, AscendancyMode, OptimizeOptions, OptimizeReport, SolveTreeOptions,
-    SolveTreeReport, run_optimize, run_solve_tree,
+    SolveTreeReport, TreeSearchOptions, run_optimize, run_solve_tree,
 };
 use crate::pob::headline::ReportDetail;
 use crate::tree::{PassiveGraph, WeaponSetSplitOptions};
@@ -103,7 +103,7 @@ pub struct CommonTreeOptArgs {
     pub detail: ReportDetail,
 
     #[command(flatten)]
-    pub timeouts: WorkerTimeoutArgs60,
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 #[derive(Debug, Args)]
@@ -170,41 +170,55 @@ pub struct OptimizeArgs {
     pub out: Option<PathBuf>,
 }
 
+impl CommonTreeOptArgs {
+    fn search(
+        self,
+        profile: Option<String>,
+        milestone: Option<String>,
+        out_spec_path: Option<PathBuf>,
+    ) -> TreeSearchOptions {
+        TreeSearchOptions {
+            profile: self.profile.or(profile),
+            milestone: self.milestone.or(milestone),
+            seed: self.seed,
+            exploration_noise: self.exploration_noise,
+            extra_required: self.extra_required,
+            blocked_nodes: self.blocked_nodes.into_iter().collect(),
+            ascendancy_mode: AscendancyMode::from_enumerate_flag(self.enumerate_ascendancy),
+            include_unverified_ascendancy: self.include_unverified_ascendancy,
+            max_bundle_cost: self.max_bundle_cost,
+            max_candidates_per_step: self.max_candidates,
+            max_main_points: self.max_main_points,
+            allow_keystones: !self.no_keystones,
+            fill_remaining_small_nodes: !self.no_small_fill,
+            benchmark_jewel: self.benchmark_jewel,
+            weapon_set_split_options: WeaponSetSplitOptions::default(),
+            strict_ws_pool: self.strict_ws.strict_ws_pool,
+            allow_unverified: self.allow_unverified,
+            out_spec_path,
+        }
+    }
+}
+
 pub fn run_solve_tree_cli(
     paths: &WorkspacePaths,
     args: SolveTreeArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
     let c = args.common;
+    let detail = c.detail;
     let target = c.target.resolve(paths)?;
     let (boot_timeout, request_timeout) = c.timeouts.durations();
     let opts = SolveTreeOptions {
-        profile: c.profile.or(target.default_profile),
-        milestone: c.milestone.or(target.default_milestone),
-        seed: c.seed,
-        exploration_noise: c.exploration_noise,
-        extra_required: c.extra_required,
-        blocked_nodes: c.blocked_nodes.into_iter().collect(),
-        ascendancy_mode: AscendancyMode::from_enumerate_flag(c.enumerate_ascendancy),
-        include_unverified_ascendancy: c.include_unverified_ascendancy,
+        search: c.search(target.default_profile, target.default_milestone, args.out),
         backbone_only: args.backbone_only,
-        max_bundle_cost: c.max_bundle_cost,
-        max_candidates_per_step: c.max_candidates,
-        max_main_points: c.max_main_points,
-        allow_keystones: !c.no_keystones,
-        fill_remaining_small_nodes: !c.no_small_fill,
-        benchmark_jewel: c.benchmark_jewel,
         skip_attributes: args.skip_attributes,
         run_weapon_set_split: args.weapon_set_split,
-        weapon_set_split_options: WeaponSetSplitOptions::default(),
-        strict_ws_pool: c.strict_ws.enabled(),
-        allow_unverified: c.allow_unverified,
-        out_spec_path: args.out,
     };
 
     let report = run_solve_tree(paths, &target.input, &opts, boot_timeout, request_timeout)?;
     let ok = report.solved && report.tree_legality.legal;
-    if json_output && c.detail == ReportDetail::Headline {
+    if json_output && detail == ReportDetail::Headline {
         let graph = PassiveGraph::load_cached_from_workspace(paths)?;
         emit_status(&report.headline(&graph), true, ok, |_| {})
     } else {
@@ -218,31 +232,15 @@ pub fn run_optimize_cli(
     json_output: bool,
 ) -> Result<ExitCode> {
     let c = args.common;
+    let detail = c.detail;
     let target = c.target.resolve(paths)?;
     let (boot_timeout, request_timeout) = c.timeouts.durations();
-    let strict_ws_pool = c.strict_ws.enabled();
+    let mut search = c.search(target.default_profile, target.default_milestone, args.out);
+    search.weapon_set_split_options.max_rounds = args.ws_max_rounds;
+    search.weapon_set_split_options.max_branch_size = args.ws_max_branch_size;
     let opts = OptimizeOptions {
-        profile: c.profile.or(target.default_profile),
-        milestone: c.milestone.or(target.default_milestone),
-        seed: c.seed,
-        exploration_noise: c.exploration_noise,
-        extra_required: c.extra_required,
-        blocked_nodes: c.blocked_nodes.into_iter().collect(),
-        ascendancy_mode: AscendancyMode::from_enumerate_flag(c.enumerate_ascendancy),
-        include_unverified_ascendancy: c.include_unverified_ascendancy,
-        max_bundle_cost: c.max_bundle_cost,
-        max_candidates_per_step: c.max_candidates,
-        max_main_points: c.max_main_points,
-        allow_keystones: !c.no_keystones,
-        fill_remaining_small_nodes: !c.no_small_fill,
-        benchmark_jewel: c.benchmark_jewel,
+        search,
         skip_weapon_set_split: args.skip_weapon_set_split,
-        weapon_set_split_options: WeaponSetSplitOptions {
-            max_rounds: args.ws_max_rounds,
-            max_branch_size: args.ws_max_branch_size,
-            strict_ws_pool,
-            ..Default::default()
-        },
         skip_anoint: args.skip_anoint,
         anoint_options: AnointOptions {
             metric: args.anoint_metric,
@@ -251,13 +249,10 @@ pub fn run_optimize_cli(
             ..Default::default()
         },
         apply_top_anoint: args.apply_anoint,
-        strict_ws_pool,
-        allow_unverified: c.allow_unverified,
-        out_spec_path: args.out,
     };
 
     let report = run_optimize(paths, &target.input, &opts, boot_timeout, request_timeout)?;
-    if json_output && c.detail == ReportDetail::Headline {
+    if json_output && detail == ReportDetail::Headline {
         let graph = PassiveGraph::load_cached_from_workspace(paths)?;
         emit_status(&report.headline(&graph), true, report.passed, |_| {})
     } else {

@@ -12,9 +12,9 @@ use poe2lab::guardrails::{
 };
 use poe2lab::optimizer::{
     AnointOptions, AscendancyMode, AttributeBy, OptimizeOptions, ProvenanceStatus, ReasonKind,
-    RunAuditError, SolveTreeOptions, StagedAudit, boss_scoring_spec, node_provenance_view,
-    optimize_spec_with_supervisor, read_pick_provenance, run_optimize, run_solve_tree,
-    solve_tree_with_supervisor, write_buildspec_file,
+    RunAuditError, SolveTreeOptions, StagedAudit, TreeSearchOptions, boss_scoring_spec,
+    node_provenance_view, optimize_spec_with_supervisor, read_pick_provenance, run_optimize,
+    run_solve_tree, solve_tree_with_supervisor, write_buildspec_file,
 };
 use poe2lab::tree::{
     EngineTreeGrants, PassiveGraph, ViolationCode, WeaponSetSplitOptions, validate_tree,
@@ -49,16 +49,19 @@ fn clean_act6_warrior_required_only_spec() -> BuildSpec {
 
 fn warrior_optimize_options(out_spec_path: Option<PathBuf>) -> OptimizeOptions {
     OptimizeOptions {
-        seed: 20261212,
-        max_bundle_cost: 6,
-        max_candidates_per_step: Some(36),
-        max_main_points: Some(46),
+        search: TreeSearchOptions {
+            seed: 20261212,
+            max_bundle_cost: 6,
+            max_candidates_per_step: Some(36),
+            max_main_points: Some(46),
+            out_spec_path,
+            ..Default::default()
+        },
         anoint_options: AnointOptions {
             top_n: 5,
             verify_top_with_tier_c: true,
             ..Default::default()
         },
-        out_spec_path,
         ..Default::default()
     }
 }
@@ -607,10 +610,13 @@ enemyDistance = 50
     let plan_path = dir.path().join("plan.toml");
     let prov_path = dir.path().join("plan.provenance.json");
     let opts = OptimizeOptions {
-        seed: 0,
+        search: TreeSearchOptions {
+            seed: 0,
+            out_spec_path: Some(plan_path.clone()),
+            ..Default::default()
+        },
         skip_weapon_set_split: true,
         skip_anoint: true,
-        out_spec_path: Some(plan_path.clone()),
         ..Default::default()
     };
 
@@ -976,11 +982,14 @@ fn test_ascendancy_enumeration_selects_legal_verified_allocation() {
 
     let mut sup = common::lock_supervisor();
     let opts = SolveTreeOptions {
-        seed: 11,
-        ascendancy_mode: AscendancyMode::Enumerate,
-        max_bundle_cost: 5,
-        max_candidates_per_step: Some(24),
-        max_main_points: Some(36),
+        search: TreeSearchOptions {
+            seed: 11,
+            ascendancy_mode: AscendancyMode::Enumerate,
+            max_bundle_cost: 5,
+            max_candidates_per_step: Some(24),
+            max_main_points: Some(36),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -1111,16 +1120,19 @@ fn test_solve_tree_backbone_only_and_dual_ws_optimize_pipeline() {
         InputFormat::BuildSpecToml,
         &shadow,
         &OptimizeOptions {
-            seed: 99,
-            max_bundle_cost: 5,
-            max_candidates_per_step: Some(20),
-            max_main_points: Some(22),
-            allow_unverified: true,
-            weapon_set_split_options: WeaponSetSplitOptions {
-                max_rounds: 1,
-                max_branch_size: 4,
-                max_expansion_candidates_per_set: 16,
-                max_paired_branches: 4,
+            search: TreeSearchOptions {
+                seed: 99,
+                max_bundle_cost: 5,
+                max_candidates_per_step: Some(20),
+                max_main_points: Some(22),
+                allow_unverified: true,
+                weapon_set_split_options: WeaponSetSplitOptions {
+                    max_rounds: 1,
+                    max_branch_size: 4,
+                    max_expansion_candidates_per_set: 16,
+                    max_paired_branches: 4,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             anoint_options: AnointOptions {
@@ -1278,10 +1290,13 @@ fn test_f10_c13_duelist1_ascendancy_enumeration_and_rule5b() {
         InputFormat::BuildSpecToml,
         &duelist,
         &SolveTreeOptions {
-            ascendancy_mode: AscendancyMode::Enumerate,
-            include_unverified_ascendancy: true,
+            search: TreeSearchOptions {
+                ascendancy_mode: AscendancyMode::Enumerate,
+                include_unverified_ascendancy: true,
+                allow_unverified: true,
+                ..Default::default()
+            },
             backbone_only: true,
-            allow_unverified: true,
             ..Default::default()
         },
     )
@@ -1338,10 +1353,13 @@ fn test_f10_c13_duelist1_ascendancy_enumeration_and_rule5b() {
         InputFormat::BuildSpecToml,
         &duelist_req50042,
         &SolveTreeOptions {
-            ascendancy_mode: AscendancyMode::Enumerate,
-            include_unverified_ascendancy: false,
+            search: TreeSearchOptions {
+                ascendancy_mode: AscendancyMode::Enumerate,
+                include_unverified_ascendancy: false,
+                allow_unverified: true,
+                ..Default::default()
+            },
             backbone_only: true,
-            allow_unverified: true,
             ..Default::default()
         },
     )
@@ -1371,10 +1389,13 @@ fn test_f10_h14_lv92_full_115pt_1ws_2ws_and_witchhunter_weapon_master_and_m15_al
         InputFormat::BuildSpecToml,
         &lv92_1ws,
         &SolveTreeOptions {
-            seed: 1,
-            max_bundle_cost: 6,
-            max_candidates_per_step: Some(8),
-            out_spec_path: Some(out_1ws.clone()),
+            search: TreeSearchOptions {
+                seed: 1,
+                max_bundle_cost: 6,
+                max_candidates_per_step: Some(8),
+                out_spec_path: Some(out_1ws.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -1411,18 +1432,21 @@ fn test_f10_h14_lv92_full_115pt_1ws_2ws_and_witchhunter_weapon_master_and_m15_al
         InputFormat::BuildSpecToml,
         &lv92_2ws,
         &SolveTreeOptions {
-            seed: 2,
-            max_bundle_cost: 6,
-            max_candidates_per_step: Some(8),
-            run_weapon_set_split: true,
-            allow_unverified: true,
-            weapon_set_split_options: WeaponSetSplitOptions {
-                max_rounds: 2,
-                max_branch_size: 4,
-                max_expansion_candidates_per_set: 12,
-                max_paired_branches: 4,
+            search: TreeSearchOptions {
+                seed: 2,
+                max_bundle_cost: 6,
+                max_candidates_per_step: Some(8),
+                allow_unverified: true,
+                weapon_set_split_options: WeaponSetSplitOptions {
+                    max_rounds: 2,
+                    max_branch_size: 4,
+                    max_expansion_candidates_per_set: 12,
+                    max_paired_branches: 4,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
+            run_weapon_set_split: true,
             ..Default::default()
         },
     )
@@ -1462,9 +1486,12 @@ fn test_f10_h14_lv92_full_115pt_1ws_2ws_and_witchhunter_weapon_master_and_m15_al
         InputFormat::BuildSpecToml,
         &wh,
         &SolveTreeOptions {
-            seed: 3,
-            max_bundle_cost: 6,
-            max_candidates_per_step: Some(8),
+            search: TreeSearchOptions {
+                seed: 3,
+                max_bundle_cost: 6,
+                max_candidates_per_step: Some(8),
+                ..Default::default()
+            },
             run_weapon_set_split: true,
             ..Default::default()
         },
@@ -1506,8 +1533,11 @@ fn test_f10_h20_pre_stage1_engine_unverified_refusal() {
         InputFormat::BuildSpecToml,
         &shadow,
         &SolveTreeOptions {
-            ascendancy_mode: AscendancyMode::Enumerate,
-            allow_unverified: false,
+            search: TreeSearchOptions {
+                ascendancy_mode: AscendancyMode::Enumerate,
+                allow_unverified: false,
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -1556,7 +1586,10 @@ fn test_f10_m17_exploration_noise_validation_cli_and_lib() {
             &paths,
             spec_path.to_str().unwrap(),
             &SolveTreeOptions {
-                exploration_noise: bad,
+                search: TreeSearchOptions {
+                    exploration_noise: bad,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             Duration::from_secs(5),
@@ -1571,7 +1604,10 @@ fn test_f10_m17_exploration_noise_validation_cli_and_lib() {
             &paths,
             spec_path.to_str().unwrap(),
             &OptimizeOptions {
-                exploration_noise: bad,
+                search: TreeSearchOptions {
+                    exploration_noise: bad,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             Duration::from_secs(5),
@@ -1794,18 +1830,21 @@ fn test_greedy_attribute_target_keeps_tree_unchanged() {
     let prov_path = dir.path().join("plan.provenance.json");
 
     let opts = OptimizeOptions {
-        seed: 1,
-        exploration_noise: 0.25,
-        max_bundle_cost: 6,
-        max_candidates_per_step: Some(36),
-        max_main_points: Some(24),
+        search: TreeSearchOptions {
+            seed: 1,
+            exploration_noise: 0.25,
+            max_bundle_cost: 6,
+            max_candidates_per_step: Some(36),
+            max_main_points: Some(24),
+            out_spec_path: Some(plan_path.clone()),
+            ..Default::default()
+        },
         anoint_options: AnointOptions {
             top_n: 1,
             verify_top_with_tier_c: false,
             ..Default::default()
         },
         skip_weapon_set_split: true,
-        out_spec_path: Some(plan_path.clone()),
         ..Default::default()
     };
 

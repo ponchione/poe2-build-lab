@@ -114,7 +114,7 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
         create: args.create,
         install_dir: args.install_dir,
         link: args.link,
-        strict_ws_pool: args.strict_ws.enabled(),
+        strict_ws_pool: args.strict_ws.strict_ws_pool,
         live_notes: None,
     };
 

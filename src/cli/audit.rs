@@ -41,7 +41,7 @@ pub fn run(paths: &WorkspacePaths, args: AuditArgs, json_output: bool) -> Result
     let opts = AuditOptions {
         profile: args.profile.or(target.default_profile),
         milestone: args.milestone.or(target.default_milestone),
-        strict_ws_pool: args.strict_ws.enabled(),
+        strict_ws_pool: args.strict_ws.strict_ws_pool,
         skip_starter_gear: false,
     };
 

@@ -116,7 +116,7 @@ pub fn run(paths: &WorkspacePaths, args: WhatIfArgs, json_output: bool) -> Resul
     let opts = WhatIfOptions {
         milestone: args.milestone.or(target.default_milestone),
         profile: args.profile.or(target.default_profile),
-        strict_ws_pool: args.strict_ws.enabled(),
+        strict_ws_pool: args.strict_ws.strict_ws_pool,
         patches,
         explain: args.explain,
         max_branch_nodes: args.max_branch_nodes,

@@ -1787,13 +1787,6 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
     assert_eq!(json_def["legal"], true);
     assert_eq!(json_def["budget"]["strict_ws_pool"], false);
 
-    let json_no_strict = common::run_cli_json(
-        &paths.root,
-        &["check-tree", lv80_str, "--no-strict-ws-pool"],
-    );
-    assert_eq!(json_no_strict["legal"], true);
-    assert_eq!(json_no_strict["budget"]["strict_ws_pool"], false);
-
     let json_strict =
         common::run_cli_json_failing(&paths.root, &["check-tree", lv80_str, "--strict-ws-pool"]);
     assert_eq!(json_strict["legal"], false);
@@ -1805,19 +1798,6 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
         .filter_map(|v| v["code"].as_str())
         .collect();
     assert!(codes.contains(&"STRICT_WS_POOL_OVERSPENT"));
-
-    let out_conflict = common::poe2lab_cmd()
-        .args([
-            "--root",
-            paths.root.to_str().unwrap(),
-            "check-tree",
-            lv80_path.to_str().unwrap(),
-            "--strict-ws-pool",
-            "--no-strict-ws-pool",
-        ])
-        .output()
-        .expect("run check-tree with conflicting flags");
-    assert!(!out_conflict.status.success());
 }
 
 #[derive(Debug, Deserialize)]
