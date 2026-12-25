@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
 use crate::db::{
-    CoverageLine, ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_LINEAGE, ENTITY_FLAG_NOTABLE, IndexDb,
-    ReadonlyDbCache, summarize_coverage,
+    CoverageLine, CoverageOverallStatus, ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_LINEAGE,
+    ENTITY_FLAG_NOTABLE, IndexDb, ReadonlyDbCache, summarize_coverage,
 };
 
 use super::anoint::AnointCandidate;
@@ -24,7 +24,9 @@ pub(crate) fn load_all_supports_cached(db: &IndexDb) -> Result<Arc<Vec<SupportCa
     SUPPORTS_DB_CACHE.get_or_load(db, load_all_supports_uncached)
 }
 
-pub(crate) fn load_anointable_notables_cached(db: &IndexDb) -> Result<Arc<Vec<AnointCandidate>>> {
+/// Loads every notable passive carrying a non-empty Distilled Emotion `recipe` from `data/poe2.db`,
+/// along with its `coverage` status and unparsed/partial stat lines.
+pub fn load_anointable_notables(db: &IndexDb) -> Result<Arc<Vec<AnointCandidate>>> {
     ANOINT_DB_CACHE.get_or_load(db, load_anointable_notables_uncached)
 }
 
@@ -152,17 +154,7 @@ fn load_anointable_notables_uncached(db: &IndexDb) -> Result<Vec<AnointCandidate
         ))
     })?;
 
-    struct RawAnointRow {
-        id_str: String,
-        node_id: u32,
-        ggg_id: String,
-        name: String,
-        is_blighted: bool,
-        recipe: Vec<String>,
-        stats: Vec<String>,
-    }
-
-    let mut raw_rows = Vec::with_capacity(1024);
+    let mut candidates: Vec<(String, AnointCandidate)> = Vec::with_capacity(1024);
     for row in rows {
         let (id_str, name, json_str) = row?;
         let Ok(node_id) = id_str.parse::<u32>() else {
@@ -184,13 +176,12 @@ fn load_anointable_notables_uncached(db: &IndexDb) -> Result<Vec<AnointCandidate
         if recipe.is_empty() {
             continue;
         }
-        raw_rows.push(RawAnointRow {
+        let candidate = AnointCandidate {
+            node_id,
             ggg_id: parsed
                 .id
                 .map(Cow::into_owned)
                 .unwrap_or_else(|| id_str.clone()),
-            id_str,
-            node_id,
             name,
             is_blighted: parsed.is_blighted.unwrap_or(false),
             recipe,
@@ -202,11 +193,15 @@ fn load_anointable_notables_uncached(db: &IndexDb) -> Result<Vec<AnointCandidate
                 .flatten()
                 .map(Cow::into_owned)
                 .collect(),
-        });
+            coverage_status: CoverageOverallStatus::NoLines,
+            unparsed_lines: Vec::new(),
+            partial_lines: Vec::new(),
+        };
+        candidates.push((id_str, candidate));
     }
 
     let mut coverage_by_id = BTreeMap::new();
-    for id_chunk in raw_rows.chunks(500) {
+    for id_chunk in candidates.chunks(500) {
         let placeholders = vec!["?"; id_chunk.len()].join(",");
         let sql = format!(
             "SELECT id, line, status FROM coverage \
@@ -215,37 +210,26 @@ fn load_anointable_notables_uncached(db: &IndexDb) -> Result<Vec<AnointCandidate
         let mut cov_stmt = db.connection().prepare(&sql)?;
         let params: Vec<&dyn rusqlite::ToSql> = id_chunk
             .iter()
-            .map(|r| &r.id_str as &dyn rusqlite::ToSql)
+            .map(|(id, _)| id as &dyn rusqlite::ToSql)
             .collect();
         collect_coverage_rows_into(&mut cov_stmt, params.as_slice(), &mut coverage_by_id)?;
     }
 
-    let mut out = Vec::with_capacity(raw_rows.len());
-    for raw in raw_rows {
+    let mut out = Vec::with_capacity(candidates.len());
+    for (id_str, mut candidate) in candidates {
         let cov_rows = coverage_by_id
-            .get(&raw.id_str)
+            .get(&id_str)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (coverage_status, _) = summarize_coverage(cov_rows);
-        let (mut unparsed_lines, mut partial_lines) = (Vec::new(), Vec::new());
+        candidate.coverage_status = summarize_coverage(cov_rows).0;
         for c in cov_rows {
             match c.status.as_str() {
-                "none" => unparsed_lines.push(c.line.clone()),
-                "partial" => partial_lines.push(c.line.clone()),
+                "none" => candidate.unparsed_lines.push(c.line.clone()),
+                "partial" => candidate.partial_lines.push(c.line.clone()),
                 _ => {}
             }
         }
-        out.push(AnointCandidate {
-            node_id: raw.node_id,
-            ggg_id: raw.ggg_id,
-            name: raw.name,
-            is_blighted: raw.is_blighted,
-            recipe: raw.recipe,
-            stats: raw.stats,
-            coverage_status,
-            unparsed_lines,
-            partial_lines,
-        });
+        out.push(candidate);
     }
 
     out.sort_by_key(|c| c.node_id);

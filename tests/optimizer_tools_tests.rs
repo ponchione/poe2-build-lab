@@ -3,13 +3,13 @@ mod common;
 use std::collections::BTreeSet;
 
 use poe2lab::buildspec::{GemSpec, InputFormat, MilestoneContext, SkillGroup};
-use poe2lab::db::{CoverageOverallStatus, IndexDb, SCHEMA_VERSION};
+use poe2lab::db::{CoverageOverallStatus, IndexDb, SCHEMA_VERSION, matches_support_type_rules};
 use poe2lab::optimizer::{
     AnointMetric, AnointOptions, GearPlan, GearTarget, ProbeCategory, SensitivityOptions,
     SensitivityProbe, ServiceInput, SupportRankMetric, SupportRankOptions,
-    apply_anoint_line_to_item_raw, can_support_skill_types, compatible_supports_for_group,
-    default_sensitivity_probes, does_type_expression_match, load_anointable_notables,
-    propose_anoints, rank_supports, run_sensitivity_report, sensitivity_with_supervisor,
+    apply_anoint_line_to_item_raw, compatible_supports_for_group, default_sensitivity_probes,
+    does_type_expression_match, load_anointable_notables, propose_anoints, rank_supports,
+    run_sensitivity_report, sensitivity_with_supervisor,
 };
 use poe2lab::tree::{
     EngineTreeGrants, WeaponSetSplitOptions, WeaponSetSplitResources, enumerate_set0_leaf_branches,
@@ -27,7 +27,7 @@ fn anoint_db_loads_all_recipe_notables_and_excludes_non_notables() {
         anointables.len()
     );
 
-    for cand in &anointables {
+    for cand in anointables.iter() {
         assert!(
             !cand.recipe.is_empty(),
             "notable {} ({}) must carry non-empty emotion recipe",
@@ -186,15 +186,17 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
         .expect("Rapid Attacks I candidate");
     let minion_only_attack: BTreeSet<String> = ["Attack".to_string()].into_iter().collect();
     let base_minion_skill: BTreeSet<String> = ["Minion".to_string()].into_iter().collect();
-    assert!(can_support_skill_types(
-        rapid_cand,
+    assert!(matches_support_type_rules(
+        &rapid_cand.require_skill_types,
+        &rapid_cand.exclude_skill_types,
+        rapid_cand.ignore_minion_types,
         &base_minion_skill,
         Some(&minion_only_attack)
     ));
-    let mut ignore_minion_cand = rapid_cand.clone();
-    ignore_minion_cand.ignore_minion_types = true;
-    assert!(!can_support_skill_types(
-        &ignore_minion_cand,
+    assert!(!matches_support_type_rules(
+        &rapid_cand.require_skill_types,
+        &rapid_cand.exclude_skill_types,
+        true,
         &base_minion_skill,
         Some(&minion_only_attack)
     ));

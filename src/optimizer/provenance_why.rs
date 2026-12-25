@@ -3,17 +3,11 @@ use std::collections::BTreeMap;
 use crate::buildspec::BuildSpec;
 use crate::tree::PassiveGraph;
 
+use super::greedy_support::spec_ascendancy_id;
 use super::provenance::{
-    AnointPick, AttributeBy, DroppedPick, NodeReason, ReasonKind, RunTool, resolved_node_name,
+    AnointPick, AttributeBy, DroppedPick, NodeReason, ReasonKind, resolved_node_name,
 };
 use super::staged_attrs::StagedAttributeFlip;
-
-pub(super) fn tool_label(tool: RunTool) -> &'static str {
-    match tool {
-        RunTool::Optimize => "optimize",
-        RunTool::SolveTree => "solve-tree",
-    }
-}
 
 pub(super) fn attr_title(code: &str) -> &'static str {
     match code {
@@ -102,13 +96,7 @@ pub(super) fn format_dropped_why(
     graph: &PassiveGraph,
     spec: &BuildSpec,
 ) -> String {
-    let asc_id = (!spec.character.ascendancy.trim().is_empty())
-        .then(|| {
-            graph
-                .ascendancy(&spec.character.ascendancy)
-                .map(|a| a.id.as_str())
-        })
-        .flatten();
+    let asc_id = spec_ascendancy_id(graph, spec);
     let targets = dropped
         .refill_targets
         .iter()
@@ -139,13 +127,7 @@ pub(super) fn format_recorded_why(
     allocated: &BTreeMap<u32, u8>,
     staged_flips: &[StagedAttributeFlip],
 ) -> String {
-    let asc_id = (!spec.character.ascendancy.trim().is_empty())
-        .then(|| {
-            graph
-                .ascendancy(&spec.character.ascendancy)
-                .map(|a| a.id.as_str())
-        })
-        .flatten();
+    let asc_id = spec_ascendancy_id(graph, spec);
     let join_names = |ids: &[u32]| -> String {
         ids.iter()
             .map(|&id| resolved_node_name(graph, &spec.character.class, asc_id, id))

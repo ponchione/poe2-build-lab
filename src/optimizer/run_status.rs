@@ -1,14 +1,11 @@
-use super::provenance::{ProvenanceRun, RunAudit, RunTool};
+use super::provenance::{ProvenanceRun, RunAudit};
 use super::staged_audit::staged_status_clause;
 
 const STATUS_PREFIXES: [&str; 2] = ["poe2lab optimize (", "poe2lab solve-tree ("];
 const MAX_LISTED_ERRORS: usize = 4;
 
 pub(super) fn run_status_line(run: &ProvenanceRun) -> String {
-    let tool = match run.tool {
-        RunTool::Optimize => "optimize",
-        RunTool::SolveTree => "solve-tree",
-    };
+    let tool = run.tool.label();
     let noise = if run.exploration_noise > 0.0 {
         format!(", noise {}", run.exploration_noise)
     } else {

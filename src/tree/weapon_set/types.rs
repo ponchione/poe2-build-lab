@@ -9,7 +9,7 @@ use crate::guardrails::{
     AuditResources, GuardrailProfile, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
     Pass5ResourcesReport, SurvivabilityFloors,
 };
-use crate::pob::AttributeChoice;
+use crate::pob::{AttributeChoice, DeltaOverride};
 use crate::tree::{EngineTreeGrants, PassiveGraph, PointBudgetSummary, TreeValidationReport};
 
 use super::snapshot::WsSnapshot;
@@ -162,88 +162,54 @@ pub struct WeaponSetSplitReport {
     pub notes: Vec<String>,
 }
 
+/// A candidate move: Set 0 branches to relocate, then an optional branch to allocate.
 #[derive(Debug, Clone)]
-pub(super) enum CandidateMovePlan {
-    Expand {
-        target_ws: u8,
-        bundle: WsExpansionBundle,
-        chosen_attributes: BTreeMap<u32, AttributeChoice>,
-        priority_score: f64,
-    },
-    PureMove {
-        target_ws: u8,
-        branch: LeafBranchCandidate,
-        priority_score: f64,
-    },
-    PairedSplit {
-        moved_to_ws: u8,
-        branch: LeafBranchCandidate,
-        added_to_ws: u8,
-        bundle: WsExpansionBundle,
-        chosen_attributes: BTreeMap<u32, AttributeChoice>,
-        priority_score: f64,
-    },
-    DualSplit {
-        ws_a: u8,
-        branch_a: LeafBranchCandidate,
-        ws_b: u8,
-        branch_b: LeafBranchCandidate,
-        priority_score: f64,
-    },
+pub(super) struct CandidateMovePlan {
+    pub(super) kind: WeaponSetMoveKind,
+    /// `(target weapon set, node IDs)` for each Set 0 branch that moves.
+    pub(super) moves: Vec<(u8, Vec<u32>)>,
+    pub(super) expansion: Option<PlannedExpansion>,
+    pub(super) priority_score: f64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PlannedExpansion {
+    pub(super) target_ws: u8,
+    pub(super) bundle: WsExpansionBundle,
+    pub(super) chosen_attributes: BTreeMap<u32, AttributeChoice>,
 }
 
 impl CandidateMovePlan {
-    pub(super) fn priority_score(&self) -> f64 {
-        match self {
-            Self::Expand { priority_score, .. }
-            | Self::PureMove { priority_score, .. }
-            | Self::PairedSplit { priority_score, .. }
-            | Self::DualSplit { priority_score, .. } => *priority_score,
-        }
-    }
-
-    pub(super) fn tie_break_key(&self) -> (u8, u8, Vec<u32>, u8, Vec<u32>) {
-        match self {
-            Self::Expand {
-                target_ws, bundle, ..
-            } => (0, *target_ws, bundle.node_ids.clone(), 0, Vec::new()),
-            Self::PairedSplit {
-                moved_to_ws,
-                branch,
-                added_to_ws,
-                bundle,
-                ..
-            } => (
-                1,
-                *moved_to_ws,
-                branch.node_ids.clone(),
-                *added_to_ws,
-                bundle.node_ids.clone(),
-            ),
-            Self::PureMove {
-                target_ws, branch, ..
-            } => (2, *target_ws, branch.node_ids.clone(), 0, Vec::new()),
-            Self::DualSplit {
-                ws_a,
-                branch_a,
-                ws_b,
-                branch_b,
-                ..
-            } => (
-                3,
-                *ws_a,
-                branch_a.node_ids.clone(),
-                *ws_b,
-                branch_b.node_ids.clone(),
-            ),
-        }
+    pub(super) fn tie_break_key(&self) -> (u8, Vec<(u8, &[u32])>) {
+        let rank = match self.kind {
+            WeaponSetMoveKind::ExpandWeaponSet => 0,
+            WeaponSetMoveKind::SplitAndExpand => 1,
+            WeaponSetMoveKind::MoveBranchToWeaponSet => 2,
+            WeaponSetMoveKind::DualBranchSplit => 3,
+        };
+        let moved = self.moves.iter().map(|(ws, ids)| (*ws, ids.as_slice()));
+        let added = self
+            .expansion
+            .iter()
+            .map(|e| (e.target_ws, e.bundle.node_ids.as_slice()));
+        (rank, moved.chain(added).collect())
     }
 }
 
+/// Set 0 cut-branch that can be removed without breaking the rest of the tree.
+#[derive(Debug, Clone)]
+pub(crate) struct RemovableBranch {
+    pub(crate) root_node_id: u32,
+    pub(crate) node_ids: Vec<u32>,
+    pub(crate) point_cost: u32,
+}
+
+/// Set 0 branch that can move into `target_ws` without hurting the other combat sets much.
 pub(super) struct CleanBranch {
     pub(super) target_ws: u8,
-    pub(super) branch: LeafBranchCandidate,
-    pub(super) b_idx: usize,
+    pub(super) node_ids: Vec<u32>,
+    /// Every active weapon set after the move.
+    pub(super) snapshots: BTreeMap<u8, WsSnapshot>,
     pub(super) other_dps_delta_pct: f64,
 }
 
@@ -268,4 +234,18 @@ pub(super) struct RoundCtx<'a> {
     pub(super) budget: &'a PointBudgetSummary,
     pub(super) ws_groups: &'a BTreeMap<u8, usize>,
     pub(super) snapshots: &'a BTreeMap<u8, WsSnapshot>,
+}
+
+impl RoundCtx<'_> {
+    /// Override that measures `ws` after removing `remove_nodes`.
+    pub(super) fn delta_override(&self, ws: u8, remove_nodes: Option<Vec<u32>>) -> DeltaOverride {
+        DeltaOverride {
+            remove_nodes,
+            weapon_set: Some(ws),
+            main_socket_group: Some(self.ws_groups[&ws]),
+            use_full_dps: Some(false),
+            skip_ehp: Some(false),
+            ..Default::default()
+        }
+    }
 }

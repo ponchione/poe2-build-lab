@@ -10,11 +10,11 @@ use crate::db::{CoverageOverallStatus, IndexDb, SkillStatSetInfo, matches_suppor
 use crate::guardrails::{
     MilestonesFile, OutputKeyRegistry, apply_default_ranged_enemy_distance_for_group,
 };
-use crate::pob::{DeltaRequestOptions, EvalRequestOptions, PobSupervisor};
+use crate::pob::PobSupervisor;
 
 use super::db_cache::load_all_supports_cached;
 use super::helpers::resolve_milestone_name;
-use super::output_proj::SUPPORT_OUTPUT_KEYS;
+use super::output_proj::{SUPPORT_OUTPUT_KEYS, projected_delta_opts, projected_eval_opts};
 use super::supports_eval::{
     SupportEvalContext, SupportMetrics, evaluate_support_candidates_two_pass,
 };
@@ -187,6 +187,17 @@ pub struct SupportEvaluation {
     pub score: f64,
 }
 
+impl SupportEvaluation {
+    pub(super) fn metric_delta(&self, metric: SupportRankMetric) -> &MetricDelta {
+        match metric {
+            SupportRankMetric::CombinedDps => &self.combined_dps,
+            SupportRankMetric::FullDps => &self.full_dps,
+            SupportRankMetric::TotalDps => &self.total_dps,
+            SupportRankMetric::TotalDotDps => &self.total_dot_dps,
+        }
+    }
+}
+
 /// Complete report returned by [`rank_supports`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupportRankReport {
@@ -218,23 +229,6 @@ pub struct SupportRankReport {
     pub rankings: Vec<SupportEvaluation>,
 }
 
-/// Checks whether `support` can support an active skill with `effective_skill_types` (and optional
-/// `effective_minion_types`), mirroring `calcLib.canGrantedEffectSupportActiveSkill`
-/// (`Modules/CalcTools.lua:108-133`).
-pub fn can_support_skill_types(
-    support: &SupportCandidate,
-    effective_skill_types: &BTreeSet<String>,
-    effective_minion_types: Option<&BTreeSet<String>>,
-) -> bool {
-    matches_support_type_rules(
-        &support.require_skill_types,
-        &support.exclude_skill_types,
-        support.ignore_minion_types,
-        effective_skill_types,
-        effective_minion_types,
-    )
-}
-
 struct ActiveEffectContext {
     effective_skill_types: BTreeSet<String>,
     minion_skill_types: BTreeSet<String>,
@@ -251,13 +245,32 @@ impl ActiveEffectContext {
             minion_skill_types: extract_string_array(obj.get("minion_skill_types"))
                 .into_iter()
                 .collect(),
-            cannot_be_supported: obj
-                .get("cannot_be_supported")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
+            cannot_be_supported: json_flag(obj, "cannot_be_supported"),
             has_gem_data,
         }
     }
+
+    fn accepts(
+        &self,
+        require_skill_types: &[String],
+        exclude_skill_types: &[String],
+        ignore_minion_types: bool,
+        support_gems_only: bool,
+    ) -> bool {
+        !self.cannot_be_supported
+            && (self.has_gem_data || !support_gems_only)
+            && matches_support_type_rules(
+                require_skill_types,
+                exclude_skill_types,
+                ignore_minion_types,
+                &self.effective_skill_types,
+                (!self.minion_skill_types.is_empty()).then_some(&self.minion_skill_types),
+            )
+    }
+}
+
+fn json_flag(obj: &JsonValue, key: &str) -> bool {
+    obj.get(key).and_then(JsonValue::as_bool).unwrap_or(false)
 }
 
 struct GroupSupportRule {
@@ -280,53 +293,6 @@ impl From<&SupportCandidate> for GroupSupportRule {
     }
 }
 
-fn can_support_flags_and_types(
-    require_skill_types: &[String],
-    exclude_skill_types: &[String],
-    ignore_minion_types: bool,
-    support_gems_only: bool,
-    active: &ActiveEffectContext,
-) -> bool {
-    if active.cannot_be_supported {
-        return false;
-    }
-    if support_gems_only && !active.has_gem_data {
-        return false;
-    }
-    let minion_types = if active.minion_skill_types.is_empty() {
-        None
-    } else {
-        Some(&active.minion_skill_types)
-    };
-    matches_support_type_rules(
-        require_skill_types,
-        exclude_skill_types,
-        ignore_minion_types,
-        &active.effective_skill_types,
-        minion_types,
-    )
-}
-
-fn can_rule_support_active(rule: &GroupSupportRule, active: &ActiveEffectContext) -> bool {
-    can_support_flags_and_types(
-        &rule.require_skill_types,
-        &rule.exclude_skill_types,
-        rule.ignore_minion_types,
-        rule.support_gems_only,
-        active,
-    )
-}
-
-fn can_support_active_effect(support: &SupportCandidate, active: &ActiveEffectContext) -> bool {
-    can_support_flags_and_types(
-        &support.require_skill_types,
-        &support.exclude_skill_types,
-        support.ignore_minion_types,
-        support.support_gems_only,
-        active,
-    )
-}
-
 fn collect_active_entity_effects(
     entity_json: &JsonValue,
     has_gem_data: bool,
@@ -339,23 +305,13 @@ fn collect_active_entity_effects(
         && !ge_list.is_empty()
     {
         for ge in ge_list {
-            let is_support = ge
-                .get("is_support")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
-            if is_support {
+            if json_flag(ge, "is_support") {
                 group_support_rules.push(GroupSupportRule {
                     require_skill_types: extract_string_array(ge.get("require_skill_types")),
                     exclude_skill_types: extract_string_array(ge.get("exclude_skill_types")),
                     add_skill_types: extract_string_array(ge.get("add_skill_types")),
-                    ignore_minion_types: ge
-                        .get("ignore_minion_types")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false),
-                    support_gems_only: ge
-                        .get("support_gems_only")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false),
+                    ignore_minion_types: json_flag(ge, "ignore_minion_types"),
+                    support_gems_only: json_flag(ge, "support_gems_only"),
                 });
             } else {
                 active_effects.push(ActiveEffectContext::from_json(ge, has_gem_data));
@@ -411,14 +367,9 @@ pub fn compatible_supports_for_group(
             && let Some(gem_row) = db.get_entity("gem", &gem.id, "")?
         {
             active_skill_ids.push(gem.id.clone());
-            let from_item = gem_row
-                .json
-                .get("from_item")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
             collect_active_entity_effects(
                 &gem_row.json,
-                !from_item,
+                !json_flag(&gem_row.json, "from_item"),
                 &mut active_effects,
                 &mut group_support_rules,
             );
@@ -458,7 +409,12 @@ pub fn compatible_supports_for_group(
             let mut still_pending = Vec::new();
             for idx in pending {
                 let rule = &group_support_rules[idx];
-                if can_rule_support_active(rule, active) {
+                if active.accepts(
+                    &rule.require_skill_types,
+                    &rule.exclude_skill_types,
+                    rule.ignore_minion_types,
+                    rule.support_gems_only,
+                ) {
                     for added in &rule.add_skill_types {
                         if active.effective_skill_types.insert(added.clone()) {
                             changed = true;
@@ -494,10 +450,14 @@ pub fn compatible_supports_for_group(
                 continue;
             }
         }
-        if active_effects
-            .iter()
-            .any(|active| can_support_active_effect(sup, active))
-        {
+        if active_effects.iter().any(|active| {
+            active.accepts(
+                &sup.require_skill_types,
+                &sup.exclude_skill_types,
+                sup.ignore_minion_types,
+                sup.support_gems_only,
+            )
+        }) {
             compatible.push(sup.clone());
         } else {
             skipped_incompatible_count += 1;
@@ -645,15 +605,12 @@ pub fn rank_supports(
     sup.ensure_loaded_xml_fast(&base_xml)
         .context("failed to load BuildSpec into PoB2 worker for support ranker")?;
 
-    let base_eval_opts = EvalRequestOptions {
-        include_coverage: Some(false),
-        include_warnings: Some(false),
-        output_keys: Some(SUPPORT_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(true),
-    };
     let base_eval = sup
-        .eval_with_options(Some(weapon_set), Some(opts.group_index), &base_eval_opts)
+        .eval_with_options(
+            Some(weapon_set),
+            Some(opts.group_index),
+            &projected_eval_opts(SUPPORT_OUTPUT_KEYS, true, false),
+        )
         .context("failed to evaluate baseline build for support ranker")?;
     let base_snap = SupportMetrics::from_eval(keys, &base_eval)?;
     let full_dps_group_count = eval_spec
@@ -670,12 +627,7 @@ pub fn rank_supports(
     let include_minion = base_eval.minion_outputs.is_some();
 
     let target_gem_index = opts.replace_gem_index.unwrap_or(group.gems.len() + 1);
-    let delta_opts = DeltaRequestOptions {
-        output_keys: Some(SUPPORT_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(include_minion),
-        include_requirement_warnings: Some(false),
-    };
+    let delta_opts = projected_delta_opts(SUPPORT_OUTPUT_KEYS, include_minion, false);
     let eval_ctx = SupportEvalContext {
         base_snap,
         weapon_set,

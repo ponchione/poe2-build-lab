@@ -4,11 +4,9 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
-use crate::eval::{InputFormat, UpstreamPins};
 use crate::guardrails::{
-    AuditContext, AuditOptions, AuditReport, AuditResources, FindingSeverity, GuardrailProfile,
-    MilestoneProfile, OutputKeyRegistry, SurvivabilityFloors, audit_spec_with_eval_and_context,
-    generate_starter_build, primary_skill_group_for_ws,
+    AuditReport, FindingSeverity, GuardrailProfile, MilestoneProfile, OutputKeyRegistry,
+    SurvivabilityFloors, generate_starter_build, primary_skill_group_for_ws,
 };
 use crate::pob::PobSupervisor;
 use crate::tree::SteinerBackbone;
@@ -19,29 +17,24 @@ use super::greedy::{
     eval_combined_or_minion_dps, eval_loaded_boss_view, find_clear_primary_group,
 };
 use super::greedy_fast::spec_matches_boss_scoring;
+use super::objective::ObjectiveScoring;
 use super::output_proj::validate_objective_keys;
-use super::staged_audit::ATTRIBUTE_REQUIREMENT_CODES;
+use super::staged_audit::{ATTRIBUTE_REQUIREMENT_CODES, PlanAuditor};
 use super::types::{ObjectiveComparison, StageEvalEnv};
 
 const OBJ_EPS: f64 = 1e-9;
 
 pub(super) struct FinalAuditParams<'a> {
-    pub res: AuditResources<'a>,
+    pub auditor: &'a PlanAuditor<'a>,
     pub milestone_profile: &'a MilestoneProfile,
     pub milestone_ctx: &'a MilestoneContext,
     pub guardrail_profile: &'a GuardrailProfile,
     pub floors: &'a SurvivabilityFloors,
-    pub effective_profile_name: &'a str,
-    pub effective_milestone: &'a str,
-    pub source: &'a str,
-    pub input_format: InputFormat,
-    pub upstream: &'a UpstreamPins,
-    pub strict_ws_pool: bool,
     pub attr_cfg: &'a AttributeSolverConfig,
     pub attr_res: &'a AttributeSolverResult,
     pub backbone: &'a SteinerBackbone,
     pub backbone_spec: &'a BuildSpec,
-    pub backbone_metrics: ObjectiveMetrics,
+    pub backbone_metrics: &'a ObjectiveMetrics,
 }
 
 pub(super) struct FinalAuditOutcome {
@@ -56,34 +49,18 @@ pub(super) struct FinalAuditOutcome {
 }
 
 pub(super) fn run_final_audit_stage(
-    params: FinalAuditParams<'_>,
+    params: &FinalAuditParams<'_>,
     sup: &mut PobSupervisor,
     mut current_spec: BuildSpec,
     notes: &mut Vec<String>,
 ) -> Result<FinalAuditOutcome> {
     let t_audit = Instant::now();
-    let audit_opts = AuditOptions {
-        profile: Some(params.effective_profile_name.to_string()),
-        milestone: Some(params.effective_milestone.to_string()),
-        strict_ws_pool: params.strict_ws_pool,
-        skip_starter_gear: false,
-    };
-    let audit_ctx = AuditContext {
-        upstream: Some(params.upstream),
-        export_index: None,
-        skip_milestone_db_verify: true,
-    };
-    let audit_res = params.res;
-    let mut audit_out = audit_spec_with_eval_and_context(
-        sup,
-        audit_res,
-        params.source.to_string(),
-        params.input_format,
-        &current_spec,
-        &audit_opts,
-        audit_ctx,
-    )
-    .context("Stage 7 final Tier C audit failed")?;
+    let audit_res = params.auditor.res;
+    let milestone = params.auditor.target_milestone;
+    let mut audit_out = params
+        .auditor
+        .audit(sup, &current_spec, milestone)
+        .context("Stage 7 final Tier C audit failed")?;
 
     let mut starter_attribute_reconciled = false;
     if !audit_out.report.passed
@@ -116,15 +93,7 @@ pub(super) fn run_final_audit_stage(
             sup,
             params.attr_cfg,
         ) && joint.accepted
-            && let Ok(re_audit_out) = audit_spec_with_eval_and_context(
-                sup,
-                audit_res,
-                params.source.to_string(),
-                params.input_format,
-                &joint.spec,
-                &audit_opts,
-                audit_ctx,
-            )
+            && let Ok(re_audit_out) = params.auditor.audit(sup, &joint.spec, milestone)
         {
             let target_ok_before = audit_target_passes_ok(&audit_out.report);
             let target_ok_after = audit_target_passes_ok(&re_audit_out.report);
@@ -214,7 +183,7 @@ pub(super) fn run_final_audit_stage(
     let beats_backbone = compare_objective_with_tiebreak(
         &final_metrics,
         &current_spec.tree.nodes,
-        &backbone_metrics,
+        backbone_metrics,
         &params.backbone_spec.tree.nodes,
     ) == Ordering::Greater;
 
@@ -229,7 +198,7 @@ pub(super) fn run_final_audit_stage(
     let objective = ObjectiveComparison {
         backbone_points,
         final_points,
-        backbone_metrics,
+        backbone_metrics: backbone_metrics.clone(),
         final_metrics,
         boss_dps_delta,
         boss_dps_gain_pct,
@@ -338,11 +307,7 @@ fn evaluate_spec_tier_c_objective(
 
     let ctx = BossViewContext {
         milestone_ctx,
-        profile,
-        floors,
-        keys,
-        has_claimed_mana: greedy::spec_has_claimed_mana_sustain(&boss_spec, profile),
-        has_claimed_life: greedy::spec_has_claimed_life_sustain(&boss_spec, profile),
+        scoring: ObjectiveScoring::for_spec(spec, profile, floors, keys),
     };
     Ok(eval_loaded_boss_view(sup, &boss_spec, &ctx)?.0)
 }

@@ -4,45 +4,27 @@ use anyhow::{Context, Result};
 
 use crate::buildspec::{BuildSpec, buildspec_to_xml};
 use crate::guardrails::{
-    AuditContext, AuditFinding, AuditOptions, AuditReport, FindingSeverity, MilestoneStageContext,
-    WeaponSetResourceReport, active_weapon_sets_for_spec, audit_spec_with_eval_and_context,
-    derive_milestone_variant,
+    AuditFinding, AuditReport, FindingSeverity, MilestoneStageContext, WeaponSetResourceReport,
+    active_weapon_sets_for_spec, derive_milestone_variant,
 };
 use crate::pob::{AttributeChoice, PobSupervisor};
 
 use super::attrs::{AttrEvalCtx, evaluate_initial_attr_state};
-use super::attrs_delta::{AttrDeltaContext, AttrDeltaParams, eval_attr_trials_batched};
+use super::attrs_delta::{AttrDeltaContext, eval_attr_trials_batched};
 use super::attrs_types::{
-    ATTR_EPS, GenericAttrNode, attr_rank, build_assignment_map, collect_allocated_generic_nodes,
-    compare_objective_metrics,
+    ALL_ATTRS, ATTR_EPS, GenericAttrNode, attr_rank, build_assignment_map,
+    collect_allocated_generic_nodes, compare_objective_metrics,
 };
-use super::greedy::{
-    ObjectiveMetrics, boss_scoring_spec, spec_has_claimed_life_sustain,
-    spec_has_claimed_mana_sustain,
-};
+use super::greedy::{ObjectiveMetrics, boss_scoring_spec, set_generic_attribute_choice};
+use super::objective::ObjectiveScoring;
 use super::output_proj::validate_objective_keys;
-use super::staged_attrs::StagedAttrRepairParams;
-use super::staged_audit::ATTRIBUTE_REQUIREMENT_CODES;
-
-const ALL_ATTRS: [AttributeChoice; 3] = [
-    AttributeChoice::Strength,
-    AttributeChoice::Dexterity,
-    AttributeChoice::Intelligence,
-];
+use super::staged_audit::{ATTRIBUTE_REQUIREMENT_CODES, PlanAuditor};
 
 pub(super) fn attr_code(attr: AttributeChoice) -> &'static str {
     match attr {
         AttributeChoice::Strength => "str",
         AttributeChoice::Dexterity => "dex",
         AttributeChoice::Intelligence => "int",
-    }
-}
-
-pub(super) fn attr_index(attr: AttributeChoice) -> usize {
-    match attr {
-        AttributeChoice::Strength => 0,
-        AttributeChoice::Dexterity => 1,
-        AttributeChoice::Intelligence => 2,
     }
 }
 
@@ -65,12 +47,12 @@ impl AttrDeficitSummary {
         let mut attrs: Vec<AttributeChoice> = ALL_ATTRS
             .into_iter()
             .filter(|&a| {
-                let i = attr_index(a);
+                let i = attr_rank(a);
                 self.shortfalls[i] > ATTR_EPS || self.warnings[i] > 0
             })
             .collect();
         attrs.sort_by(|&a, &b| {
-            let (ia, ib) = (attr_index(a), attr_index(b));
+            let (ia, ib) = (attr_rank(a), attr_rank(b));
             self.shortfalls[ib]
                 .total_cmp(&self.shortfalls[ia])
                 .then_with(|| self.warnings[ib].cmp(&self.warnings[ia]))
@@ -80,7 +62,7 @@ impl AttrDeficitSummary {
     }
 
     pub(super) fn improved_for(&self, prev: &Self, attr: AttributeChoice) -> bool {
-        let i = attr_index(attr);
+        let i = attr_rank(attr);
         self.shortfalls[i] + ATTR_EPS < prev.shortfalls[i]
             || (self.shortfalls[i] <= prev.shortfalls[i] + ATTR_EPS
                 && self.warnings[i] < prev.warnings[i])
@@ -88,7 +70,7 @@ impl AttrDeficitSummary {
 
     pub(super) fn other_regressed_vs(&self, prev: &Self, target: AttributeChoice) -> bool {
         ALL_ATTRS.into_iter().filter(|&a| a != target).any(|a| {
-            let i = attr_index(a);
+            let i = attr_rank(a);
             self.shortfalls[i] > prev.shortfalls[i] + ATTR_EPS
                 || self.warnings[i] > prev.warnings[i]
         })
@@ -132,7 +114,7 @@ fn accumulate_ws_reports(
         summary.shortfalls[2] = summary.shortfalls[2].max((ws.req_int - ws.int_val).max(0.0));
         for warn in &ws.requirement_warnings {
             if let Some((attr, name)) = parse_warning_attr_and_name(warn) {
-                let i = attr_index(attr);
+                let i = attr_rank(attr);
                 warn_counts[i] += 1;
                 if summary.req_names[i].is_none() {
                     summary.req_names[i] = name;
@@ -180,52 +162,30 @@ pub(super) fn apply_attr_flip(
     to_attr: AttributeChoice,
 ) -> BuildSpec {
     let mut next = spec.clone();
-    next.tree.attributes.str.retain(|&id| id != node_id);
-    next.tree.attributes.dex.retain(|&id| id != node_id);
-    next.tree.attributes.int.retain(|&id| id != node_id);
-    let dest = match to_attr {
-        AttributeChoice::Strength => &mut next.tree.attributes.str,
-        AttributeChoice::Dexterity => &mut next.tree.attributes.dex,
-        AttributeChoice::Intelligence => &mut next.tree.attributes.int,
-    };
-    dest.push(node_id);
-    dest.sort_unstable();
+    let attrs = &mut next.tree.attributes;
+    set_generic_attribute_choice(attrs, node_id, to_attr);
+    match to_attr {
+        AttributeChoice::Strength => attrs.str.sort_unstable(),
+        AttributeChoice::Dexterity => attrs.dex.sort_unstable(),
+        AttributeChoice::Intelligence => attrs.int.sort_unstable(),
+    }
     next
 }
 
 pub(super) fn audit_milestone(
     sup: &mut PobSupervisor,
-    p: &StagedAttrRepairParams<'_>,
+    p: &PlanAuditor<'_>,
     spec: &BuildSpec,
     milestone: &str,
 ) -> Result<AuditReport> {
-    let opts = AuditOptions {
-        profile: Some(p.profile.to_string()),
-        milestone: Some(milestone.to_string()),
-        strict_ws_pool: p.strict_ws_pool,
-        skip_starter_gear: false,
-    };
-    let ctx = AuditContext {
-        upstream: Some(p.upstream),
-        export_index: None,
-        skip_milestone_db_verify: true,
-    };
-    Ok(audit_spec_with_eval_and_context(
-        sup,
-        p.res,
-        p.source.to_string(),
-        p.input_format,
-        spec,
-        &opts,
-        ctx,
-    )
-    .with_context(|| format!("staged attribute repair: audit failed for {milestone}"))?
-    .report)
+    Ok(p.audit(sup, spec, milestone)
+        .with_context(|| format!("staged attribute repair: audit failed for {milestone}"))?
+        .report)
 }
 
 pub(super) fn audit_derived_act(
     sup: &mut PobSupervisor,
-    p: &StagedAttrRepairParams<'_>,
+    p: &PlanAuditor<'_>,
     spec: &BuildSpec,
     act_index: usize,
     act_name: &str,
@@ -255,7 +215,7 @@ pub(super) fn audit_derived_act(
 
 pub(super) fn rank_candidates_for_target(
     sup: &mut PobSupervisor,
-    p: &StagedAttrRepairParams<'_>,
+    p: &PlanAuditor<'_>,
     current_spec: &BuildSpec,
     candidates: &[GenericAttrNode],
     to_attr: AttributeChoice,
@@ -272,10 +232,7 @@ pub(super) fn rank_candidates_for_target(
     let floors = guardrail_profile.survivability_for_milestone(p.target_milestone)?;
     let generic_all = collect_allocated_generic_nodes(p.res.graph, current_spec);
     let assignments = build_assignment_map(current_spec, &generic_all);
-    let loaded_base = assignments.clone();
     let used_ws = active_weapon_sets_for_spec(current_spec);
-    let has_claimed_mana = spec_has_claimed_mana_sustain(current_spec, guardrail_profile);
-    let has_claimed_life = spec_has_claimed_life_sustain(current_spec, guardrail_profile);
     let boss_spec = boss_scoring_spec(current_spec);
     let boss_xml = buildspec_to_xml(&boss_spec, &milestone_ctx)
         .context("staged attribute repair: failed to render target boss XML")?;
@@ -284,31 +241,18 @@ pub(super) fn rank_candidates_for_target(
     let eval_ctx = AttrEvalCtx {
         boss_spec: &boss_spec,
         used_ws: &used_ws,
-        profile: guardrail_profile,
-        floors,
-        keys: p.res.keys,
-        has_claimed_mana,
-        has_claimed_life,
+        scoring: ObjectiveScoring::for_spec(current_spec, guardrail_profile, floors, p.res.keys),
     };
     let (base_state, clear_ratio, include_minion) =
         evaluate_initial_attr_state(sup, &eval_ctx, &milestone_ctx)?;
-    let delta_ctx = AttrDeltaContext::new(AttrDeltaParams {
-        boss_spec: &boss_spec,
-        used_ws: &used_ws,
-        profile: guardrail_profile,
-        floors,
-        keys: p.res.keys,
-        has_claimed_mana,
-        clear_ratio,
-        include_minion,
-    });
+    let delta_ctx = AttrDeltaContext::new(eval_ctx, clear_ratio, include_minion);
     let trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> =
         candidates.iter().map(|&n| vec![(n, to_attr)]).collect();
     let snaps = eval_attr_trials_batched(
         sup,
         &delta_ctx,
         candidates,
-        &loaded_base,
+        &assignments,
         &assignments,
         &trials,
     )?;

@@ -104,19 +104,15 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
     );
 
     core_skeletons.sort_by(|a, b| {
-        let a_notables = a
-            .nodes
-            .iter()
-            .filter(|&&nid| ctx.graph.node(nid).is_some_and(|n| n.is_notable))
-            .count();
-        let b_notables = b
-            .nodes
-            .iter()
-            .filter(|&&nid| ctx.graph.node(nid).is_some_and(|n| n.is_notable))
-            .count();
+        let notables = |c: &AscCandidate| {
+            c.nodes
+                .iter()
+                .filter(|&&nid| ctx.graph.node(nid).is_some_and(|n| n.is_notable))
+                .count()
+        };
         b.points_used
             .cmp(&a.points_used)
-            .then_with(|| b_notables.cmp(&a_notables))
+            .then_with(|| notables(b).cmp(&notables(a)))
             .then_with(|| a.cmp(b))
     });
     core_skeletons.dedup();

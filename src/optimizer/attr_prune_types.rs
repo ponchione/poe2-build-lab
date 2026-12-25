@@ -111,7 +111,7 @@ pub(super) fn pct_delta(cand: f64, base: f64) -> f64 {
     if !base.is_finite() || !cand.is_finite() || base.abs() <= 1e-9 {
         return 0.0;
     }
-    super::provenance::round_decimals((cand - base) / base * 100.0, 2)
+    crate::pob::headline::round_to((cand - base) / base * 100.0, 2)
 }
 
 pub(super) struct TrialOutcome<'a> {

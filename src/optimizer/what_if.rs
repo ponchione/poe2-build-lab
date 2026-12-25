@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, buildspec_to_xml, load_buildspec_input};
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
+use crate::guardrails::types::collect_allocated_passives;
 use crate::guardrails::{
     AuditResources, GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
     apply_requested_milestone_if_needed, primary_skill_group_for_ws,
@@ -15,12 +16,9 @@ use crate::guardrails::{
 use crate::pob::{DeltaOverride, PobSupervisor};
 use crate::tree::{PassiveGraph, validate_tree_inferred};
 
-use super::greedy::{
-    format_tree_violations, spec_has_claimed_life_sustain, spec_has_claimed_mana_sustain,
-};
 use super::greedy_support::enumerate_removable_set0_branches;
-use super::helpers::with_booted_supervisor;
-use super::objective::ObjectiveFlags;
+use super::helpers::{resolve_milestone_name, resolve_profile_name, with_booted_supervisor};
+use super::objective::ObjectiveScoring;
 use super::output_proj::{objective_delta_opts, validate_objective_keys};
 use super::types::ServiceInput;
 use super::what_if_patch::{NodePatch, PreparedPatch, prepare_patch};
@@ -111,11 +109,6 @@ pub struct WhatIfTimings {
     pub delta: u64,
 }
 
-fn non_empty(s: &str) -> Option<&str> {
-    let t = s.trim();
-    (!t.is_empty()).then_some(t)
-}
-
 fn validate_request(graph: &PassiveGraph, spec: &BuildSpec, opts: &WhatIfOptions) -> Result<()> {
     if opts.patches.is_empty() && !opts.explain {
         bail!("what_if requires at least one patch or explain=true");
@@ -126,15 +119,7 @@ fn validate_request(graph: &PassiveGraph, spec: &BuildSpec, opts: &WhatIfOptions
             opts.patches.len()
         );
     }
-    let allocated: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .chain(spec.tree.weapon_set_1.iter())
-        .chain(spec.tree.weapon_set_2.iter())
-        .chain(spec.tree.weapon_set_3.iter())
-        .copied()
-        .collect();
+    let allocated = collect_allocated_passives(spec, None);
     for (idx, patch) in opts.patches.iter().enumerate() {
         if patch.add.is_empty() && patch.remove.is_empty() {
             bail!("patch {idx} is empty");
@@ -177,26 +162,21 @@ pub fn what_if_with_supervisor(
     opts: &WhatIfOptions,
 ) -> Result<WhatIfReport> {
     let spec = input.spec;
-    let effective_milestone = opts
-        .milestone
-        .as_deref()
-        .or_else(|| non_empty(&spec.meta.milestone))
-        .unwrap_or(&res.milestones.default_milestone);
+    let effective_milestone = resolve_milestone_name(
+        opts.milestone.as_deref(),
+        spec,
+        &res.milestones.default_milestone,
+    );
     let milestone_profile = res.milestones.get(effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
-    let effective_profile = opts
-        .profile
-        .as_deref()
-        .or_else(|| non_empty(&spec.meta.profile))
-        .unwrap_or(&res.guardrails.default_profile);
+    let effective_profile = resolve_profile_name(
+        opts.profile.as_deref(),
+        spec,
+        &res.guardrails.default_profile,
+    );
     let guardrail_profile = res.guardrails.get(effective_profile)?;
     let floors = guardrail_profile.survivability_for_milestone(effective_milestone)?;
-    let flags = ObjectiveFlags {
-        clear_primary_dps_none: None,
-        has_claimed_mana_sustain: spec_has_claimed_mana_sustain(spec, guardrail_profile),
-        has_claimed_life_sustain: spec_has_claimed_life_sustain(spec, guardrail_profile),
-        keys_validated: true,
-    };
+    let scoring = ObjectiveScoring::for_spec(spec, guardrail_profile, floors, res.keys);
     validate_objective_keys(res.keys)?;
 
     let (grants, base_validation) =
@@ -204,7 +184,7 @@ pub fn what_if_with_supervisor(
     if !base_validation.legal {
         bail!(
             "base tree is illegal: {}",
-            format_tree_violations(&base_validation)
+            base_validation.format_violations(false)
         );
     }
     validate_request(res.graph, spec, opts)?;
@@ -271,7 +251,7 @@ pub fn what_if_with_supervisor(
 
     let scored = raw_results
         .iter()
-        .map(|dr| score_delta(dr, spec, guardrail_profile, floors, res.keys, flags))
+        .map(|dr| score_delta(dr, spec, &scoring))
         .collect::<Result<Vec<_>>>()?;
 
     let req_set: BTreeSet<u32> = spec.tree.required.iter().copied().collect();

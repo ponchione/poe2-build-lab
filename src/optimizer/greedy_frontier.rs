@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::buildspec::BuildSpec;
+use crate::guardrails::types::collect_allocated_passives;
 use crate::tree::item_effects::collect_radius_allocatable_set0_nodes;
 use crate::tree::{AscendancyTreeInfo, EngineTreeGrants, PassiveGraph, PassiveNode};
 
 use super::greedy::{CandidateTargetKind, PathBundle};
 use super::greedy_fast::collect_connected_subset;
+use super::greedy_support::{main_tree_roots, set0_main_nodes, weapon_set_nodes};
 
 /// Enumerates all legal Weapon Set 0 candidate path bundles (notables, keystones, and jewel
 /// sockets) reachable from the spec's current Set-0 tree within `max_cost` points.
@@ -282,41 +284,13 @@ pub(crate) fn build_frontier_context<'a>(
 ) -> Option<FrontierContext<'a>> {
     let class_info = graph.class(&spec.character.class)?;
     let asc_info = graph.class_ascendancy(class_info, &spec.character.ascendancy);
-    let main_roots: BTreeSet<u32> = std::iter::once(class_info.start_node_id)
-        .chain(
-            engine_grants
-                .alternate_class_start_nodes
-                .iter()
-                .copied()
-                .filter(|&alt| graph.node(alt).is_some_and(PassiveNode::is_class_start)),
-        )
-        .collect();
-    let ws_non_zero: BTreeSet<u32> = spec
-        .tree
-        .weapon_set_1
-        .iter()
-        .chain(&spec.tree.weapon_set_2)
-        .chain(&spec.tree.weapon_set_3)
-        .copied()
-        .collect();
-    let alloc_main_set0: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .copied()
-        .filter(|&id| {
-            !ws_non_zero.contains(&id)
-                && graph.node(id).is_some_and(|n| {
-                    n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted
-                })
-        })
-        .collect();
+    let main_roots = main_tree_roots(graph, spec, engine_grants);
+    let alloc_main_set0 = set0_main_nodes(graph, spec);
     let all_allocated_and_roots: BTreeSet<u32> = main_roots
         .iter()
         .copied()
         .chain(asc_info.map(|a| a.start_node_id))
-        .chain(spec.tree.nodes.iter().copied())
-        .chain(ws_non_zero.iter().copied())
+        .chain(collect_allocated_passives(spec, None))
         .collect();
     let connected_main_set0 = collect_connected_subset(graph, &main_roots, &alloc_main_set0);
     let radius_allocatable = collect_radius_allocatable_set0_nodes(
@@ -332,7 +306,7 @@ pub(crate) fn build_frontier_context<'a>(
         alloc_main_set0,
         connected_main_set0,
         radius_allocatable,
-        ws_non_zero,
+        ws_non_zero: weapon_set_nodes(spec),
         all_allocated_and_roots,
         variants: &spec.tree.variants,
         blocked_nodes,

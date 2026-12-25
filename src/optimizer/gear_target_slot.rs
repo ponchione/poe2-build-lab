@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::buildspec::BuildSpec;
+use crate::guardrails::roll_mod_line;
 use crate::guardrails::starter_catalog::{DbBaseEntry, DbModEntry, StarterGearCatalog};
 use crate::guardrails::starter_craft::default_base_type_for_slot;
 use crate::guardrails::types::parse_raw_item_header;
-use crate::guardrails::{GuardrailProfile, OutputKeyRegistry, SurvivabilityFloors, roll_mod_line};
 use crate::pob::{DeltaOverride, PobSupervisor};
 
 use super::gear_target::SlotCtx;
@@ -14,9 +14,9 @@ use super::gear_target_types::{
     GearGain, GearGoal, GearPickup, GearTarget, GearTargetAffix, GearTargetBase,
 };
 use super::objective::{
-    ObjectiveFlags, ObjectiveMetrics, ObjectiveOutputs, evaluate_outputs_objective_fast,
+    ObjectiveMetrics, ObjectiveOutputs, ObjectiveScoring, evaluate_outputs_objective_fast,
 };
-use super::output_proj::objective_delta_opts;
+use super::output_proj::{check_result_count, objective_delta_opts};
 use super::slot_priority::MIN_SCORE_PCT;
 
 const MAX_AFFIXES_PER_KIND: usize = 3;
@@ -28,10 +28,7 @@ const PICKUP_MIN_SHARE_OF_BEST: f64 = 0.5;
 
 pub(super) struct Scorer<'a> {
     pub(super) spec: &'a BuildSpec,
-    pub(super) profile: &'a GuardrailProfile,
-    pub(super) floors: &'a SurvivabilityFloors,
-    pub(super) keys: &'a OutputKeyRegistry,
-    pub(super) flags: ObjectiveFlags,
+    pub(super) scoring: ObjectiveScoring<'a>,
     pub(super) base_ov: DeltaOverride,
 }
 
@@ -53,23 +50,15 @@ impl Scorer<'_> {
         let results = sup
             .delta_with_options(&overrides, &objective_delta_opts(true, false))
             .with_context(|| format!("PoB2 delta batch failed for {slot} gear targets"))?;
-        if results.len() != overrides.len() {
-            bail!(
-                "PoB2 worker returned {} results for {} {slot} gear targets",
-                results.len(),
-                overrides.len()
-            );
-        }
+        check_result_count(&results, &overrides, &format!("{slot} gear targets"))?;
         results
             .iter()
             .map(|r| {
                 evaluate_outputs_objective_fast(
+                    &self.scoring,
                     self.spec,
-                    self.profile,
-                    self.floors,
-                    self.keys,
                     ObjectiveOutputs::from_delta(r),
-                    self.flags,
+                    None,
                 )
             })
             .collect()

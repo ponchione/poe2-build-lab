@@ -6,9 +6,9 @@ use crate::config::WorkspacePaths;
 use crate::tree::{EngineTreeGrants, PassiveGraph, PointBudgetSummary};
 
 use super::branches::enumerate_set0_leaf_branches;
-use super::budget::{non_free_node_count, projected_total_points_after_plan};
+use super::budget::projected_total_points_after_plan;
 use super::expansion::{enumerate_all_ws_expansion_bundles, order_expansion_bundles_for_ws};
-use super::types::{CandidateMovePlan, WsExpansionBundle};
+use super::types::{CandidateMovePlan, PlannedExpansion, WeaponSetMoveKind, WsExpansionBundle};
 
 fn enumerate_ws_expansion_bundles(
     graph: &PassiveGraph,
@@ -92,9 +92,15 @@ fn projected_total_points_after_plan_tracks_shedding_and_refill_exactly() {
         .next()
         .expect("expansion bundle");
 
-    let a_len = non_free_node_count(&graph, &branch_a.node_ids);
-    let b_len = non_free_node_count(&graph, &branch_b.node_ids);
-    let exp_len = non_free_node_count(&graph, &bundle.node_ids);
+    let a_len = graph.paid_main_node_count(branch_a.node_ids.iter().copied());
+    let b_len = graph.paid_main_node_count(branch_b.node_ids.iter().copied());
+    let exp_len = graph.paid_main_node_count(bundle.node_ids.iter().copied());
+
+    let expansion = PlannedExpansion {
+        target_ws: 1,
+        bundle,
+        chosen_attributes: BTreeMap::new(),
+    };
 
     let balanced_budget = PointBudgetSummary {
         main_set0_used: 112,
@@ -109,11 +115,13 @@ fn projected_total_points_after_plan_tracks_shedding_and_refill_exactly() {
     let dual_proj = projected_total_points_after_plan(
         &graph,
         &balanced_budget,
-        &CandidateMovePlan::DualSplit {
-            ws_a: 1,
-            branch_a: branch_a.clone(),
-            ws_b: 2,
-            branch_b: branch_b.clone(),
+        &CandidateMovePlan {
+            kind: WeaponSetMoveKind::DualBranchSplit,
+            moves: vec![
+                (1, branch_a.node_ids.clone()),
+                (2, branch_b.node_ids.clone()),
+            ],
+            expansion: None,
             priority_score: 0.0,
         },
     );
@@ -122,10 +130,10 @@ fn projected_total_points_after_plan_tracks_shedding_and_refill_exactly() {
     let expand_proj = projected_total_points_after_plan(
         &graph,
         &balanced_budget,
-        &CandidateMovePlan::Expand {
-            target_ws: 1,
-            bundle: bundle.clone(),
-            chosen_attributes: BTreeMap::new(),
+        &CandidateMovePlan {
+            kind: WeaponSetMoveKind::ExpandWeaponSet,
+            moves: Vec::new(),
+            expansion: Some(expansion.clone()),
             priority_score: 1.0,
         },
     );
@@ -143,9 +151,10 @@ fn projected_total_points_after_plan_tracks_shedding_and_refill_exactly() {
     let pure_move_proj = projected_total_points_after_plan(
         &graph,
         &asymmetric_budget,
-        &CandidateMovePlan::PureMove {
-            target_ws: 2,
-            branch: branch_b.clone(),
+        &CandidateMovePlan {
+            kind: WeaponSetMoveKind::MoveBranchToWeaponSet,
+            moves: vec![(2, branch_b.node_ids.clone())],
+            expansion: None,
             priority_score: 1.0,
         },
     );
@@ -154,12 +163,10 @@ fn projected_total_points_after_plan_tracks_shedding_and_refill_exactly() {
     let paired_proj = projected_total_points_after_plan(
         &graph,
         &balanced_budget,
-        &CandidateMovePlan::PairedSplit {
-            moved_to_ws: 2,
-            branch: branch_b,
-            added_to_ws: 1,
-            bundle,
-            chosen_attributes: BTreeMap::new(),
+        &CandidateMovePlan {
+            kind: WeaponSetMoveKind::SplitAndExpand,
+            moves: vec![(2, branch_b.node_ids)],
+            expansion: Some(expansion),
             priority_score: 1.0,
         },
     );

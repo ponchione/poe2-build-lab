@@ -10,6 +10,7 @@ use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml, load_build
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::eval::InputFormat;
+use crate::guardrails::types::collect_allocated_passives;
 use crate::guardrails::{
     AuditResources, FindingSeverity, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
     Pass1CoverageReport, StarterGearProfileFile, charm_limit_pass1, run_pass1_coverage,
@@ -27,15 +28,20 @@ use super::provenance::PickProvenance;
 use super::provenance_read::write_pick_provenance;
 use super::types::AscendancyMode;
 
-/// Writes a `BuildSpec` to `path` (`.json` -> pretty JSON, otherwise pretty TOML), creating
-/// parent directories if needed.
-pub fn write_buildspec_file(spec: &BuildSpec, path: &Path) -> Result<()> {
+pub(super) fn create_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create parent directory for {}", path.display()))?;
     }
+    Ok(())
+}
+
+/// Writes a `BuildSpec` to `path` (`.json` -> pretty JSON, otherwise pretty TOML), creating
+/// parent directories if needed.
+pub fn write_buildspec_file(spec: &BuildSpec, path: &Path) -> Result<()> {
+    create_parent_dir(path)?;
     let is_json = path
         .extension()
         .and_then(|s| s.to_str())
@@ -166,15 +172,7 @@ pub(super) fn build_preflight_spec_for_pass1(
         });
     }
 
-    let alloc_set: BTreeSet<u32> = pre
-        .tree
-        .nodes
-        .iter()
-        .chain(pre.tree.weapon_set_1.iter())
-        .chain(pre.tree.weapon_set_2.iter())
-        .chain(pre.tree.weapon_set_3.iter())
-        .copied()
-        .collect();
+    let alloc_set = collect_allocated_passives(&pre, None);
     let has_all_required = pre.tree.required.iter().all(|id| alloc_set.contains(id));
     let (mut result_spec, solved_backbone) = if has_all_required
         && validate_tree_inferred(graph, &pre, milestone_ctx, strict_ws_pool)
@@ -293,5 +291,14 @@ pub(super) fn format_unverified_abort_reason(pass1: &Pass1CoverageReport) -> Str
             "refused to optimize engine_unverified build (§6.6): {} (pass --allow-unverified to override for exploratory runs)",
             reasons.join("; ")
         )
+    }
+}
+
+/// Rounds to three decimals and keeps non-finite values.
+pub(crate) fn round3(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 1000.0).round() / 1000.0
+    } else {
+        v
     }
 }

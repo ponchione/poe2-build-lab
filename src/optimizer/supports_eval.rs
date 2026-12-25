@@ -10,6 +10,7 @@ use crate::pob::{
     PobSupervisor,
 };
 
+use super::output_proj::player_or_minion_dps;
 use super::supports::{SupportCandidate, SupportEvaluation, SupportRankMetric, SupportRankOptions};
 
 #[derive(Debug, Clone, Copy)]
@@ -62,24 +63,8 @@ impl SupportMetrics {
         req: impl Fn(&str) -> Result<f64>,
         req_fb: impl Fn(&str, &str) -> Result<f64>,
     ) -> Result<Self> {
-        let player_combined = opt("CombinedDPS")?.unwrap_or(0.0);
-        let player_total = opt("TotalDPS")?.unwrap_or(0.0);
-        let player_dot = opt("TotalDotDPS")?.unwrap_or(0.0);
-
-        let (combined_dps, total_dps, total_dot_dps) = if player_combined.abs() <= 1e-9
-            && player_total.abs() <= 1e-9
-            && player_dot.abs() <= 1e-9
-            && let Some(minion) = minion_outputs
-        {
-            let m_total = minion_optional_f64(keys, minion, "TotalDPS")?.unwrap_or(0.0);
-            let m_dot = minion_optional_f64(keys, minion, "TotalDotDPS")?.unwrap_or(0.0);
-            let m_combined =
-                minion_optional_f64(keys, minion, "CombinedDPS")?.unwrap_or(m_total + m_dot);
-            (m_combined, m_total, m_dot)
-        } else {
-            (player_combined, player_total, player_dot)
-        };
-
+        let (combined_dps, total_dps, total_dot_dps) =
+            player_or_minion_dps(keys, minion_outputs, &opt)?;
         Ok(Self {
             full_dps: opt("FullDPS")?.unwrap_or(0.0),
             combined_dps,
@@ -310,9 +295,7 @@ fn build_support_evaluation(
     let spirit_non_negative_after = cand_snap.spirit_unreserved >= -1e-6;
     let mana_non_negative_after = cand_snap.mana_unreserved >= -1e-6;
 
-    let score = compute_support_score(metric, &full_dps, &combined_dps, &total_dps, &total_dot_dps);
-
-    SupportEvaluation {
+    let mut evaluation = SupportEvaluation {
         rank: 0,
         gem_id: cand.gem_id.clone(),
         variant_id: cand.variant_id.clone(),
@@ -345,35 +328,11 @@ fn build_support_evaluation(
         conditional_lines: cand.conditional_lines.clone(),
         coverage_status,
         unsupported_lines,
-        score,
-    }
-}
-
-fn compute_support_score(
-    metric: SupportRankMetric,
-    full_dps: &MetricDelta,
-    combined_dps: &MetricDelta,
-    total_dps: &MetricDelta,
-    total_dot_dps: &MetricDelta,
-) -> f64 {
-    let raw = match metric {
-        SupportRankMetric::CombinedDps => combined_dps.delta,
-        SupportRankMetric::FullDps => full_dps.delta,
-        SupportRankMetric::TotalDps => total_dps.delta,
-        SupportRankMetric::TotalDotDps => total_dot_dps.delta,
+        score: f64::NEG_INFINITY,
     };
-    if raw.is_finite() {
-        raw
-    } else {
-        f64::NEG_INFINITY
+    let gain = evaluation.metric_delta(metric).delta;
+    if gain.is_finite() {
+        evaluation.score = gain;
     }
-}
-
-fn minion_optional_f64(
-    keys: &OutputKeyRegistry,
-    minion: &BTreeMap<String, OutputScalar>,
-    key: &str,
-) -> Result<Option<f64>> {
-    keys.verify_numeric_key(key)?;
-    Ok(minion.get(key).and_then(OutputScalar::as_f64))
+    evaluation
 }

@@ -15,6 +15,7 @@ mod tests;
 pub(crate) use branches::enumerate_removable_set0_branches;
 pub use branches::enumerate_set0_leaf_branches;
 pub use optimize::optimize_weapon_set_split;
+pub(crate) use types::RemovableBranch;
 pub use types::{
     LeafBranchCandidate, WeaponSetMoveKind, WeaponSetSplitMove, WeaponSetSplitOptions,
     WeaponSetSplitReport, WeaponSetSplitResources, WsExpansionBundle,

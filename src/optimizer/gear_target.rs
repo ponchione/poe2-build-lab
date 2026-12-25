@@ -11,8 +11,7 @@ use crate::pob::{DeltaOverride, PobSupervisor};
 
 use super::gear_target_slot::{Scorer, SlotPick, can_hold, item_base, same_class};
 use super::gear_target_types::{GearPlan, GearTarget};
-use super::greedy::{spec_has_claimed_life_sustain, spec_has_claimed_mana_sustain};
-use super::objective::ObjectiveFlags;
+use super::objective::ObjectiveScoring;
 use super::output_proj::validate_objective_keys;
 use super::sensitivity::SensitivityReport;
 use super::slot_priority::{ARMOUR_AND_JEWELLERY_SLOTS, MIN_SCORE_PCT, weapon_slots};
@@ -46,15 +45,12 @@ pub(super) fn find_gear_targets(
     validate_objective_keys(env.keys)?;
     let scorer = Scorer {
         spec,
-        profile,
-        floors: profile.survivability_for_milestone(&report.milestone)?,
-        keys: env.keys,
-        flags: ObjectiveFlags {
-            clear_primary_dps_none: None,
-            has_claimed_mana_sustain: spec_has_claimed_mana_sustain(spec, profile),
-            has_claimed_life_sustain: spec_has_claimed_life_sustain(spec, profile),
-            keys_validated: true,
-        },
+        scoring: ObjectiveScoring::for_spec(
+            spec,
+            profile,
+            profile.survivability_for_milestone(&report.milestone)?,
+            env.keys,
+        ),
         base_ov: DeltaOverride {
             weapon_set: Some(report.weapon_set),
             main_socket_group: Some(report.main_socket_group),

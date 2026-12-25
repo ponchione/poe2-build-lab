@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::BuildSpec;
 use crate::guardrails::starter_catalog::DbBaseEntry;
 
+use super::helpers::round3;
 use super::objective::ObjectiveMetrics;
-use super::slot_priority::round3;
 
 /// The planned build that gear targets aim at.
 #[derive(Debug, Clone)]

@@ -10,7 +10,7 @@ use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::guardrails::pass5_resources::{SustainResource, claimed_flask_slots};
 use crate::guardrails::{
     BenchmarkJewelTemplate, GuardrailProfile, OutputKeyRegistry, StarterGearProfileFile,
-    SurvivabilityFloors, primary_skill_group_for_ws,
+    primary_skill_group_for_ws,
 };
 use crate::pob::{
     AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput, OutputScalar,
@@ -35,21 +35,21 @@ use super::greedy_search::{
     classify_candidate_tier, cmp_f64_with_eps,
 };
 use super::greedy_support::{
-    JewelProbeEnv, fallback_attribute_for_class_name, select_fixed_benchmark_jewel,
-    slot_benchmark_jewel,
+    JewelProbeEnv, apply_branch_removal, select_fixed_benchmark_jewel, slot_benchmark_jewel,
+    spec_ascendancy_id,
 };
 pub(crate) use super::greedy_support::{
     assign_deficit_attributes, default_attribute_for_class, normalize_generic_attributes,
     set_generic_attribute_choice,
 };
 use super::helpers::validate_exploration_noise;
-pub(crate) use super::objective::{ObjectiveFlags, SCORE_EPS, evaluate_outputs_objective_fast};
 pub use super::objective::{ObjectiveMetrics, ObjectiveOutputs, evaluate_outputs_objective};
+pub(crate) use super::objective::{ObjectiveScoring, SCORE_EPS, evaluate_outputs_objective_fast};
 use super::output_proj::{
     clear_dps_delta_opts, clear_dps_eval_opts, objective_delta_opts, objective_eval_opts,
     validate_objective_keys,
 };
-use super::types::{BundleScoreEnv, StageEvalEnv};
+use super::types::StageEvalEnv;
 
 pub(crate) fn extract_minion_dps(
     keys: &OutputKeyRegistry,
@@ -146,19 +146,31 @@ pub(crate) fn spec_has_claimed_life_sustain(spec: &BuildSpec, profile: &Guardrai
     !claimed_flask_slots(spec, profile, SustainResource::Life).is_empty()
 }
 
-/// Measures the exact `CombinedDPS` (falling back to `minion_outputs` for minion skills, H18) of
-/// `clear_primary` with `enemyIsBoss = "None"` (§6.10) on the currently loaded worker state via
-/// non-mutating Tier A `DeltaOverride.enemy_is_boss`.
-pub fn measure_clear_primary_none_dps(
-    sup: &mut PobSupervisor,
-    spec: &BuildSpec,
-    milestone: &MilestoneContext,
-    keys: &OutputKeyRegistry,
-) -> Result<Option<(f64, f64)>> {
-    measure_clear_primary_none_dps_opt(sup, spec, milestone, keys, true, None)
+/// Override that measures `clear_primary` alone. `enemy_is_boss` replaces the milestone's enemy.
+pub(crate) fn clear_dps_override(
+    (clear_group, clear_ws): (usize, u8),
+    enemy_is_boss: Option<&str>,
+) -> DeltaOverride {
+    DeltaOverride {
+        weapon_set: Some(clear_ws),
+        main_socket_group: Some(clear_group),
+        use_full_dps: Some(false),
+        skip_ehp: Some(true),
+        enemy_is_boss: enemy_is_boss.map(ToString::to_string),
+        ..Default::default()
+    }
 }
 
-pub(crate) fn measure_clear_primary_none_dps_opt(
+/// The `enemy_is_boss` override `clear_primary` needs, or `None` when the milestone has no boss.
+pub(crate) fn none_boss_override(milestone: &MilestoneContext) -> Option<&'static str> {
+    (!milestone.enemy_is_boss.eq_ignore_ascii_case("None")).then_some("None")
+}
+
+/// Measures the exact `CombinedDPS` (falling back to `minion_outputs` for minion skills, H18) of
+/// `clear_primary` with `enemyIsBoss = "None"` (§6.10) on the currently loaded worker state via
+/// non-mutating Tier A `DeltaOverride.enemy_is_boss`. The second value is the DPS against the
+/// milestone's enemy, or the first one again when `need_boss_dps` is false.
+pub fn measure_clear_primary_none_dps(
     sup: &mut PobSupervisor,
     spec: &BuildSpec,
     milestone: &MilestoneContext,
@@ -166,14 +178,15 @@ pub(crate) fn measure_clear_primary_none_dps_opt(
     need_boss_dps: bool,
     primary_eval_hint: Option<&EvalOutput>,
 ) -> Result<Option<(f64, f64)>> {
-    let Some((clear_group, clear_ws)) = find_clear_primary_group(spec) else {
+    let Some(clear) = find_clear_primary_group(spec) else {
         return Ok(None);
     };
+    let (clear_group, clear_ws) = clear;
     let hint_matches = primary_eval_hint
         .filter(|ev| ev.weapon_set == clear_ws && ev.main_socket_group == clear_group);
     let include_minion = hint_matches.is_none_or(|ev| ev.minion_outputs.is_some());
 
-    if milestone.enemy_is_boss.eq_ignore_ascii_case("None") {
+    if none_boss_override(milestone).is_none() {
         let dps = if let Some(ev) = hint_matches {
             eval_combined_or_minion_dps(keys, ev)?
         } else {
@@ -189,38 +202,23 @@ pub(crate) fn measure_clear_primary_none_dps_opt(
         return Ok(Some((dps, dps)));
     }
 
-    let make_ov = |enemy_is_boss: Option<String>| DeltaOverride {
-        weapon_set: Some(clear_ws),
-        main_socket_group: Some(clear_group),
-        use_full_dps: Some(false),
-        skip_ehp: Some(true),
-        enemy_is_boss,
-        ..Default::default()
-    };
+    let none_ov = clear_dps_override(clear, Some("None"));
     let delta_opts = clear_dps_delta_opts(include_minion);
 
-    if !need_boss_dps {
+    if !need_boss_dps || hint_matches.is_some() {
+        let boss_dps = hint_matches
+            .filter(|_| need_boss_dps)
+            .map(|ev| eval_combined_or_minion_dps(keys, ev))
+            .transpose()?;
         let results = sup
-            .delta_with_options(&[make_ov(Some("None".to_string()))], &delta_opts)
+            .delta_with_options(&[none_ov], &delta_opts)
             .context("failed to evaluate clear_primary with enemyIsBoss='None'")?;
         let none_dps = delta_combined_or_minion_dps(keys, &results[0])?;
-        return Ok(Some((none_dps, none_dps)));
-    }
-
-    if let Some(ev) = hint_matches {
-        let boss_dps = eval_combined_or_minion_dps(keys, ev)?;
-        let results = sup
-            .delta_with_options(&[make_ov(Some("None".to_string()))], &delta_opts)
-            .context("failed to evaluate clear_primary with enemyIsBoss='None'")?;
-        let none_dps = delta_combined_or_minion_dps(keys, &results[0])?;
-        return Ok(Some((none_dps, boss_dps)));
+        return Ok(Some((none_dps, boss_dps.unwrap_or(none_dps))));
     }
 
     let results = sup
-        .delta_with_options(
-            &[make_ov(None), make_ov(Some("None".to_string()))],
-            &delta_opts,
-        )
+        .delta_with_options(&[clear_dps_override(clear, None), none_ov], &delta_opts)
         .context("failed to evaluate clear_primary boss and none DPS")?;
     let boss_dps = delta_combined_or_minion_dps(keys, &results[0])?;
     let none_dps = delta_combined_or_minion_dps(keys, &results[1])?;
@@ -333,7 +331,8 @@ impl Default for GreedyFillConfig {
     }
 }
 
-fn bundle_add_nodes_and_attrs(
+/// Picks Str/Dex/Int for a bundle's generic attribute nodes and builds its Tier A node additions.
+pub(crate) fn bundle_add_nodes_and_attrs(
     bundle: &PathBundle,
     base_metrics: &ObjectiveMetrics,
     fallback: AttributeChoice,
@@ -345,16 +344,17 @@ fn bundle_add_nodes_and_attrs(
         base_metrics.int_deficit,
         fallback,
     );
-    let add_nodes = bundle
-        .nodes
+    (set0_node_adds(&bundle.nodes, &chosen_attrs), chosen_attrs)
+}
+
+fn set0_node_adds(nodes: &[u32], attrs: &BTreeMap<u32, AttributeChoice>) -> Vec<DeltaNodeAdd> {
+    nodes
         .iter()
-        .copied()
-        .map(|nid| match chosen_attrs.get(&nid) {
-            Some(&choice) => DeltaNodeAdd::with_attribute(nid, 0, choice.as_str()),
+        .map(|&nid| match attrs.get(&nid) {
+            Some(choice) => DeltaNodeAdd::with_attribute(nid, 0, choice.as_str()),
             None => DeltaNodeAdd::global(nid),
         })
-        .collect();
-    (add_nodes, chosen_attrs)
+        .collect()
 }
 
 fn benchmark_rep_item(
@@ -378,49 +378,43 @@ fn benchmark_rep_item(
 /// so empty jewel sockets (including Jewel-behind-Notable sockets) receive full credit (§6.10).
 pub fn score_candidate_bundles(
     sup: &mut PobSupervisor,
-    env: &BundleScoreEnv<'_>,
+    stage: &StageEvalEnv<'_>,
+    spec: &BuildSpec,
+    base_metrics: &ObjectiveMetrics,
+    benchmark_jewel: Option<&BenchmarkJewelTemplate>,
     bundles: &[PathBundle],
-) -> Result<(Vec<ScoredBundle>, usize)> {
-    validate_objective_keys(env.keys)?;
-    let has_claimed_mana = spec_has_claimed_mana_sustain(env.spec, env.profile);
-    let has_claimed_life = spec_has_claimed_life_sustain(env.spec, env.profile);
+) -> Result<Vec<ScoredBundle>> {
+    validate_objective_keys(stage.keys)?;
+    let floors = stage
+        .profile
+        .survivability_for_milestone(&stage.milestone.name)?;
     let req = BundleScoreRequest {
-        spec: env.spec,
-        profile: env.profile,
-        floors: env.floors,
-        keys: env.keys,
-        base_metrics: env.base_metrics,
-        benchmark_jewel: env.benchmark_jewel,
-        clear_scaling_ratio: env.clear_scaling_ratio,
-        need_clear_delta: env.need_clear_delta,
-        graph: None,
-        milestone_ctx: None,
+        graph: stage.graph,
+        boss_ctx: &BossViewContext {
+            milestone_ctx: &stage.milestone.to_milestone_context(),
+            scoring: ObjectiveScoring::for_spec(spec, stage.profile, floors, stage.keys),
+        },
+        spec,
+        base_metrics,
+        base_raw: &BaseRawScalarSnapshot::default(),
+        benchmark_jewel,
+        need_clear_delta: false,
         pending_adds: &[],
         include_minion: true,
-        has_claimed_mana,
-        has_claimed_life,
-        base_raw: None,
     };
-    let (scored, _, evals) = score_candidate_bundles_internal(sup, &req, bundles, None)?;
-    Ok((scored, evals))
+    Ok(score_bundles(sup, &req, bundles, None)?.0)
 }
 
 struct BundleScoreRequest<'a> {
+    graph: &'a PassiveGraph,
+    boss_ctx: &'a BossViewContext<'a>,
     spec: &'a BuildSpec,
-    profile: &'a GuardrailProfile,
-    floors: &'a SurvivabilityFloors,
-    keys: &'a OutputKeyRegistry,
     base_metrics: &'a ObjectiveMetrics,
+    base_raw: &'a BaseRawScalarSnapshot,
     benchmark_jewel: Option<&'a BenchmarkJewelTemplate>,
-    clear_scaling_ratio: Option<f64>,
     need_clear_delta: bool,
-    graph: Option<&'a PassiveGraph>,
-    milestone_ctx: Option<&'a MilestoneContext>,
     pending_adds: &'a [DeltaNodeAdd],
     include_minion: bool,
-    has_claimed_mana: bool,
-    has_claimed_life: bool,
-    base_raw: Option<&'a BaseRawScalarSnapshot>,
 }
 
 struct GreedyScoringContext<'a> {
@@ -448,6 +442,7 @@ pub(crate) struct GreedyFillEnv<'a> {
     pub(crate) initial_user_jewels: &'a BTreeSet<u32>,
 }
 
+#[derive(Clone)]
 pub(crate) struct GreedyLoopState {
     pub(crate) spec: BuildSpec,
     pub(crate) engine_grants: EngineTreeGrants,
@@ -465,7 +460,77 @@ pub(crate) struct GreedyLoopState {
     pub(crate) pending_adds: Vec<DeltaNodeAdd>,
 }
 
-fn score_candidate_bundles_internal(
+impl GreedyLoopState {
+    /// Unspent Set 0 points under the milestone's cap and the configured `max_main_points`.
+    pub(crate) fn remaining_points(&self, config: &GreedyFillConfig) -> u32 {
+        compute_set0_budget_cap(&self.validation, config.max_main_points)
+            .saturating_sub(self.validation.budget.main_set0_used)
+    }
+
+    /// Allocates `nodes` in the given order with their generic attribute choices.
+    pub(crate) fn allocate(
+        &mut self,
+        graph: &PassiveGraph,
+        nodes: &[u32],
+        attributes: &BTreeMap<u32, AttributeChoice>,
+    ) {
+        let mut node_set: BTreeSet<u32> = self.spec.tree.nodes.iter().copied().collect();
+        for &nid in nodes {
+            if node_set.insert(nid) {
+                self.allocation_order.push(nid);
+            }
+        }
+        self.spec.tree.nodes = node_set.into_iter().collect();
+        for (&nid, &choice) in attributes {
+            set_generic_attribute_choice(&mut self.spec.tree.attributes, nid, choice);
+        }
+        normalize_generic_attributes(graph, &mut self.spec);
+    }
+
+    pub(crate) fn revalidate(&mut self, env: &GreedyFillEnv<'_>) {
+        (self.engine_grants, self.validation) = validate_tree_inferred(
+            env.graph,
+            &self.spec,
+            env.boss_ctx.milestone_ctx,
+            env.config.strict_ws_pool,
+        );
+    }
+
+    /// The state after removing `node_ids`, or `None` when that tree is illegal. The metrics are
+    /// still the ones from before the removal until [`Self::sync_boss_view`] runs.
+    pub(crate) fn without_nodes(&self, env: &GreedyFillEnv<'_>, node_ids: &[u32]) -> Option<Self> {
+        let mut trial = self.clone();
+        apply_branch_removal(
+            env.graph,
+            &mut trial.spec,
+            node_ids,
+            env.initial_user_jewels,
+            &mut trial.benchmark_jewel_sockets,
+        );
+        trial.allocation_order.retain(|id| !node_ids.contains(id));
+        trial.zero_score_targets.clear();
+        trial.revalidate(env);
+        trial.validation.legal.then_some(trial)
+    }
+
+    /// Loads the committed tree, including pending additions, and measures the baseline again.
+    pub(crate) fn sync_boss_view(
+        &mut self,
+        env: &GreedyFillEnv<'_>,
+        sup: &mut PobSupervisor,
+    ) -> Result<()> {
+        self.pending_adds.clear();
+        (self.base_metrics, self.base_raw, self.include_minion) = load_and_eval_boss_view(
+            sup,
+            &self.spec,
+            env.boss_ctx,
+            &mut self.tier_c_verifications,
+        )?;
+        Ok(())
+    }
+}
+
+fn score_bundles(
     sup: &mut PobSupervisor,
     req: &BundleScoreRequest<'_>,
     bundles: &[PathBundle],
@@ -478,7 +543,7 @@ fn score_candidate_bundles_internal(
     let primary_ws = req.spec.character.weapon_set.clamp(1, 3);
     let primary_group = primary_skill_group_for_ws(req.spec, primary_ws);
     let clear_info = find_clear_primary_group(req.spec);
-    let fallback_attr = fallback_attribute_for_class_name(req.graph, &req.spec.character.class);
+    let fallback_attr = default_attribute_for_class(req.graph, &req.spec.character.class);
 
     let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(bundles.len());
     let mut clear_overrides: Vec<DeltaOverride> = Vec::new();
@@ -486,23 +551,15 @@ fn score_candidate_bundles_internal(
     let mut chosen_attrs_per_bundle: Vec<BTreeMap<u32, AttributeChoice>> =
         Vec::with_capacity(bundles.len());
 
-    let use_true_none_clear = req
-        .milestone_ctx
-        .is_some_and(|ctx| !ctx.enemy_is_boss.eq_ignore_ascii_case("None"));
+    let clear_enemy = none_boss_override(req.boss_ctx.milestone_ctx);
 
     for bundle in bundles {
         let (bundle_adds, chosen_attrs) =
             bundle_add_nodes_and_attrs(bundle, req.base_metrics, fallback_attr);
         chosen_attrs_per_bundle.push(chosen_attrs);
 
-        let add_nodes = if req.pending_adds.is_empty() {
-            bundle_adds
-        } else {
-            let mut merged = Vec::with_capacity(req.pending_adds.len() + bundle_adds.len());
-            merged.extend_from_slice(req.pending_adds);
-            merged.extend(bundle_adds);
-            merged
-        };
+        let mut add_nodes = req.pending_adds.to_vec();
+        add_nodes.extend(bundle_adds);
 
         let (rep_slot_name, rep_item_raw) =
             benchmark_rep_item(bundle.benchmark_socket_id, req.benchmark_jewel);
@@ -511,22 +568,13 @@ fn score_candidate_bundles_internal(
             && req.spec.objective.clear_dps_floor > 0.0
             && (req.need_clear_delta || bundle.target_kind == CandidateTargetKind::Keystone);
 
-        if should_eval_clear && let Some((clear_group, clear_ws)) = clear_info {
+        if should_eval_clear && let Some(clear) = clear_info {
             let c_idx = clear_overrides.len();
             clear_overrides.push(DeltaOverride {
                 add_nodes: Some(add_nodes.clone()),
                 rep_slot_name: rep_slot_name.clone(),
                 rep_item_raw: rep_item_raw.clone(),
-                weapon_set: Some(clear_ws),
-                main_socket_group: Some(clear_group),
-                use_full_dps: Some(false),
-                skip_ehp: Some(true),
-                enemy_is_boss: if use_true_none_clear {
-                    Some("None".to_string())
-                } else {
-                    None
-                },
-                ..Default::default()
+                ..clear_dps_override(clear, clear_enemy)
             });
             clear_bundle_map.push(Some(c_idx));
         } else {
@@ -571,12 +619,10 @@ fn score_candidate_bundles_internal(
     {
         let main_res = &main_results[idx];
         let clear_dps_none = if let Some(c_idx) = *clear_idx_opt {
-            let raw_clear = delta_combined_or_minion_dps(req.keys, &clear_results[c_idx])?;
-            if use_true_none_clear || req.milestone_ctx.is_some() {
-                Some(raw_clear)
-            } else {
-                Some(raw_clear * req.clear_scaling_ratio.unwrap_or(1.0))
-            }
+            Some(delta_combined_or_minion_dps(
+                req.boss_ctx.scoring.keys,
+                &clear_results[c_idx],
+            )?)
         } else if req.spec.objective.clear_dps_floor > 0.0 {
             Some(req.base_metrics.clear_primary_dps)
         } else {
@@ -584,17 +630,10 @@ fn score_candidate_bundles_internal(
         };
 
         let metrics = evaluate_outputs_objective_fast(
+            &req.boss_ctx.scoring,
             req.spec,
-            req.profile,
-            req.floors,
-            req.keys,
             ObjectiveOutputs::from_delta(main_res),
-            ObjectiveFlags {
-                clear_primary_dps_none: clear_dps_none,
-                has_claimed_mana_sustain: req.has_claimed_mana,
-                has_claimed_life_sustain: req.has_claimed_life,
-                keys_validated: true,
-            },
+            clear_dps_none,
         )?;
 
         let cost = bundle.point_cost.max(1) as f64;
@@ -677,7 +716,7 @@ pub fn greedy_fill(
     if !initial_validation.legal {
         bail!(
             "greedy_fill precondition failed: starting tree is illegal: {}",
-            format_tree_violations(&initial_validation)
+            initial_validation.format_violations(false)
         );
     }
 
@@ -688,16 +727,9 @@ pub fn greedy_fill(
 
     let mut tier_a_evaluations = 0usize;
     let mut tier_c_verifications = 0usize;
-    let has_claimed_mana = spec_has_claimed_mana_sustain(&current_spec, guardrail_profile);
-    let has_claimed_life = spec_has_claimed_life_sustain(&current_spec, guardrail_profile);
-
     let boss_view_ctx = BossViewContext {
         milestone_ctx: &milestone_ctx,
-        profile: guardrail_profile,
-        floors,
-        keys,
-        has_claimed_mana,
-        has_claimed_life,
+        scoring: ObjectiveScoring::for_spec(&current_spec, guardrail_profile, floors, keys),
     };
     let (base_metrics, base_raw, include_minion) = load_and_eval_boss_view(
         sup,
@@ -823,22 +855,14 @@ pub(crate) fn run_greedy_fill_loop(
 ) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(env.config.seed);
     let mut has_radius_jewels = spec_has_potential_radius_jewel(&state.spec);
-    let fallback_attr = default_attribute_for_class(env.graph, &state.spec.character.class);
-    let asc_id_owned: Option<String> = (!state.spec.character.ascendancy.is_empty())
-        .then(|| {
-            env.graph
-                .ascendancy(&state.spec.character.ascendancy)
-                .map(|a| a.id.clone())
-        })
-        .flatten();
+    let asc_id_owned = spec_ascendancy_id(env.graph, &state.spec).map(ToString::to_string);
     let mut loop_iter = 0usize;
     let mut barrier_points_spent = 0u32;
     let mut did_barrier_prune = false;
 
     loop {
-        let budget_cap = compute_set0_budget_cap(&state.validation, env.config.max_main_points);
         let used = state.validation.budget.main_set0_used;
-        let remaining = budget_cap.saturating_sub(used);
+        let remaining = state.remaining_points(env.config);
         if remaining == 0 {
             break;
         }
@@ -864,21 +888,15 @@ pub(crate) fn run_greedy_fill_loop(
 
         let mut scoring_ctx = GreedyScoringContext {
             req: BundleScoreRequest {
+                graph: env.graph,
+                boss_ctx: env.boss_ctx,
                 spec: &state.spec,
-                profile: env.boss_ctx.profile,
-                floors: env.boss_ctx.floors,
-                keys: env.boss_ctx.keys,
                 base_metrics: &state.base_metrics,
+                base_raw: &state.base_raw,
                 benchmark_jewel: Some(bench_jewel),
-                clear_scaling_ratio: None,
                 need_clear_delta,
-                graph: Some(env.graph),
-                milestone_ctx: Some(env.boss_ctx.milestone_ctx),
                 pending_adds: &state.pending_adds,
                 include_minion: state.include_minion,
-                has_claimed_mana: env.boss_ctx.has_claimed_mana,
-                has_claimed_life: env.boss_ctx.has_claimed_life,
-                base_raw: Some(&state.base_raw),
             },
             max_candidates_per_step: env.config.max_candidates_per_step,
             exploration_noise: env.config.exploration_noise,
@@ -957,12 +975,8 @@ pub(crate) fn run_greedy_fill_loop(
                 let mut seen_extra: BTreeSet<Vec<u32>> = BTreeSet::new();
                 extra_bundles.retain(|b| seen_extra.insert(b.nodes.clone()));
                 if !extra_bundles.is_empty() {
-                    let (ex_scored, ex_raws, ex_evals) = score_candidate_bundles_internal(
-                        sup,
-                        &scoring_ctx.req,
-                        &extra_bundles,
-                        None,
-                    )?;
+                    let (ex_scored, ex_raws, ex_evals) =
+                        score_bundles(sup, &scoring_ctx.req, &extra_bundles, None)?;
                     *search_state.tier_a_evaluations += ex_evals;
                     let mut pool: Vec<ScoredBundle> = Vec::with_capacity(ex_scored.len() + 1);
                     let mut pool_raws: Vec<BaseRawScalarSnapshot> =
@@ -1025,20 +1039,12 @@ pub(crate) fn run_greedy_fill_loop(
             && state.spec.objective.clear_dps_floor > 0.0
             && !need_clear_delta
             && w.bundle.target_kind != CandidateTargetKind::Keystone
-            && let Some((clear_group, clear_ws)) = find_clear_primary_group(&state.spec)
+            && let Some(clear) = find_clear_primary_group(&state.spec)
         {
             let clear_res = eval_single_bundle_clear_none(
                 sup,
-                &ClearCheckCtx {
-                    graph: env.graph,
-                    spec: &state.spec,
-                    milestone_ctx: env.boss_ctx.milestone_ctx,
-                    keys: env.boss_ctx.keys,
-                    pending_adds: &state.pending_adds,
-                    bench_jewel: Some(bench_jewel),
-                    clear_group,
-                    clear_ws,
-                },
+                &scoring_ctx.req,
+                clear,
                 &w.bundle,
                 &w.chosen_attributes,
             )?;
@@ -1096,18 +1102,7 @@ pub(crate) fn run_greedy_fill_loop(
             &state.engine_grants,
             &winner.bundle.nodes,
         );
-        let mut node_set: BTreeSet<u32> = state.spec.tree.nodes.iter().copied().collect();
-        for nid in ordered_bundle {
-            if node_set.insert(nid) {
-                state.allocation_order.push(nid);
-            }
-        }
-        state.spec.tree.nodes = node_set.into_iter().collect();
-
-        for (&nid, &choice) in &winner.chosen_attributes {
-            set_generic_attribute_choice(&mut state.spec.tree.attributes, nid, choice);
-        }
-        normalize_generic_attributes(env.graph, &mut state.spec);
+        state.allocate(env.graph, &ordered_bundle, &winner.chosen_attributes);
 
         if let Some(socket_id) = winner.bundle.benchmark_socket_id
             && !state.spec.tree.jewels.contains_key(&socket_id)
@@ -1116,19 +1111,12 @@ pub(crate) fn run_greedy_fill_loop(
             state.benchmark_jewel_sockets.push(socket_id);
         }
 
-        let (new_grants, new_validation) = validate_tree_inferred(
-            env.graph,
-            &state.spec,
-            env.boss_ctx.milestone_ctx,
-            env.config.strict_ws_pool,
-        );
-        state.engine_grants = new_grants;
-        state.validation = new_validation;
+        state.revalidate(env);
         if !state.validation.legal {
             bail!(
                 "internal invariant violated: committing bundle target {} produced illegal tree: {}",
                 winner.bundle.target_node_id,
-                format_tree_violations(&state.validation)
+                state.validation.format_violations(false)
             );
         }
 
@@ -1156,34 +1144,15 @@ pub(crate) fn run_greedy_fill_loop(
             && state.pending_adds.len() + winner.bundle.nodes.len() <= 8;
 
         if can_defer_reload {
-            for &nid in &winner.bundle.nodes {
-                if env.graph.node(nid).is_some_and(|n| n.is_generic_attribute) {
-                    let choice = winner
-                        .chosen_attributes
-                        .get(&nid)
-                        .copied()
-                        .unwrap_or(fallback_attr);
-                    state
-                        .pending_adds
-                        .push(DeltaNodeAdd::with_attribute(nid, 0, choice.as_str()));
-                } else {
-                    state.pending_adds.push(DeltaNodeAdd::global(nid));
-                }
-            }
+            state.pending_adds.extend(set0_node_adds(
+                &winner.bundle.nodes,
+                &winner.chosen_attributes,
+            ));
             state.base_metrics = winner.metrics.clone();
             state.base_raw = winner_raw;
         } else {
-            state.pending_adds.clear();
+            state.sync_boss_view(env, sup)?;
             has_radius_jewels = spec_has_potential_radius_jewel(&state.spec);
-            let (new_metrics, new_raw, new_minion) = load_and_eval_boss_view(
-                sup,
-                &state.spec,
-                env.boss_ctx,
-                &mut state.tier_c_verifications,
-            )?;
-            state.base_metrics = new_metrics;
-            state.base_raw = new_raw;
-            state.include_minion = new_minion;
         }
 
         let mut terms = before_metrics.barrier_term_changes(&state.base_metrics);
@@ -1207,13 +1176,11 @@ pub(crate) fn run_greedy_fill_loop(
 
         if !was_feasible {
             barrier_points_spent += winner.bundle.point_cost;
-            let rem_after = compute_set0_budget_cap(&state.validation, env.config.max_main_points)
-                .saturating_sub(state.validation.budget.main_set0_used);
             if enable_post_barrier_prune
                 && !did_barrier_prune
                 && state.base_metrics.feasible
                 && barrier_points_spent >= 10
-                && rem_after > 0
+                && state.remaining_points(env.config) > 0
             {
                 did_barrier_prune = true;
                 prune_barrier_deadweight(env, sup, state)?;
@@ -1295,7 +1262,7 @@ fn score_candidates_in_chunks(
         }
 
         let (scored, raw_snaps, evals) =
-            score_candidate_bundles_internal(sup, &ctx.req, &chunk, Some(state.inert_tracker))?;
+            score_bundles(sup, &ctx.req, &chunk, Some(state.inert_tracker))?;
         *state.tier_a_evaluations += evals;
 
         for s in &scored {
@@ -1320,55 +1287,24 @@ fn score_candidates_in_chunks(
     Ok(None)
 }
 
-struct ClearCheckCtx<'a> {
-    graph: &'a PassiveGraph,
-    spec: &'a BuildSpec,
-    milestone_ctx: &'a MilestoneContext,
-    keys: &'a OutputKeyRegistry,
-    pending_adds: &'a [DeltaNodeAdd],
-    bench_jewel: Option<&'a BenchmarkJewelTemplate>,
-    clear_group: usize,
-    clear_ws: u8,
-}
-
 fn eval_single_bundle_clear_none(
     sup: &mut PobSupervisor,
-    ctx: &ClearCheckCtx<'_>,
+    req: &BundleScoreRequest<'_>,
+    clear: (usize, u8),
     bundle: &PathBundle,
     chosen_attributes: &BTreeMap<u32, AttributeChoice>,
 ) -> Result<Option<f64>> {
-    let fallback = default_attribute_for_class(ctx.graph, &ctx.spec.character.class);
-    let mut add_nodes: Vec<DeltaNodeAdd> =
-        Vec::with_capacity(ctx.pending_adds.len() + bundle.nodes.len());
-    add_nodes.extend_from_slice(ctx.pending_adds);
-    for &nid in &bundle.nodes {
-        if ctx.graph.node(nid).is_some_and(|n| n.is_generic_attribute) {
-            let attr = chosen_attributes.get(&nid).copied().unwrap_or(fallback);
-            add_nodes.push(DeltaNodeAdd::with_attribute(nid, 0, attr.as_str()));
-        } else {
-            add_nodes.push(DeltaNodeAdd::global(nid));
-        }
-    }
+    let mut add_nodes = req.pending_adds.to_vec();
+    add_nodes.extend(set0_node_adds(&bundle.nodes, chosen_attributes));
     let (rep_slot_name, rep_item_raw) =
-        benchmark_rep_item(bundle.benchmark_socket_id, ctx.bench_jewel);
-
-    let need_none = !ctx.milestone_ctx.enemy_is_boss.eq_ignore_ascii_case("None");
+        benchmark_rep_item(bundle.benchmark_socket_id, req.benchmark_jewel);
     let results = sup
         .delta_with_options(
             &[DeltaOverride {
                 add_nodes: Some(add_nodes),
                 rep_slot_name,
                 rep_item_raw,
-                weapon_set: Some(ctx.clear_ws),
-                main_socket_group: Some(ctx.clear_group),
-                use_full_dps: Some(false),
-                skip_ehp: Some(true),
-                enemy_is_boss: if need_none {
-                    Some("None".to_string())
-                } else {
-                    None
-                },
-                ..Default::default()
+                ..clear_dps_override(clear, none_boss_override(req.boss_ctx.milestone_ctx))
             }],
             &clear_dps_delta_opts(true),
         )
@@ -1376,25 +1312,15 @@ fn eval_single_bundle_clear_none(
     let Some(first) = results.first() else {
         return Ok(None);
     };
-    Ok(Some(delta_combined_or_minion_dps(ctx.keys, first)?))
-}
-
-pub(crate) fn format_tree_violations(report: &TreeValidationReport) -> String {
-    report
-        .violations
-        .iter()
-        .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
-        .collect::<Vec<_>>()
-        .join("; ")
+    Ok(Some(delta_combined_or_minion_dps(
+        req.boss_ctx.scoring.keys,
+        first,
+    )?))
 }
 
 pub(crate) struct BossViewContext<'a> {
     pub(crate) milestone_ctx: &'a MilestoneContext,
-    pub(crate) profile: &'a GuardrailProfile,
-    pub(crate) floors: &'a SurvivabilityFloors,
-    pub(crate) keys: &'a OutputKeyRegistry,
-    pub(crate) has_claimed_mana: bool,
-    pub(crate) has_claimed_life: bool,
+    pub(crate) scoring: ObjectiveScoring<'a>,
 }
 
 pub(crate) fn load_and_eval_boss_view(
@@ -1428,11 +1354,11 @@ pub(super) fn eval_loaded_boss_view(
         .context("failed to evaluate boss-scoring view in PoB2")?;
 
     let clear_none_dps = if boss_spec.objective.clear_dps_floor > 0.0 {
-        measure_clear_primary_none_dps_opt(
+        measure_clear_primary_none_dps(
             sup,
             boss_spec,
             ctx.milestone_ctx,
-            ctx.keys,
+            ctx.scoring.keys,
             false,
             Some(&eval_out),
         )?
@@ -1444,17 +1370,10 @@ pub(super) fn eval_loaded_boss_view(
     let include_minion = eval_out.minion_outputs.is_some();
     let base_raw = BaseRawScalarSnapshot::from_maps(&eval_out.outputs);
     let metrics = evaluate_outputs_objective_fast(
+        &ctx.scoring,
         boss_spec,
-        ctx.profile,
-        ctx.floors,
-        ctx.keys,
         ObjectiveOutputs::from_eval(&eval_out),
-        ObjectiveFlags {
-            clear_primary_dps_none: clear_none_dps,
-            has_claimed_mana_sustain: ctx.has_claimed_mana,
-            has_claimed_life_sustain: ctx.has_claimed_life,
-            keys_validated: true,
-        },
+        clear_none_dps,
     )?;
 
     Ok((metrics, base_raw, include_minion))

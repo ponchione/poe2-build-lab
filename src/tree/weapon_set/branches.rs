@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::buildspec::BuildSpec;
+use crate::guardrails::types::collect_allocated_passives;
 use crate::tree::{EngineTreeGrants, PassiveGraph};
 
-use super::types::LeafBranchCandidate;
+use super::types::{LeafBranchCandidate, RemovableBranch};
 
 struct RawCutBranch {
     root_node_id: u32,
@@ -108,18 +109,8 @@ impl<'a> Set0CutBranchCache<'a> {
         }
 
         let mut external_dependents: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        let mut seen_alloc = BTreeSet::new();
-        for &nid in spec
-            .tree
-            .nodes
-            .iter()
-            .chain(spec.tree.weapon_set_1.iter())
-            .chain(spec.tree.weapon_set_2.iter())
-            .chain(spec.tree.weapon_set_3.iter())
-        {
-            if seen_alloc.insert(nid)
-                && let Some(node) = graph.node(nid)
-            {
+        for nid in collect_allocated_passives(spec, None) {
+            if let Some(node) = graph.node(nid) {
                 for &req in &node.unlock_constraint_nodes {
                     external_dependents.entry(req).or_default().push(nid);
                 }
@@ -380,12 +371,6 @@ pub fn enumerate_set0_leaf_branches(
     max_branch_size: usize,
     protect_required: bool,
 ) -> Vec<LeafBranchCandidate> {
-    if max_branch_size == 0
-        || !(1..=3).contains(&target_ws)
-        || (target_ws == 3 && !grants.additional_weapon_set)
-    {
-        return Vec::new();
-    }
     Set0CutBranchCache::build(graph, spec, grants, max_branch_size, protect_required)
         .map(|cache| cache.enumerate_for_ws(grants, target_ws, max_branch_size, protect_required))
         .unwrap_or_default()
@@ -399,7 +384,7 @@ pub(crate) fn enumerate_removable_set0_branches(
     grants: &EngineTreeGrants,
     protected_nodes: &BTreeSet<u32>,
     max_branch_size: usize,
-) -> Vec<(u32, Vec<u32>, u32)> {
+) -> Vec<RemovableBranch> {
     let Some(cache) = Set0CutBranchCache::build_inner(
         graph,
         spec,
@@ -410,15 +395,24 @@ pub(crate) fn enumerate_removable_set0_branches(
     ) else {
         return Vec::new();
     };
-    let mut out: Vec<(u32, Vec<u32>, u32)> = cache
+    let mut out: Vec<RemovableBranch> = cache
         .filter_valid_branches(None, max_branch_size, false)
         .into_iter()
         .filter_map(|raw| {
             let point_cost = graph.paid_main_node_count(raw.node_ids.iter().copied());
-            (point_cost > 0).then(|| (raw.root_node_id, raw.node_ids.clone(), point_cost))
+            (point_cost > 0).then(|| RemovableBranch {
+                root_node_id: raw.root_node_id,
+                node_ids: raw.node_ids.clone(),
+                point_cost,
+            })
         })
         .collect();
-    out.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(&b.1)));
+    out.sort_by(|a, b| {
+        a.node_ids
+            .len()
+            .cmp(&b.node_ids.len())
+            .then_with(|| a.node_ids.cmp(&b.node_ids))
+    });
     out
 }
 

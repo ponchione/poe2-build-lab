@@ -146,6 +146,18 @@ fn shared_node_count(a: &[u32], b: &[u32]) -> usize {
     shared
 }
 
+/// Keeps the `count` entries `(index into scored, value)` with the highest value, best first, with
+/// ties ordered by target node id.
+fn keep_highest(scored: &[ScoredBundle], entries: &mut Vec<(usize, f64)>, count: usize) {
+    entries.sort_by(|a, b| {
+        cmp_f64_desc_safe(b.1, a.1).then_with(|| {
+            let target = |i: usize| scored[i].bundle.target_node_id;
+            target(a.0).cmp(&target(b.0))
+        })
+    });
+    entries.truncate(count);
+}
+
 pub(crate) fn build_cluster_union_bundles(
     graph: &PassiveGraph,
     spec: &BuildSpec,
@@ -197,15 +209,7 @@ pub(crate) fn build_cluster_union_bundles(
             (g > SCORE_EPS).then_some((i, g))
         })
         .collect();
-    positive.sort_by(|a, b| {
-        cmp_f64_desc_safe(b.1, a.1).then_with(|| {
-            scored[a.0]
-                .bundle
-                .target_node_id
-                .cmp(&scored[b.0].bundle.target_node_id)
-        })
-    });
-    positive.truncate(28);
+    keep_highest(scored, &mut positive, 28);
 
     let mut ranked: Vec<(f64, PathBundle)> = Vec::new();
     let mut seen_sets: BTreeSet<Vec<u32>> = BTreeSet::new();
@@ -321,18 +325,7 @@ pub(crate) fn build_cliff_bridge_bundles(ctx: &CliffBridgeCtx<'_>) -> Vec<PathBu
             (s.dps_gain_per_point > threshold).then_some((i, s.dps_gain_per_point))
         })
         .collect();
-    if blocked.is_empty() {
-        return Vec::new();
-    }
-    blocked.sort_by(|a, b| {
-        cmp_f64_desc_safe(b.1, a.1).then_with(|| {
-            ctx.scored[a.0]
-                .bundle
-                .target_node_id
-                .cmp(&ctx.scored[b.0].bundle.target_node_id)
-        })
-    });
-    blocked.truncate(4);
+    keep_highest(ctx.scored, &mut blocked, 4);
 
     let max_bridge_cost = ctx.remaining.min(18);
     let mut out: Vec<PathBundle> = Vec::new();
@@ -368,15 +361,7 @@ pub(crate) fn build_cliff_bridge_bundles(ctx: &CliffBridgeCtx<'_>) -> Vec<PathBu
                 (rate > SCORE_EPS).then_some((j, rate))
             })
             .collect();
-        repairs.sort_by(|a, b| {
-            cmp_f64_desc_safe(b.1, a.1).then_with(|| {
-                ctx.scored[a.0]
-                    .bundle
-                    .target_node_id
-                    .cmp(&ctx.scored[b.0].bundle.target_node_id)
-            })
-        });
-        repairs.truncate(3);
+        keep_highest(ctx.scored, &mut repairs, 3);
 
         for (r_idx, _) in repairs {
             let Some(ub) = union_path_bundle(

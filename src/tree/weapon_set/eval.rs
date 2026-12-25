@@ -7,7 +7,8 @@ use crate::guardrails::{
     Pass4SurvivabilityReport, Pass5ResourcesReport, primary_skill_group_for_ws,
     run_pass4_survivability, run_pass5_resources_probed,
 };
-use crate::pob::{EvalOutput, EvalRequestOptions, PobSupervisor};
+use crate::optimizer::output_proj::projected_eval_opts;
+use crate::pob::{EvalOutput, PobSupervisor};
 
 use super::snapshot::WsSnapshot;
 use super::types::SplitEnv;
@@ -93,6 +94,7 @@ const WS_TIER_C_OUTPUT_KEYS: &[&str] = &[
     "EternalLifeWarning",
 ];
 
+#[derive(Clone)]
 pub(super) struct TierCWeaponSetEval {
     pub(super) snapshots: BTreeMap<u8, WsSnapshot>,
     pub(super) pass5: Pass5ResourcesReport,
@@ -129,13 +131,7 @@ pub(super) fn evaluate_tier_c_weapon_sets(
         }
     }
 
-    let eval_opts = EvalRequestOptions {
-        include_coverage: Some(false),
-        include_warnings: Some(true),
-        output_keys: Some(WS_TIER_C_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(true),
-    };
+    let eval_opts = projected_eval_opts(WS_TIER_C_OUTPUT_KEYS, true, true);
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
     let mut snapshots: BTreeMap<u8, WsSnapshot> = BTreeMap::new();
     let mut pass4_passed: BTreeMap<u8, bool> = BTreeMap::new();
@@ -161,6 +157,15 @@ pub(super) fn evaluate_tier_c_weapon_sets(
         pass5,
         pass4_passed,
     })
+}
+
+impl TierCWeaponSetEval {
+    pub(super) fn ws_dps(&self) -> BTreeMap<u8, f64> {
+        self.snapshots
+            .iter()
+            .map(|(&ws, snap)| (ws, snap.combined_dps))
+            .collect()
+    }
 }
 
 pub(super) fn identify_combat_weapon_sets(spec: &BuildSpec, active_sets: &[u8]) -> Vec<u8> {
@@ -262,8 +267,8 @@ fn compute_swap_drops(snaps: &BTreeMap<u8, WsSnapshot>) -> (f64, f64, f64) {
     };
     (
         drop_pct(|s| s.total_ehp),
-        drop_pct(|s| s.phys_max_hit),
-        drop_pct(WsSnapshot::worst_elem_max_hit),
+        drop_pct(|s| s.pass4.phys_max_hit),
+        drop_pct(|s| s.pass4.min_elem_max_hit()),
     )
 }
 
@@ -304,12 +309,4 @@ pub(super) fn no_combat_set_regressed(
             loss_pct <= max_loss_pct + 1e-6
         }
     })
-}
-
-pub(super) fn round_metric(v: f64) -> f64 {
-    if v.is_finite() {
-        (v * 1000.0).round() / 1000.0
-    } else {
-        v
-    }
 }

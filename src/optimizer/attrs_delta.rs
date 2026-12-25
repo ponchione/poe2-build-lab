@@ -1,92 +1,56 @@
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::buildspec::BuildSpec;
-use crate::guardrails::{
-    GuardrailProfile, OutputKeyRegistry, SurvivabilityFloors, primary_skill_group_for_ws,
-};
+use crate::guardrails::primary_skill_group_for_ws;
 use crate::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, PobSupervisor};
 
-use super::attrs::{assemble_deficit_snapshot, build_ws_attr_state};
+use super::attrs::{AttrEvalCtx, assemble_deficit_snapshot, build_ws_attr_state};
 use super::attrs_types::{
     ATTR_EPS, EvalSnapshot, GenericAttrNode, SymmetricSolveState, SymmetricStepMove,
-    compare_objective_metrics,
 };
 use super::greedy::{
-    ObjectiveFlags, ObjectiveOutputs, delta_combined_or_minion_dps,
-    evaluate_outputs_objective_fast, find_clear_primary_group, spec_has_claimed_life_sustain,
+    ObjectiveOutputs, delta_combined_or_minion_dps, evaluate_outputs_objective_fast,
+    find_clear_primary_group,
 };
-use super::output_proj::objective_delta_opts;
+use super::output_proj::{check_result_count, objective_delta_opts};
 
-pub(crate) struct AttrDeltaContext<'a> {
-    pub(crate) boss_spec: &'a BuildSpec,
-    pub(crate) used_ws: &'a [u8],
-    pub(crate) primary_ws: u8,
-    pub(crate) clear_extra: Option<(usize, u8)>,
-    pub(crate) profile: &'a GuardrailProfile,
-    pub(crate) floors: &'a SurvivabilityFloors,
-    pub(crate) keys: &'a OutputKeyRegistry,
-    pub(crate) has_claimed_mana: bool,
-    pub(crate) has_claimed_life: bool,
-    pub(crate) clear_ratio: Option<f64>,
-    pub(crate) include_minion: bool,
-}
-
-pub(crate) struct AttrDeltaParams<'a> {
-    pub(crate) boss_spec: &'a BuildSpec,
-    pub(crate) used_ws: &'a [u8],
-    pub(crate) profile: &'a GuardrailProfile,
-    pub(crate) floors: &'a SurvivabilityFloors,
-    pub(crate) keys: &'a OutputKeyRegistry,
-    pub(crate) has_claimed_mana: bool,
-    pub(crate) clear_ratio: Option<f64>,
-    pub(crate) include_minion: bool,
+pub(super) struct AttrDeltaContext<'a> {
+    eval: AttrEvalCtx<'a>,
+    primary_ws: u8,
+    clear_extra: Option<(usize, u8)>,
+    clear_ratio: Option<f64>,
+    include_minion: bool,
 }
 
 impl<'a> AttrDeltaContext<'a> {
-    pub(crate) fn new(p: AttrDeltaParams<'a>) -> Self {
-        let primary_ws = if p.used_ws.contains(&p.boss_spec.character.weapon_set) {
-            p.boss_spec.character.weapon_set
-        } else {
-            p.used_ws[0]
-        };
-        let clear_extra = if p.boss_spec.objective.clear_dps_floor > 0.0
-            && let Some((clear_group, clear_ws)) = find_clear_primary_group(p.boss_spec)
-        {
-            let already_in_ws = p.used_ws.iter().any(|&ws| {
-                ws == clear_ws && primary_skill_group_for_ws(p.boss_spec, ws) == clear_group
-            });
-            if already_in_ws {
-                None
-            } else {
-                Some((clear_group, clear_ws))
-            }
-        } else {
-            None
-        };
-        let has_claimed_life = spec_has_claimed_life_sustain(p.boss_spec, p.profile);
+    pub(super) fn new(
+        eval: AttrEvalCtx<'a>,
+        clear_ratio: Option<f64>,
+        include_minion: bool,
+    ) -> Self {
+        let clear_extra = clear_primary_with_floor(eval.boss_spec).filter(|&(group, ws)| {
+            !eval.used_ws.contains(&ws) || primary_skill_group_for_ws(eval.boss_spec, ws) != group
+        });
         Self {
-            boss_spec: p.boss_spec,
-            used_ws: p.used_ws,
-            primary_ws,
+            primary_ws: eval.primary_ws(),
+            eval,
             clear_extra,
-            profile: p.profile,
-            floors: p.floors,
-            keys: p.keys,
-            has_claimed_mana: p.has_claimed_mana,
-            has_claimed_life,
-            clear_ratio: p.clear_ratio,
-            include_minion: p.include_minion,
+            clear_ratio,
+            include_minion,
         }
     }
+}
+
+fn clear_primary_with_floor(spec: &BuildSpec) -> Option<(usize, u8)> {
+    find_clear_primary_group(spec).filter(|_| spec.objective.clear_dps_floor > 0.0)
 }
 
 /// Evaluates a batch of trial attribute assignment vectors against the base worker state in ONE
 /// `delta_with_options` RPC. Each entry in `trials` is a slice of `(GenericAttrNode, AttributeChoice)`
 /// overrides layered on top of `committed` (relative to `loaded_base`).
-pub(crate) fn eval_attr_trials_batched(
+pub(super) fn eval_attr_trials_batched(
     sup: &mut PobSupervisor,
     ctx: &AttrDeltaContext<'_>,
     generic_nodes: &[GenericAttrNode],
@@ -99,9 +63,10 @@ pub(crate) fn eval_attr_trials_batched(
     }
 
     let ws_groups: Vec<(u8, usize)> = ctx
+        .eval
         .used_ws
         .iter()
-        .map(|&ws| (ws, primary_skill_group_for_ws(ctx.boss_spec, ws)))
+        .map(|&ws| (ws, primary_skill_group_for_ws(ctx.eval.boss_spec, ws)))
         .collect();
     let per_trial = ws_groups.len() + usize::from(ctx.clear_extra.is_some());
     let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(trials.len() * per_trial);
@@ -140,34 +105,19 @@ pub(crate) fn eval_attr_trials_batched(
     let results = sup
         .delta_with_options(&overrides, &delta_opts)
         .context("batched Tier A attribute delta evaluation failed")?;
-    if results.len() != overrides.len() {
-        bail!(
-            "PoB2 worker returned {} results for {} attribute delta overrides",
-            results.len(),
-            overrides.len()
-        );
-    }
+    check_result_count(&results, &overrides, "attribute delta overrides")?;
 
-    let clear_info = if ctx.boss_spec.objective.clear_dps_floor > 0.0 {
-        find_clear_primary_group(ctx.boss_spec)
-    } else {
-        None
-    };
+    let clear_info = clear_primary_with_floor(ctx.eval.boss_spec);
 
     let mut out = Vec::with_capacity(trials.len());
     for chunk in results.chunks_exact(per_trial) {
-        let ws_slice = &chunk[..ws_groups.len()];
-        let clear_res_opt = if ctx.clear_extra.is_some() {
-            Some(&chunk[ws_groups.len()])
-        } else {
-            None
-        };
+        let (ws_results, clear_extra_res) = chunk.split_at(ws_groups.len());
         out.push(decode_trial_snapshot(
             ctx,
             &ws_groups,
-            ws_slice,
+            ws_results,
             clear_info,
-            clear_res_opt,
+            clear_extra_res.first(),
         )?);
     }
     Ok(out)
@@ -233,8 +183,13 @@ fn decode_trial_snapshot(
             ws,
             build_ws_attr_state(
                 ws,
-                |k| ctx.keys.require_delta_f64(res, k),
-                |p, fb| ctx.keys.require_delta_f64_with_fallback(res, p, fb),
+                |k| ctx.eval.scoring.keys.require_delta_f64(res, k),
+                |p, fb| {
+                    ctx.eval
+                        .scoring
+                        .keys
+                        .require_delta_f64_with_fallback(res, p, fb)
+                },
                 res.requirement_warnings.as_deref().unwrap_or(&[]),
             )?,
         );
@@ -243,7 +198,7 @@ fn decode_trial_snapshot(
     let deficits = assemble_deficit_snapshot(per_weapon_set);
 
     let clear_none_est = if let Some(cr) = clear_extra_res.or(shared_clear_res) {
-        let boss_clear = delta_combined_or_minion_dps(ctx.keys, cr)?;
+        let boss_clear = delta_combined_or_minion_dps(ctx.eval.scoring.keys, cr)?;
         Some(boss_clear * ctx.clear_ratio.unwrap_or(1.0))
     } else {
         None
@@ -251,21 +206,10 @@ fn decode_trial_snapshot(
 
     let primary_delta = primary_res.expect("primary weapon set evaluated in delta batch");
     let metrics = evaluate_outputs_objective_fast(
-        ctx.boss_spec,
-        ctx.profile,
-        ctx.floors,
-        ctx.keys,
-        ObjectiveOutputs {
-            outputs: &primary_delta.outputs,
-            non_finite: &primary_delta.non_finite_outputs,
-            minion_outputs: primary_delta.minion_outputs.as_ref(),
-        },
-        ObjectiveFlags {
-            clear_primary_dps_none: clear_none_est,
-            has_claimed_mana_sustain: ctx.has_claimed_mana,
-            has_claimed_life_sustain: ctx.has_claimed_life,
-            keys_validated: true,
-        },
+        &ctx.eval.scoring,
+        ctx.eval.boss_spec,
+        ObjectiveOutputs::from_delta(primary_delta),
+        clear_none_est,
     )?;
 
     Ok(EvalSnapshot { deficits, metrics })
@@ -320,7 +264,7 @@ fn commit_prefix(
     *solve.state = snap;
 }
 
-pub(crate) fn fast_forward_phase1_symmetric(
+pub(super) fn fast_forward_phase1_symmetric(
     sup: &mut PobSupervisor,
     ctx: &AttrDeltaContext<'_>,
     solve: &mut SymmetricSolveState<'_>,
@@ -374,13 +318,12 @@ pub(crate) fn fast_forward_phase1_symmetric(
     Ok(())
 }
 
-pub(crate) fn fast_forward_phase2_symmetric(
+pub(super) fn fast_forward_phase2_symmetric(
     sup: &mut PobSupervisor,
     ctx: &AttrDeltaContext<'_>,
     solve: &mut SymmetricSolveState<'_>,
     mv: SymmetricStepMove,
-    locked_deficit: f64,
-    locked_warnings: usize,
+    improves: impl Fn(&EvalSnapshot, &EvalSnapshot) -> bool,
 ) -> Result<()> {
     let step_loss = mv.step_from_loss.clamp(1.0, 200.0);
     let surp = |s: &EvalSnapshot| s.deficits.min_affected_surplus(mv.weapon_set, mv.from_attr);
@@ -393,15 +336,10 @@ pub(crate) fn fast_forward_phase2_symmetric(
     if k_max == 0 {
         return Ok(());
     }
-    let valid_step = |snap: &EvalSnapshot, prev: &EvalSnapshot| -> bool {
-        snap.deficits.total_deficit <= locked_deficit + ATTR_EPS
-            && snap.deficits.req_warning_count <= locked_warnings
-            && compare_objective_metrics(&snap.metrics, &prev.metrics) == Ordering::Greater
-    };
     if k_max >= 2 {
         let snaps = eval_prefix_trials(sup, ctx, solve, &avail, mv.to_attr, &[k_max - 1, k_max])?;
-        if valid_step(&snaps[0], solve.state)
-            && valid_step(&snaps[1], &snaps[0])
+        if improves(&snaps[0], solve.state)
+            && improves(&snaps[1], &snaps[0])
             && surp(&snaps[0]) >= step_loss - ATTR_EPS
         {
             commit_prefix(solve, &avail, k_max, mv.to_attr, snaps[1].clone());
@@ -423,7 +361,7 @@ pub(crate) fn fast_forward_phase2_symmetric(
         } else {
             (&snaps[0], &snaps[1])
         };
-        if valid_step(mid_s, prev_s) && surp(prev_s) >= step_loss - ATTR_EPS {
+        if improves(mid_s, prev_s) && surp(prev_s) >= step_loss - ATTR_EPS {
             lo = mid;
             best_snap = Some(mid_s.clone());
         } else {

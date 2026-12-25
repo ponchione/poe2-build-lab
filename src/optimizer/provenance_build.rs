@@ -2,16 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::buildspec::{AttributeOverrides, BuildSpec};
 use crate::config::utc_now_iso8601;
+use crate::pob::headline::round_to;
 use crate::tree::{EngineTreeGrants, PassiveGraph, SteinerBackbone, WeaponSetSplitReport};
 
 use super::attr_prune_types::{AttrPruneReport, AttrPruneVerdict};
 use super::attrs::AttributeSolverResult;
 use super::greedy_fast::collect_connected_subset;
 use super::greedy_report::{GreedyFillResult, GreedyStepRecord};
+use super::greedy_support::{main_tree_roots, set0_main_nodes};
 use super::provenance::{
     AttributeBy, DroppedPick, NodeReason, POE2LAB_GIT_REV, PROVENANCE_SCHEMA, PerPointGains,
     PickProvenance, ProvenanceRun, ReasonKind, RunOptions, RunTool, WsMove, allocated_weapon_sets,
-    override_node_attribute, round_decimals, spec_node_attribute,
+    override_node_attribute, spec_node_attribute,
 };
 use super::stages::{TreeStagesConfig, TreeStagesHeader};
 use super::types::{AscendancyMode, AscendancyStageReport};
@@ -170,20 +172,7 @@ fn base_reason(name: String, kind: ReasonKind, weapon_set: u8) -> NodeReason {
         name,
         kind,
         weapon_set,
-        source: None,
-        replaces: None,
-        step: None,
-        target: None,
-        target_kind: None,
-        tier: None,
-        cost: None,
-        per_pt: None,
-        terms: BTreeMap::new(),
-        serves: Vec::new(),
-        serves_count: None,
-        attribute: None,
-        attribute_by: None,
-        ws_move: None,
+        ..Default::default()
     }
 }
 
@@ -239,8 +228,7 @@ fn collect_dropped_and_refills<'a>(
 pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProvenance {
     let allocated = allocated_weapon_sets(inp.final_spec);
     let base_req: BTreeSet<u32> = inp.base_spec.tree.required.iter().copied().collect();
-    let extra_req: BTreeSet<u32> = inp.extra_required.iter().copied().collect();
-    let all_req: BTreeSet<u32> = base_req.union(&extra_req).copied().collect();
+    let all_req: BTreeSet<u32> = base_req.iter().chain(inp.extra_required).copied().collect();
     let backbone_main: BTreeSet<u32> = inp.backbone.main_nodes.iter().copied().collect();
 
     let mut last_greedy: BTreeMap<u32, StepEntry<'_>> = BTreeMap::new();
@@ -266,7 +254,7 @@ pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProven
     let mut ws_moved: BTreeMap<u32, WsMove> = BTreeMap::new();
     if let Some(split) = inp.weapon_set_split {
         for m in &split.moves {
-            let pct = round_decimals(m.net_dps_gain_pct, 2);
+            let pct = round_to(m.net_dps_gain_pct, 2);
             insert_ws_nodes(&mut ws_added, &m.added_nodes, m.added_to_ws, m.round, pct);
             insert_ws_nodes(&mut ws_moved, &m.moved_nodes, m.moved_to_ws, m.round, pct);
             insert_ws_nodes(
@@ -279,31 +267,13 @@ pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProven
         }
     }
 
-    let set0_main: BTreeSet<u32> = allocated
-        .iter()
-        .filter(|(nid, ws)| {
-            **ws == 0
-                && inp.graph.node(**nid).is_some_and(|n| {
-                    n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted
-                })
-        })
-        .map(|(&nid, _)| nid)
-        .collect();
+    let set0_main = set0_main_nodes(inp.graph, inp.final_spec);
     let grants = EngineTreeGrants::infer_from_tree_with_strict(
         inp.graph,
         inp.final_spec,
         inp.strict_ws_pool,
     );
-    let main_roots: BTreeSet<u32> = inp
-        .graph
-        .class(&inp.final_spec.character.class)
-        .map(|c| {
-            inp.graph
-                .main_roots(c.start_node_id, &grants.alternate_class_start_nodes)
-                .into_iter()
-                .collect()
-        })
-        .unwrap_or_default();
+    let main_roots = main_tree_roots(inp.graph, inp.final_spec, &grants);
 
     let asc_id =
         (!inp.ascendancy.ascendancy_id.is_empty()).then_some(inp.ascendancy.ascendancy_id.as_str());
@@ -353,14 +323,14 @@ pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProven
             let mut r = base_reason(name, ReasonKind::Ascendancy, ws);
             r.source = Some(asc_source.to_string());
             r
-        } else if base_req.contains(&nid) {
+        } else if all_req.contains(&nid) {
             let mut r = base_reason(name, ReasonKind::Required, ws);
-            r.source = Some("spec".to_string());
-            attach_serves(&mut r);
-            r
-        } else if extra_req.contains(&nid) {
-            let mut r = base_reason(name, ReasonKind::Required, ws);
-            r.source = Some("cli".to_string());
+            let source = if base_req.contains(&nid) {
+                "spec"
+            } else {
+                "cli"
+            };
+            r.source = Some(source.to_string());
             attach_serves(&mut r);
             r
         } else if is_free {
@@ -374,33 +344,29 @@ pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProven
             r
         } else if let Some(entry) = greedy_entry {
             let step = entry.rec;
-            let source = entry.replaces.map(|_| "attr_prune".to_string());
-            if step.target_node_id == nid {
+            let mut r = if step.target_node_id == nid {
                 let mut r = base_reason(name, ReasonKind::Greedy, ws);
-                r.source = source;
-                r.replaces = entry.replaces;
-                r.step = Some(step.step);
                 r.target_kind = Some(step.target_kind);
                 r.tier = Some(step.priority_tier);
                 r.cost = Some(step.point_cost);
                 r.per_pt = Some(PerPointGains {
-                    barrier: round_decimals(step.barrier_reduction_per_point, 4),
-                    dps: round_decimals(step.dps_gain_per_point, 1),
-                    ehp: round_decimals(step.ehp_gain_per_point, 1),
+                    barrier: round_to(step.barrier_reduction_per_point, 4),
+                    dps: round_to(step.dps_gain_per_point, 1),
+                    ehp: round_to(step.ehp_gain_per_point, 1),
                 });
                 r.terms = step.terms.clone();
-                r.ws_move = ws_moved.get(&nid).cloned();
                 r
             } else {
                 let mut r = base_reason(name, ReasonKind::Travel, ws);
-                r.source = source;
-                r.replaces = entry.replaces;
-                r.step = Some(step.step);
                 r.target = Some(step.target_node_id);
                 attach_serves(&mut r);
-                r.ws_move = ws_moved.get(&nid).cloned();
                 r
-            }
+            };
+            r.source = entry.replaces.map(|_| "attr_prune".to_string());
+            r.replaces = entry.replaces;
+            r.step = Some(step.step);
+            r.ws_move = ws_moved.get(&nid).cloned();
+            r
         } else if backbone_main.contains(&nid) {
             let mut r = base_reason(name, ReasonKind::Backbone, ws);
             attach_serves(&mut r);

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 
 use crate::buildspec::{AttributeOverrides, BuildSpec, MilestoneContext};
-use crate::guardrails::{StarterGearProfileFile, SurvivabilityFloors};
+use crate::guardrails::StarterGearProfileFile;
 use crate::pob::PobSupervisor;
 use crate::tree::{PassiveGraph, validate_tree_inferred};
 
@@ -14,15 +14,14 @@ use super::attr_prune_types::{
 };
 use super::attrs::{AttributeSolverResult, solve_attributes};
 use super::greedy::{
-    BossViewContext, CandidateTargetKind, boss_scoring_spec, finite_delta, greedy_fill,
-    load_and_eval_boss_view, spec_has_claimed_life_sustain, spec_has_claimed_mana_sustain,
+    BossViewContext, CandidateTargetKind, finite_delta, greedy_fill, load_and_eval_boss_view,
 };
 use super::greedy_report::GreedyStepRecord;
 use super::greedy_search::{cmp_f64_desc_safe, is_better_objective};
 use super::greedy_support::{
     RemovableBranch, apply_branch_removal, enumerate_removable_set0_branches, eval_branch_removals,
 };
-use super::objective::{ObjectiveMetrics, PRUNE_DPS_LOSS_TOL, SCORE_EPS};
+use super::objective::{ObjectiveMetrics, ObjectiveScoring, PRUNE_DPS_LOSS_TOL, SCORE_EPS};
 use super::output_proj::validate_objective_keys;
 use super::types::StageEvalEnv;
 
@@ -272,22 +271,6 @@ fn run_trial(
     Ok((trial, Some(post)))
 }
 
-fn boss_ctx_for_spec<'a>(
-    stage: &'a StageEvalEnv<'a>,
-    milestone_ctx: &'a MilestoneContext,
-    floors: &'a SurvivabilityFloors,
-    boss_spec: &BuildSpec,
-) -> BossViewContext<'a> {
-    BossViewContext {
-        milestone_ctx,
-        profile: stage.profile,
-        floors,
-        keys: stage.keys,
-        has_claimed_mana: spec_has_claimed_mana_sustain(boss_spec, stage.profile),
-        has_claimed_life: spec_has_claimed_life_sustain(boss_spec, stage.profile),
-    }
-}
-
 /// Drops attribute-only notables whose removal, attribute repair, and refill strictly improve the objective while staying feasible.
 pub fn prune_attribute_only_picks(
     stage: &StageEvalEnv<'_>,
@@ -369,8 +352,10 @@ pub fn prune_attribute_only_picks(
             continue;
         }
 
-        let boss_spec = boss_scoring_spec(&best.spec);
-        let boss_ctx = boss_ctx_for_spec(stage, &milestone_ctx, floors, &boss_spec);
+        let boss_ctx = BossViewContext {
+            milestone_ctx: &milestone_ctx,
+            scoring: ObjectiveScoring::for_spec(&best.spec, stage.profile, floors, stage.keys),
+        };
         let (base, _, include_minion) =
             load_and_eval_boss_view(sup, &best.spec, &boss_ctx, &mut report.tier_c_verifications)?;
         let (removed_metrics, evals) =

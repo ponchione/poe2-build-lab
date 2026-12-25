@@ -4,8 +4,12 @@ use anyhow::{Context, Result, bail};
 
 use crate::buildspec::BuildSpec;
 use crate::db::{IndexDb, default_db_path};
-use crate::guardrails::pass5_resources::{SustainResource, claimed_flask_slots};
-use crate::guardrails::{active_weapon_sets_for_spec, primary_skill_group_for_ws};
+use crate::guardrails::{
+    active_weapon_sets_for_spec, primary_skill_group_for_ws, resolve_milestone_name,
+    resolve_profile_name,
+};
+use crate::optimizer::greedy::{spec_has_claimed_life_sustain, spec_has_claimed_mana_sustain};
+use crate::optimizer::helpers::round3;
 use crate::pob::PobSupervisor;
 use crate::tree::{EngineTreeGrants, validate_tree_inferred};
 
@@ -18,15 +22,15 @@ use super::candidates::{
 };
 use super::dual_split::collect_dual_split_candidates;
 use super::eval::{
-    TierCWeaponSetEval, combat_dps_gain_pct, evaluate_tier_c_weapon_sets,
-    identify_combat_weapon_sets, reload_spec_into_supervisor, round_metric,
+    combat_dps_gain_pct, evaluate_tier_c_weapon_sets, identify_combat_weapon_sets,
+    reload_spec_into_supervisor,
 };
 use super::types::{
     CandidateMovePlan, RoundCtx, SplitEnv, WeaponSetSplitOptions, WeaponSetSplitReport,
     WeaponSetSplitResources,
 };
 use super::verify::{
-    RoundVerifyOutcome, SplitCheckpoint, SplitState, verify_and_accept_round_candidate,
+    EvaluatedTree, RoundVerifyOutcome, SplitState, verify_and_accept_round_candidate,
 };
 
 /// Evaluates moving Set 0 leaf branches into Weapon Set 1 / 2 (and WS 3 when unlocked) and
@@ -44,33 +48,20 @@ pub fn optimize_weapon_set_split(
         None
     };
     let db_opt = res.db.or(owned_db.as_ref());
-    let (paths, graph, keys, milestones, guardrails) = (
-        res.paths,
-        res.graph,
-        res.keys,
-        res.milestones,
-        res.guardrails,
+    let graph = res.graph;
+    let milestones = res.milestones;
+    let effective_milestone = resolve_milestone_name(
+        opts.milestone.as_deref(),
+        base_spec,
+        &milestones.default_milestone,
     );
-    let effective_milestone = opts
-        .milestone
-        .as_deref()
-        .or_else(|| {
-            let m = base_spec.meta.milestone.trim();
-            if m.is_empty() { None } else { Some(m) }
-        })
-        .unwrap_or(&milestones.default_milestone);
-    let milestone_profile = milestones.get(effective_milestone)?;
-    let milestone_ctx = milestone_profile.to_milestone_context();
-
-    let effective_profile_name = opts
-        .profile
-        .as_deref()
-        .or_else(|| {
-            let p = base_spec.meta.profile.trim();
-            if p.is_empty() { None } else { Some(p) }
-        })
-        .unwrap_or(&guardrails.default_profile);
-    let profile = guardrails.get(effective_profile_name)?;
+    let milestone_ctx = milestones.get(effective_milestone)?.to_milestone_context();
+    let effective_profile_name = resolve_profile_name(
+        opts.profile.as_deref(),
+        base_spec,
+        &res.guardrails.default_profile,
+    );
+    let profile = res.guardrails.get(effective_profile_name)?;
     let floors = profile.survivability_for_milestone(effective_milestone)?;
 
     let (initial_grants, initial_legality) =
@@ -101,85 +92,83 @@ pub fn optimize_weapon_set_split(
     }
 
     let combat_sets = identify_combat_weapon_sets(base_spec, &active_sets);
-    let has_claimed_mana_sustain =
-        !claimed_flask_slots(base_spec, profile, SustainResource::Mana).is_empty();
-    let has_claimed_life_sustain =
-        !claimed_flask_slots(base_spec, profile, SustainResource::Life).is_empty();
     let starting_total_points = initial_legality.budget.total_points_used;
     let env = SplitEnv {
         graph,
-        keys,
+        keys: res.keys,
         profile,
         floors,
         db: db_opt,
         milestone_ctx: &milestone_ctx,
         active_sets: &active_sets,
         combat_sets: &combat_sets,
-        has_claimed_mana_sustain,
-        has_claimed_life_sustain,
+        has_claimed_mana_sustain: spec_has_claimed_mana_sustain(base_spec, profile),
+        has_claimed_life_sustain: spec_has_claimed_life_sustain(base_spec, profile),
         opts,
         starting_total_points,
     };
 
-    let TierCWeaponSetEval {
-        snapshots: baseline_snapshots,
-        pass5: baseline_pass5,
-        pass4_passed: baseline_pass4_passed,
-    } = evaluate_tier_c_weapon_sets(sup, &env, base_spec).with_context(|| {
+    let baseline = evaluate_tier_c_weapon_sets(sup, &env, base_spec).with_context(|| {
         format!(
             "failed baseline Tier C evaluation for weapon-set split (workspace {})",
-            paths.root.display()
+            res.paths.root.display()
         )
     })?;
-
-    let baseline_ws_dps: BTreeMap<u8, f64> = baseline_snapshots
-        .iter()
-        .map(|(&ws, snap)| (ws, snap.combined_dps))
-        .collect();
-
+    let baseline_tree = EvaluatedTree {
+        spec: base_spec.clone(),
+        legality: initial_legality,
+        eval: baseline.clone(),
+    };
+    let mut state = SplitState {
+        tree: baseline_tree.clone(),
+        accepted_moves: Vec::new(),
+        checkpoint: baseline_tree,
+        checkpoint_moves_len: 0,
+        consecutive_dual_splits_without_expand: 0,
+    };
     let mut notes: Vec<String> = Vec::new();
     if active_sets.len() < 2 {
         notes.push(
             "build uses only 1 active weapon set; skipped weapon-set split (no second set to specialize)"
                 .to_string(),
         );
-        return Ok(WeaponSetSplitReport {
-            applied: false,
-            profile: effective_profile_name.to_string(),
-            milestone: effective_milestone.to_string(),
-            active_weapon_sets: active_sets,
-            combat_weapon_sets: combat_sets,
-            spec: base_spec.clone(),
-            tree_legality: initial_legality,
-            baseline_pass5: baseline_pass5.clone(),
-            final_pass5: baseline_pass5,
-            baseline_ws_dps: baseline_ws_dps.clone(),
-            final_ws_dps: baseline_ws_dps,
-            total_dps_gain_pct: 0.0,
-            moves: Vec::new(),
-            tier_c_verified: true,
-            notes,
-        });
+    } else {
+        run_split_rounds(sup, &env, &mut state, &mut notes)?;
     }
 
-    let checkpoint = SplitCheckpoint {
-        spec: base_spec.clone(),
-        legality: initial_legality.clone(),
-        snapshots: baseline_snapshots.clone(),
-        pass5: baseline_pass5.clone(),
-        accepted_moves_len: 0,
-    };
-    let mut state = SplitState {
-        spec: base_spec.clone(),
-        legality: initial_legality,
-        snapshots: baseline_snapshots,
-        pass5: baseline_pass5.clone(),
-        pass4_passed: baseline_pass4_passed,
-        accepted_moves: Vec::new(),
-        checkpoint,
-        consecutive_dual_splits_without_expand: 0,
-    };
+    let total_dps_gain_pct = combat_dps_gain_pct(
+        &baseline.snapshots,
+        &state.tree.eval.snapshots,
+        &combat_sets,
+    );
+    Ok(WeaponSetSplitReport {
+        applied: !state.accepted_moves.is_empty(),
+        profile: effective_profile_name.to_string(),
+        milestone: effective_milestone.to_string(),
+        active_weapon_sets: active_sets,
+        combat_weapon_sets: combat_sets,
+        baseline_ws_dps: baseline.ws_dps(),
+        final_ws_dps: state.tree.eval.ws_dps(),
+        spec: state.tree.spec,
+        tree_legality: state.tree.legality,
+        baseline_pass5: baseline.pass5,
+        final_pass5: state.tree.eval.pass5,
+        total_dps_gain_pct: round3(total_dps_gain_pct),
+        moves: state.accepted_moves,
+        tier_c_verified: true,
+        notes,
+    })
+}
 
+/// Accepts the best verified candidate each round until none is left or the round limit is hit,
+/// then rolls back trailing moves that only gave up points.
+fn run_split_rounds(
+    sup: &mut PobSupervisor,
+    env: &SplitEnv<'_>,
+    state: &mut SplitState,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    let opts = env.opts;
     let mut deprioritized_expand_targets: BTreeMap<u8, BTreeSet<u32>> = BTreeMap::new();
     let mut tier_c_blocked_expand_targets: BTreeMap<u8, BTreeSet<u32>> = BTreeMap::new();
     let mut tier_c_retried_this_round = false;
@@ -193,60 +182,65 @@ pub fn optimize_weapon_set_split(
     let mut round = 1usize;
     while round <= effective_max_rounds {
         if round > opts.max_rounds {
-            let has_spare_ws_or_cap = combat_sets.iter().any(|&ws| {
-                available_ws_points_for_set(&state.legality.budget, ws) > 0
+            let has_spare_ws_or_cap = env.combat_sets.iter().any(|&ws| {
+                available_ws_points_for_set(&state.tree.legality.budget, ws) > 0
                     || state
+                        .tree
                         .legality
                         .budget
                         .weapon_set_cap
-                        .saturating_sub(ws_used_for_set(&state.legality.budget, ws))
+                        .saturating_sub(ws_used_for_set(&state.tree.legality.budget, ws))
                         > 0
             });
             if !has_spare_ws_or_cap {
                 break;
             }
         }
-        let grants =
-            EngineTreeGrants::infer_from_tree_with_strict(graph, &state.spec, opts.strict_ws_pool);
+        let grants = EngineTreeGrants::infer_from_tree_with_strict(
+            env.graph,
+            &state.tree.spec,
+            opts.strict_ws_pool,
+        );
         let can_refill_later = opts.allow_ws_expansion
             && opts.max_expansion_candidates_per_set > 0
             && round < effective_max_rounds;
-        let ws_groups: BTreeMap<u8, usize> = active_sets
+        let ws_groups: BTreeMap<u8, usize> = env
+            .active_sets
             .iter()
-            .map(|&ws| (ws, primary_skill_group_for_ws(&state.spec, ws)))
+            .map(|&ws| (ws, primary_skill_group_for_ws(&state.tree.spec, ws)))
             .collect();
         let round_ctx = RoundCtx {
-            spec: &state.spec,
+            spec: &state.tree.spec,
             grants: &grants,
-            budget: &state.legality.budget,
+            budget: &state.tree.legality.budget,
             ws_groups: &ws_groups,
-            snapshots: &state.snapshots,
+            snapshots: &state.tree.eval.snapshots,
         };
 
         let mut candidates: Vec<CandidateMovePlan> = collect_direct_expansion_candidates(
             sup,
-            &env,
+            env,
             &round_ctx,
             &mut deprioritized_expand_targets,
             &tier_c_blocked_expand_targets,
         )?;
 
         if candidates.is_empty() {
-            let mut removals = evaluate_set0_branch_removals(sup, &env, &round_ctx)?;
-            candidates.append(&mut removals.pure_moves);
+            let (pure_moves, clean_branches) = evaluate_set0_branch_removals(sup, env, &round_ctx)?;
+            candidates = pure_moves;
             candidates.extend(collect_paired_split_candidates(
                 sup,
-                &env,
+                env,
                 &round_ctx,
-                &removals,
+                &clean_branches,
                 &mut deprioritized_expand_targets,
             )?);
             if candidates.is_empty() {
                 candidates.extend(collect_dual_split_candidates(
                     sup,
-                    &env,
+                    env,
                     &round_ctx,
-                    &removals,
+                    &clean_branches,
                     can_refill_later,
                     state.consecutive_dual_splits_without_expand,
                 )?);
@@ -255,8 +249,8 @@ pub fn optimize_weapon_set_split(
 
         if !can_refill_later {
             candidates.retain(|cand| {
-                projected_total_points_after_plan(graph, &state.legality.budget, cand)
-                    >= starting_total_points
+                projected_total_points_after_plan(env.graph, &state.tree.legality.budget, cand)
+                    >= env.starting_total_points
             });
         }
 
@@ -265,15 +259,15 @@ pub fn optimize_weapon_set_split(
         }
 
         candidates.sort_by(|a, b| {
-            b.priority_score()
-                .total_cmp(&a.priority_score())
+            b.priority_score
+                .total_cmp(&a.priority_score)
                 .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))
         });
 
         match verify_and_accept_round_candidate(
             sup,
-            &env,
-            &mut state,
+            env,
+            state,
             round,
             can_refill_later,
             candidates,
@@ -303,62 +297,22 @@ pub fn optimize_weapon_set_split(
         }
     }
 
-    let shed_below_start = state.legality.budget.total_points_used < starting_total_points;
-    let trailing_unrefilled_dual = state.accepted_moves.len() > state.checkpoint.accepted_moves_len
-        && state.legality.budget.total_points_used
-            < state.checkpoint.legality.budget.total_points_used
-        && combat_dps_gain_pct(&state.checkpoint.snapshots, &state.snapshots, &combat_sets) <= 0.0;
-    if shed_below_start || trailing_unrefilled_dual {
-        state.spec = state.checkpoint.spec;
-        state.legality = state.checkpoint.legality;
-        state.snapshots = state.checkpoint.snapshots;
-        state.pass5 = state.checkpoint.pass5;
-        state
-            .accepted_moves
-            .truncate(state.checkpoint.accepted_moves_len);
+    let points = state.tree.legality.budget.total_points_used;
+    let trailing_unrefilled_dual = state.accepted_moves.len() > state.checkpoint_moves_len
+        && points < state.checkpoint.legality.budget.total_points_used
+        && combat_dps_gain_pct(
+            &state.checkpoint.eval.snapshots,
+            &state.tree.eval.snapshots,
+            env.combat_sets,
+        ) <= 0.0;
+    if points < env.starting_total_points || trailing_unrefilled_dual {
+        state.tree = state.checkpoint.clone();
+        state.accepted_moves.truncate(state.checkpoint_moves_len);
         notes.push(
             "rolled back unrefilled point-shedding weapon-set split moves to preserve passive point budget"
                 .to_string(),
         );
-        let _ = reload_spec_into_supervisor(sup, &state.spec, &milestone_ctx);
+        let _ = reload_spec_into_supervisor(sup, &state.tree.spec, env.milestone_ctx);
     }
-
-    let final_ws_dps: BTreeMap<u8, f64> = state
-        .snapshots
-        .iter()
-        .map(|(&ws, s)| (ws, s.combined_dps))
-        .collect();
-
-    let total_dps_gain_pct = combat_sets
-        .iter()
-        .map(|ws| {
-            let b = baseline_ws_dps.get(ws).copied().unwrap_or(0.0);
-            let f = final_ws_dps.get(ws).copied().unwrap_or(0.0);
-            if b > 1e-9 {
-                ((f - b) / b) * 100.0
-            } else if f > 1e-9 {
-                100.0
-            } else {
-                0.0
-            }
-        })
-        .sum::<f64>();
-
-    Ok(WeaponSetSplitReport {
-        applied: !state.accepted_moves.is_empty(),
-        profile: effective_profile_name.to_string(),
-        milestone: effective_milestone.to_string(),
-        active_weapon_sets: active_sets,
-        combat_weapon_sets: combat_sets,
-        spec: state.spec,
-        tree_legality: state.legality,
-        baseline_pass5,
-        final_pass5: state.pass5,
-        baseline_ws_dps,
-        final_ws_dps,
-        total_dps_gain_pct: round_metric(total_dps_gain_pct),
-        moves: state.accepted_moves,
-        tier_c_verified: true,
-        notes,
-    })
+    Ok(())
 }

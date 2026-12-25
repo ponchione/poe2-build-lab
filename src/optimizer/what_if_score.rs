@@ -3,12 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 
 use crate::buildspec::BuildSpec;
-use crate::guardrails::{GuardrailProfile, OutputKeyRegistry, SurvivabilityFloors};
 use crate::pob::DeltaResult;
 use crate::tree::{PassiveGraph, TreeValidationReport};
 
 use super::objective::{
-    ObjectiveFlags, ObjectiveMetrics, ObjectiveOutputs, evaluate_outputs_objective_fast,
+    ObjectiveMetrics, ObjectiveOutputs, ObjectiveScoring, evaluate_outputs_objective_fast,
 };
 use super::what_if::{WhatIfBase, WhatIfRow};
 use super::what_if_patch::{NodePatch, PreparedPatch};
@@ -100,19 +99,10 @@ fn collect_names(graph: &PassiveGraph, ids: &[u32], fallback_root: Option<u32>) 
 pub(super) fn score_delta<'a>(
     dr: &'a DeltaResult,
     spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    flags: ObjectiveFlags,
+    scoring: &ObjectiveScoring<'_>,
 ) -> Result<ScoredDelta<'a>> {
-    let metrics = evaluate_outputs_objective_fast(
-        spec,
-        profile,
-        floors,
-        keys,
-        ObjectiveOutputs::from_delta(dr),
-        flags,
-    )?;
+    let metrics =
+        evaluate_outputs_objective_fast(scoring, spec, ObjectiveOutputs::from_delta(dr), None)?;
     let warnings = dr
         .requirement_warnings
         .as_deref()

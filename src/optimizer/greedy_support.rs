@@ -4,21 +4,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 
 use crate::buildspec::{AttributeOverrides, BuildSpec, ItemSpec};
+use crate::guardrails::types::collect_allocated_passives;
 use crate::guardrails::{
     BenchmarkJewelTemplate, StarterGearProfileFile, primary_skill_group_for_ws,
 };
 use crate::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, PobSupervisor};
 use crate::tree::item_effects::collect_radius_allocatable_set0_nodes;
 use crate::tree::steiner::normalize_tree_attributes;
-use crate::tree::{EngineTreeGrants, PassiveGraph};
+pub(crate) use crate::tree::weapon_set::RemovableBranch;
+use crate::tree::{EngineTreeGrants, PassiveGraph, PassiveNode, weapon_set};
 
 use super::greedy::{BossViewContext, GreedyFillConfig, finite_delta};
 use super::greedy_fast::collect_connected_subset;
 use super::greedy_frontier::find_nearest_unallocated_jewel_socket;
 use super::greedy_search::{classify_candidate_tier, cmp_f64_desc_safe};
-use super::objective::{
-    ObjectiveFlags, ObjectiveMetrics, ObjectiveOutputs, evaluate_outputs_objective_fast,
-};
+use super::objective::{ObjectiveMetrics, ObjectiveOutputs, evaluate_outputs_objective_fast};
 use super::output_proj::objective_delta_opts;
 
 /// Deterministic default generic attribute choice based on class base attributes.
@@ -38,32 +38,10 @@ pub(crate) fn default_attribute_for_class(
     }
 }
 
-pub(crate) fn fallback_attribute_for_class_name(
-    graph: Option<&PassiveGraph>,
-    class_name: &str,
-) -> AttributeChoice {
-    if let Some(g) = graph {
-        return default_attribute_for_class(g, class_name);
-    }
-    match class_name.to_ascii_lowercase().as_str() {
-        "witch" | "sorceress" | "druid" => AttributeChoice::Intelligence,
-        "ranger" | "huntress" | "monk" | "shadow" => AttributeChoice::Dexterity,
-        _ => AttributeChoice::Strength,
-    }
-}
-
 /// Ensures every allocated `isGenericAttribute` node in `spec` has a single deterministic choice
 /// and removes any stale attribute entries for unallocated nodes.
 pub(crate) fn normalize_generic_attributes(graph: &PassiveGraph, spec: &mut BuildSpec) {
-    let alloc: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .chain(spec.tree.weapon_set_1.iter())
-        .chain(spec.tree.weapon_set_2.iter())
-        .chain(spec.tree.weapon_set_3.iter())
-        .copied()
-        .collect();
+    let alloc = collect_allocated_passives(spec, None);
     spec.tree.attributes =
         normalize_tree_attributes(graph, &spec.character.class, &alloc, &spec.tree.attributes);
 }
@@ -117,6 +95,59 @@ pub(crate) fn set_generic_attribute_choice(
         AttributeChoice::Dexterity => attrs.dex.push(nid),
         AttributeChoice::Intelligence => attrs.int.push(nid),
     }
+}
+
+pub(crate) fn weapon_set_nodes(spec: &BuildSpec) -> BTreeSet<u32> {
+    spec.tree
+        .weapon_set_1
+        .iter()
+        .chain(&spec.tree.weapon_set_2)
+        .chain(&spec.tree.weapon_set_3)
+        .copied()
+        .collect()
+}
+
+/// Allocated Set 0 nodes of the main tree, without ascendancy, start, and blighted nodes.
+pub(crate) fn set0_main_nodes(graph: &PassiveGraph, spec: &BuildSpec) -> BTreeSet<u32> {
+    let weapon_set = weapon_set_nodes(spec);
+    spec.tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|nid| !weapon_set.contains(nid) && is_main_tree_node(graph, *nid))
+        .collect()
+}
+
+pub(crate) fn is_main_tree_node(graph: &PassiveGraph, nid: u32) -> bool {
+    graph
+        .node(nid)
+        .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted)
+}
+
+/// The class start and every alternate class start the allocated tree grants.
+pub(crate) fn main_tree_roots(
+    graph: &PassiveGraph,
+    spec: &BuildSpec,
+    grants: &EngineTreeGrants,
+) -> BTreeSet<u32> {
+    let alternate_starts = grants
+        .alternate_class_start_nodes
+        .iter()
+        .copied()
+        .filter(|&alt| graph.node(alt).is_some_and(PassiveNode::is_class_start));
+    graph
+        .class(&spec.character.class)
+        .map(|c| c.start_node_id)
+        .into_iter()
+        .chain(alternate_starts)
+        .collect()
+}
+
+/// Internal ID of the character's ascendancy, when the tree knows it.
+pub(crate) fn spec_ascendancy_id<'a>(graph: &'a PassiveGraph, spec: &BuildSpec) -> Option<&'a str> {
+    graph
+        .ascendancy(&spec.character.ascendancy)
+        .map(|a| a.id.as_str())
 }
 
 pub(crate) struct JewelProbeEnv<'a> {
@@ -184,18 +215,10 @@ pub(crate) fn select_fixed_benchmark_jewel(
         let mut best_key: Option<(u8, f64, f64, f64)> = None;
         for (idx, delta_res) in results.iter().enumerate() {
             let m = evaluate_outputs_objective_fast(
+                &env.boss_ctx.scoring,
                 spec,
-                env.boss_ctx.profile,
-                env.boss_ctx.floors,
-                env.boss_ctx.keys,
                 ObjectiveOutputs::from_delta(delta_res),
-                ObjectiveFlags {
-                    clear_primary_dps_none: (spec.objective.clear_dps_floor > 0.0)
-                        .then_some(base_metrics.clear_primary_dps),
-                    has_claimed_mana_sustain: env.boss_ctx.has_claimed_mana,
-                    has_claimed_life_sustain: env.boss_ctx.has_claimed_life,
-                    keys_validated: true,
-                },
+                (spec.objective.clear_dps_floor > 0.0).then_some(base_metrics.clear_primary_dps),
             )?;
             let br = base_metrics.barrier_violation - m.barrier_violation;
             let dps = finite_delta(m.boss_full_dps, base_metrics.boss_full_dps);
@@ -279,13 +302,6 @@ pub(crate) fn slot_benchmark_jewel(
     spec.tree.jewels.insert(socket_id, item_key);
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct RemovableBranch {
-    pub(crate) root_node_id: u32,
-    pub(crate) node_ids: Vec<u32>,
-    pub(crate) point_cost: u32,
-}
-
 pub(crate) fn enumerate_removable_set0_branches(
     graph: &PassiveGraph,
     spec: &BuildSpec,
@@ -293,44 +309,15 @@ pub(crate) fn enumerate_removable_set0_branches(
     protected_nodes: &BTreeSet<u32>,
     max_branch_size: usize,
 ) -> Vec<RemovableBranch> {
-    let Some(class_info) = graph.class(&spec.character.class) else {
+    if graph.class(&spec.character.class).is_none() {
         return Vec::new();
-    };
-    let ws_non_zero: BTreeSet<u32> = spec
-        .tree
-        .weapon_set_1
-        .iter()
-        .chain(spec.tree.weapon_set_2.iter())
-        .chain(spec.tree.weapon_set_3.iter())
-        .copied()
-        .collect();
-    let set0_main: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .copied()
-        .filter(|&nid| {
-            !ws_non_zero.contains(&nid)
-                && graph.node(nid).is_some_and(|n| {
-                    n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted
-                })
-        })
-        .collect();
-    let main_roots: BTreeSet<u32> = graph
-        .main_roots(
-            class_info.start_node_id,
-            &grants.alternate_class_start_nodes,
-        )
-        .into_iter()
-        .collect();
+    }
+    let set0_main = set0_main_nodes(graph, spec);
+    let main_roots = main_tree_roots(graph, spec, grants);
     let conn = collect_connected_subset(graph, &main_roots, &set0_main);
     let unconn_ids: BTreeSet<u32> = set0_main.difference(&conn).copied().collect();
-    let all_alloc_and_roots: BTreeSet<u32> = main_roots
-        .iter()
-        .chain(spec.tree.nodes.iter())
-        .chain(ws_non_zero.iter())
-        .copied()
-        .collect();
+    let mut all_alloc_and_roots = collect_allocated_passives(spec, None);
+    all_alloc_and_roots.extend(&main_roots);
 
     let mut protected = protected_nodes.clone();
     for &nid in &set0_main {
@@ -359,20 +346,7 @@ pub(crate) fn enumerate_removable_set0_branches(
         }
     }
 
-    crate::tree::weapon_set::enumerate_removable_set0_branches(
-        graph,
-        spec,
-        grants,
-        &protected,
-        max_branch_size,
-    )
-    .into_iter()
-    .map(|(root_node_id, node_ids, point_cost)| RemovableBranch {
-        root_node_id,
-        node_ids,
-        point_cost,
-    })
-    .collect()
+    weapon_set::enumerate_removable_set0_branches(graph, spec, grants, &protected, max_branch_size)
 }
 
 pub(crate) fn apply_branch_removal(
@@ -426,22 +400,14 @@ pub(crate) fn eval_branch_removals(
     let results = sup
         .delta_with_options(&overrides, &objective_delta_opts(include_minion, false))
         .context("Tier A delta batch failed during branch removal evaluation")?;
-    let mut out = Vec::with_capacity(results.len());
-    for res in &results {
-        out.push(evaluate_outputs_objective_fast(
-            spec,
-            boss_ctx.profile,
-            boss_ctx.floors,
-            boss_ctx.keys,
-            ObjectiveOutputs::from_delta(res),
-            ObjectiveFlags {
-                clear_primary_dps_none: (spec.objective.clear_dps_floor > 0.0)
-                    .then_some(base_metrics.clear_primary_dps),
-                has_claimed_mana_sustain: boss_ctx.has_claimed_mana,
-                has_claimed_life_sustain: boss_ctx.has_claimed_life,
-                keys_validated: true,
-            },
-        )?);
-    }
+    let clear_dps =
+        (spec.objective.clear_dps_floor > 0.0).then_some(base_metrics.clear_primary_dps);
+    let out = results
+        .iter()
+        .map(|res| {
+            let outputs = ObjectiveOutputs::from_delta(res);
+            evaluate_outputs_objective_fast(&boss_ctx.scoring, spec, outputs, clear_dps)
+        })
+        .collect::<Result<_>>()?;
     Ok((out, eval_count))
 }

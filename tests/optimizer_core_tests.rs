@@ -12,7 +12,7 @@ use poe2lab::guardrails::{
 use poe2lab::optimizer::greedy::{ObjectiveOutputs, evaluate_outputs_objective};
 use poe2lab::optimizer::{
     AscendancyMode, AttrPruneCandidate, AttrPruneConfig, AttrPruneScreen, AttrPruneVerdict,
-    AttributeSolverConfig, BundleScoreEnv, CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics,
+    AttributeSolverConfig, CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics,
     SolveTreeOptions, StageEvalEnv, boss_scoring_spec, enumerate_candidate_bundles, greedy_fill,
     measure_clear_primary_none_dps, prune_attribute_only_picks, score_candidate_bundles,
     solve_attributes, solve_attributes_joint, solve_tree_with_supervisor,
@@ -353,7 +353,12 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
     let endgame_profile = milestones.get("endgame").unwrap();
     let endgame_ctx = endgame_profile.to_milestone_context();
     let balanced = guardrails.get("balanced").unwrap();
-    let floors = balanced.survivability_for_milestone("endgame").unwrap();
+    let stage_env = StageEvalEnv {
+        graph,
+        milestone: endgame_profile,
+        profile: balanced,
+        keys,
+    };
 
     let mut base_fixture = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     base_fixture.tree.required = vec![34300, 42151];
@@ -402,9 +407,10 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
     let primary_ws = boss_spec.character.weapon_set.clamp(1, 3);
     let primary_group = primary_skill_group_for_ws(&boss_spec, primary_ws);
     let base_eval = sup.eval(Some(primary_ws), Some(primary_group)).unwrap();
-    let clear_none = measure_clear_primary_none_dps(&mut sup, &boss_spec, &endgame_ctx, keys)
-        .unwrap()
-        .map(|(n, _)| n);
+    let clear_none =
+        measure_clear_primary_none_dps(&mut sup, &boss_spec, &endgame_ctx, keys, true, None)
+            .unwrap()
+            .map(|(n, _)| n);
 
     let base_metrics = objective_metrics_from_eval(
         keys,
@@ -414,20 +420,13 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
     );
     let dummy_base = score_candidate_bundles(
         &mut sup,
-        &BundleScoreEnv {
-            spec: &boss_spec,
-            profile: balanced,
-            floors,
-            keys,
-            base_metrics: &base_metrics,
-            benchmark_jewel: None,
-            clear_scaling_ratio: None,
-            need_clear_delta: false,
-        },
+        &stage_env,
+        &boss_spec,
+        &base_metrics,
+        None,
         std::slice::from_ref(socket_bundle),
     )
-    .unwrap()
-    .0;
+    .unwrap();
     assert_eq!(dummy_base.len(), 1);
     assert!(
         dummy_base[0].dps_gain_per_point.abs() < 1e-6
@@ -439,20 +438,13 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
 
     let with_bench = score_candidate_bundles(
         &mut sup,
-        &BundleScoreEnv {
-            spec: &boss_spec,
-            profile: balanced,
-            floors,
-            keys,
-            base_metrics: &dummy_base[0].metrics,
-            benchmark_jewel: Some(sapphire),
-            clear_scaling_ratio: None,
-            need_clear_delta: false,
-        },
+        &stage_env,
+        &boss_spec,
+        &dummy_base[0].metrics,
+        Some(sapphire),
         std::slice::from_ref(socket_bundle),
     )
-    .unwrap()
-    .0;
+    .unwrap();
     assert_eq!(with_bench.len(), 1);
     assert!(
         with_bench[0].dps_gain_per_point > 1.0,
@@ -513,12 +505,6 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
         max_candidates_per_step: Some(40),
         max_main_points: Some(backbone.main_point_cost + 14),
         ..Default::default()
-    };
-    let stage_env = StageEvalEnv {
-        graph,
-        milestone: endgame_profile,
-        profile: balanced,
-        keys,
     };
     let fill_res = greedy_fill(
         &stage_env,
@@ -901,7 +887,12 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
     let endgame_profile = milestones.get("endgame").unwrap();
     let endgame_ctx = endgame_profile.to_milestone_context();
     let balanced = guardrails.get("balanced").unwrap();
-    let floors = balanced.survivability_for_milestone("endgame").unwrap();
+    let stage_env = StageEvalEnv {
+        graph,
+        milestone: endgame_profile,
+        profile: balanced,
+        keys,
+    };
 
     let mut attr_spec = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     attr_spec.tree.required = vec![34300, 42151];
@@ -971,18 +962,12 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
     base_metrics.resource_deficit = 1.0 + dex_def / 100.0;
     base_metrics.dex_deficit = dex_def;
 
-    let (scored_h19, _) = score_candidate_bundles(
+    let scored_h19 = score_candidate_bundles(
         &mut sup,
-        &BundleScoreEnv {
-            spec: &boss_attr,
-            profile: balanced,
-            floors,
-            keys,
-            base_metrics: &base_metrics,
-            benchmark_jewel: None,
-            clear_scaling_ratio: None,
-            need_clear_delta: false,
-        },
+        &stage_env,
+        &boss_attr,
+        &base_metrics,
+        None,
         std::slice::from_ref(attr_bundle),
     )
     .expect("score generic attribute bundle");
@@ -1042,18 +1027,12 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
     let df_grp = primary_skill_group_for_ws(&df_boss, df_ws);
     let df_ev = sup.eval(Some(df_ws), Some(df_grp)).unwrap();
     let df_base_metrics = objective_metrics_from_eval(keys, &df_ev, 0.0, 0.0);
-    let (chunk0_scored, _) = score_candidate_bundles(
+    let chunk0_scored = score_candidate_bundles(
         &mut sup,
-        &BundleScoreEnv {
-            spec: &df_boss,
-            profile: balanced,
-            floors,
-            keys,
-            base_metrics: &df_base_metrics,
-            benchmark_jewel: None,
-            clear_scaling_ratio: None,
-            need_clear_delta: false,
-        },
+        &stage_env,
+        &df_boss,
+        &df_base_metrics,
+        None,
         std::slice::from_ref(&shortest_cands[0]),
     )
     .unwrap();
@@ -1067,12 +1046,6 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
         chunk0_scored[0].barrier_reduction_per_point
     );
 
-    let stage_env = StageEvalEnv {
-        graph,
-        milestone: endgame_profile,
-        profile: balanced,
-        keys,
-    };
     let df_fill = greedy_fill(
         &stage_env,
         &df_spec,

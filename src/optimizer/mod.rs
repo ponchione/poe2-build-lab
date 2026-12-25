@@ -21,14 +21,14 @@ mod gear_target;
 mod gear_target_slot;
 mod gear_target_types;
 mod greedy_anchors;
-mod greedy_fast;
+pub(crate) mod greedy_fast;
 mod greedy_frontier;
 mod greedy_refine;
 mod greedy_report;
 mod greedy_search;
 pub(crate) mod greedy_support;
 mod headline;
-mod helpers;
+pub(crate) mod helpers;
 mod item_affixes;
 mod item_affixes_match;
 mod objective;
@@ -52,16 +52,14 @@ mod tree_headline;
 mod types;
 
 pub use allocation_order::build_leveling_allocation_order;
-pub use anoint::{
-    AnointMetric, AnointOptions, apply_anoint_line_to_item_raw, load_anointable_notables,
-    propose_anoints,
-};
+pub use anoint::{AnointMetric, AnointOptions, apply_anoint_line_to_item_raw, propose_anoints};
 pub use ascendancy::resolve_ascendancy_stage;
 pub use attr_prune::prune_attribute_only_picks;
 pub use attr_prune_types::{
     AttrPruneCandidate, AttrPruneConfig, AttrPruneScreen, AttrPruneVerdict,
 };
 pub use attrs::{AttributeSolverConfig, solve_attributes, solve_attributes_joint};
+pub use db_cache::load_anointable_notables;
 pub use gear_target_types::{GearPlan, GearTarget};
 pub use greedy::{
     CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics, boss_scoring_spec,
@@ -86,12 +84,12 @@ pub use services::{
 pub use solve::{run_solve_tree, solve_tree_with_supervisor};
 pub use staged_audit::StagedAudit;
 pub use supports::{
-    SupportRankMetric, SupportRankOptions, can_support_skill_types, compatible_supports_for_group,
+    SupportRankMetric, SupportRankOptions, compatible_supports_for_group,
     does_type_expression_match, rank_supports,
 };
 pub use tree_headline::{OptimizeHeadlineReport, SolveTreeHeadlineReport};
 pub use types::{
-    AscendancyMode, AscendancyStageOptions, BundleScoreEnv, OptimizeOptions, OptimizeReport,
+    AscendancyMode, AscendancyStageOptions, OptimizeOptions, OptimizeReport,
     SensitivityServiceReport, ServiceInput, SolveTreeOptions, SolveTreeReport, StageEvalEnv,
     SupportsServiceReport,
 };

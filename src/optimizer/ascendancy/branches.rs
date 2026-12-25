@@ -20,6 +20,33 @@ pub(super) fn max_duelist_weapon_masteries(graph: &PassiveGraph, nodes: &BTreeSe
     }
 }
 
+/// Multiple-choice nodes in `alloc` that already have an option allocated.
+pub(super) fn chosen_multiple_choice_parents(
+    graph: &PassiveGraph,
+    alloc: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    alloc
+        .iter()
+        .filter_map(|&nid| graph.node(nid)?.multiple_choice_parent)
+        .collect()
+}
+
+/// Whether `alloc` and the chosen `variants` meet the node's variant and unlock requirements.
+pub(super) fn requirements_met(
+    node: &PassiveNode,
+    asc: &AscendancyTreeInfo,
+    alloc: &BTreeSet<u32>,
+    variants: &BTreeMap<u32, u32>,
+) -> bool {
+    node.variant_requirement.is_none_or(|vr| {
+        alloc.contains(&vr.parent_node_id)
+            && variants.get(&vr.parent_node_id) == Some(&vr.effect_id)
+    }) && node
+        .unlock_constraint_nodes
+        .iter()
+        .all(|req| *req == asc.start_node_id || alloc.contains(req))
+}
+
 pub(super) struct AscBranchQuery<'a> {
     pub graph: &'a PassiveGraph,
     pub asc: &'a AscendancyTreeInfo,
@@ -41,14 +68,7 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
         q.gating_variants,
         q.locked_variants,
     );
-    let mut used_mc_parents: BTreeSet<u32> = BTreeSet::new();
-    for &nid in alloc {
-        if let Some(node) = graph.node(nid)
-            && let Some(parent) = node.multiple_choice_parent
-        {
-            used_mc_parents.insert(parent);
-        }
-    }
+    let used_mc_parents = chosen_multiple_choice_parents(graph, alloc);
 
     let mut dist: BTreeMap<u32, u32> = BTreeMap::new();
     let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
@@ -79,17 +99,7 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
             {
                 continue;
             }
-            if let Some(vr) = node.variant_requirement
-                && (!alloc.contains(&vr.parent_node_id)
-                    || variants.get(&vr.parent_node_id).copied() != Some(vr.effect_id))
-            {
-                continue;
-            }
-            if !node
-                .unlock_constraint_nodes
-                .iter()
-                .all(|req| *req == asc.start_node_id || alloc.contains(req))
-            {
+            if !requirements_met(node, asc, alloc, variants) {
                 continue;
             }
             let step_cost = u32::from(!node.is_free);

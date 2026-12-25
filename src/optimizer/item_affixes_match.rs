@@ -77,11 +77,7 @@ pub(super) fn parse_unheaded(
             {
                 used[s..s + len].fill(true);
                 affixes.push(ItemAffix {
-                    kind: if entry.is_prefix {
-                        AffixKind::Prefix
-                    } else {
-                        AffixKind::Suffix
-                    },
+                    kind: AffixKind::from_is_prefix(entry.is_prefix),
                     group: Some((*group).to_string()),
                     fractured: slice.iter().any(|l| l.fractured),
                     lines: slice[0].raw_idx..slice[len - 1].raw_idx + 1,
@@ -92,27 +88,19 @@ pub(super) fn parse_unheaded(
         }
     }
     for (_, line) in explicit.iter().enumerate().filter(|(p, _)| !used[*p]) {
-        if let Some((group, entry, _)) = single.iter().find(|(_, _, sh)| *sh == line.shape) {
-            affixes.push(ItemAffix {
-                kind: if entry.is_prefix {
-                    AffixKind::Prefix
-                } else {
-                    AffixKind::Suffix
-                },
-                group: Some((*group).to_string()),
-                fractured: line.fractured,
-                lines: line.raw_idx..line.raw_idx + 1,
-                display: vec![line.display.clone()],
-            });
-        } else if !plain_copy {
-            affixes.push(ItemAffix {
-                kind: AffixKind::Unknown,
-                group: None,
-                fractured: line.fractured,
-                lines: line.raw_idx..line.raw_idx + 1,
-                display: vec![line.display.clone()],
-            });
+        let found = single.iter().find(|(_, _, sh)| *sh == line.shape);
+        if found.is_none() && plain_copy {
+            continue;
         }
+        affixes.push(ItemAffix {
+            kind: found.map_or(AffixKind::Unknown, |(_, entry, _)| {
+                AffixKind::from_is_prefix(entry.is_prefix)
+            }),
+            group: found.map(|(group, _, _)| (*group).to_string()),
+            fractured: line.fractured,
+            lines: line.raw_idx..line.raw_idx + 1,
+            display: vec![line.display.clone()],
+        });
     }
     affixes.sort_by_key(|a| a.lines.start);
     let insert_at = if plain_copy {

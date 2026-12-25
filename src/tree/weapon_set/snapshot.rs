@@ -1,6 +1,5 @@
 use anyhow::Result;
 
-use crate::guardrails::types::is_chaos_inoculation;
 use crate::guardrails::{OutputKeyRegistry, SurvivabilityFloors};
 use crate::optimizer::greedy::{delta_combined_or_minion_dps, eval_combined_or_minion_dps};
 use crate::optimizer::output_proj::{
@@ -17,37 +16,8 @@ pub(super) fn ws_delta_options() -> DeltaRequestOptions<'static> {
 pub(super) struct WsSnapshot {
     pub(super) combined_dps: f64,
     pub(super) total_ehp: f64,
-    pub(super) phys_max_hit: f64,
-    pub(super) fire_max_hit: f64,
-    pub(super) cold_max_hit: f64,
-    pub(super) light_max_hit: f64,
-    pub(super) chaos_max_hit: f64,
-    pub(super) fire_res: f64,
-    pub(super) cold_res: f64,
-    pub(super) light_res: f64,
-    pub(super) chaos_res: f64,
-    pub(super) fire_overcap: f64,
-    pub(super) cold_overcap: f64,
-    pub(super) light_overcap: f64,
-    pub(super) missing_fire: f64,
-    pub(super) missing_cold: f64,
-    pub(super) missing_light: f64,
-    pub(super) missing_chaos: f64,
-    pub(super) life: f64,
-    pub(super) energy_shield: f64,
-    pub(super) life_regen_recovery: f64,
-    pub(super) es_regen_recovery: f64,
-    pub(super) es_recharge: f64,
-    pub(super) life_leech_rate: f64,
-    pub(super) es_leech_rate: f64,
-    pub(super) life_recoup_avg: f64,
-    pub(super) es_recoup_avg: f64,
-    pub(super) life_on_hit: f64,
-    pub(super) es_on_hit: f64,
+    pub(super) pass4: Pass4DeficitInputs,
     pub(super) mana_on_hit: f64,
-    pub(super) life_flask_recovery: f64,
-    pub(super) ward: f64,
-    pub(super) ward_regen: f64,
     pub(super) spirit_unreserved: f64,
     pub(super) mana: f64,
     pub(super) mana_unreserved: f64,
@@ -109,37 +79,8 @@ impl WsSnapshot {
         Ok(Self {
             combined_dps,
             total_ehp: req("TotalEHP")?,
-            phys_max_hit: req("PhysicalMaximumHitTaken")?,
-            fire_max_hit: req("FireMaximumHitTaken")?,
-            cold_max_hit: req("ColdMaximumHitTaken")?,
-            light_max_hit: req("LightningMaximumHitTaken")?,
-            chaos_max_hit: req("ChaosMaximumHitTaken")?,
-            fire_res: req("FireResist")?,
-            cold_res: req("ColdResist")?,
-            light_res: req("LightningResist")?,
-            chaos_res: req("ChaosResist")?,
-            fire_overcap: req("FireResistOverCap")?,
-            cold_overcap: req("ColdResistOverCap")?,
-            light_overcap: req("LightningResistOverCap")?,
-            missing_fire: req("MissingFireResist")?,
-            missing_cold: req("MissingColdResist")?,
-            missing_light: req("MissingLightningResist")?,
-            missing_chaos: req("MissingChaosResist")?,
-            life: req("Life")?,
-            energy_shield: req("EnergyShield")?,
-            life_regen_recovery: req("LifeRegenRecovery")?,
-            es_regen_recovery: req("EnergyShieldRegenRecovery")?,
-            es_recharge: opt("EnergyShieldRecharge")?.unwrap_or(0.0),
-            life_leech_rate: opt("LifeLeechRateTotal")?.unwrap_or(0.0),
-            es_leech_rate: opt("EnergyShieldLeechRateTotal")?.unwrap_or(0.0),
-            life_recoup_avg: opt("LifeRecoupRecoveryAvg")?.unwrap_or(0.0),
-            es_recoup_avg: opt("EnergyShieldRecoupRecoveryAvg")?.unwrap_or(0.0),
-            life_on_hit: opt("LifeOnHitRate")?.unwrap_or(0.0),
-            es_on_hit: opt("EnergyShieldOnHitRate")?.unwrap_or(0.0),
+            pass4: Pass4DeficitInputs::read(&req, |k| Ok(opt(k)?.unwrap_or(0.0)), &req)?,
             mana_on_hit: opt("ManaOnHitRate")?.unwrap_or(0.0),
-            life_flask_recovery: opt("LifeFlaskRecovery")?.unwrap_or(0.0),
-            ward: opt("Ward")?.unwrap_or(0.0),
-            ward_regen: opt("WardRegenRecovery")?.unwrap_or(0.0),
             spirit_unreserved: req("SpiritUnreserved")?,
             mana: opt("Mana")?.unwrap_or(0.0),
             mana_unreserved: req("ManaUnreserved")?,
@@ -160,12 +101,6 @@ impl WsSnapshot {
         })
     }
 
-    pub(super) fn worst_elem_max_hit(&self) -> f64 {
-        self.fire_max_hit
-            .min(self.cold_max_hit)
-            .min(self.light_max_hit)
-    }
-
     pub(super) fn mana_recovery(&self) -> f64 {
         self.mana_regen_recovery + self.mana_leech_rate + self.mana_on_hit.max(0.0)
     }
@@ -180,38 +115,26 @@ impl WsSnapshot {
         (self.mana_per_second_cost - self.mana_recovery()).max(0.0)
     }
 
-    pub(super) fn life_recovery(&self) -> f64 {
-        self.life_regen_recovery + self.life_leech_rate + self.life_on_hit.max(0.0)
-    }
-
-    pub(super) fn is_ci(&self) -> bool {
-        is_chaos_inoculation(
-            self.life,
-            self.chaos_max_hit,
-            self.chaos_res,
-            self.missing_chaos,
-        )
-    }
-
     pub(super) fn life_sustain_covered(&self, has_claimed_life_sustain: bool) -> bool {
-        let fatal = self.eternal_life_warning || (self.is_ci() && self.life_per_second_cost > 1e-6);
+        let fatal =
+            self.eternal_life_warning || (self.pass4.is_ci() && self.life_per_second_cost > 1e-6);
         !fatal
             && (self.life_per_second_cost <= 1e-6
-                || self.life_recovery() + 1e-6 >= self.life_per_second_cost
+                || self.pass4.life_recovery() + 1e-6 >= self.life_per_second_cost
                 || has_claimed_life_sustain)
     }
 
     pub(super) fn life_cost_deficit(&self) -> f64 {
-        (self.life_per_second_cost - self.life_recovery()).max(0.0)
+        (self.life_per_second_cost - self.pass4.life_recovery()).max(0.0)
     }
 
     pub(super) fn es_and_ward_cost_covered(&self) -> bool {
         let es_ok = self.es_per_second_cost <= 1e-6
-            || (self.energy_shield > 1e-6
-                && self.es_regen_recovery + self.es_leech_rate + self.es_on_hit.max(0.0) + 1e-6
-                    >= self.es_per_second_cost);
+            || (self.pass4.energy_shield > 1e-6
+                && self.pass4.es_recovery() + 1e-6 >= self.es_per_second_cost);
         let ward_ok = self.ward_per_second_cost <= 1e-6
-            || (self.ward > 1e-6 && self.ward_regen + 1e-6 >= self.ward_per_second_cost);
+            || (self.pass4.ward > 1e-6
+                && self.pass4.ward_regen + 1e-6 >= self.ward_per_second_cost);
         es_ok && ward_ok
     }
 
@@ -222,54 +145,12 @@ impl WsSnapshot {
         floors: &SurvivabilityFloors,
         has_mom: bool,
     ) -> (f64, f64, f64) {
-        let effective_mom = self.shared_mom.map_or(has_mom, |v| v > 0.0);
-        compute_pass4_deficits(
-            &Pass4DeficitInputs {
-                ci: self.is_ci(),
-                fire_res: self.fire_res,
-                cold_res: self.cold_res,
-                light_res: self.light_res,
-                chaos_res: self.chaos_res,
-                fire_overcap: self.fire_overcap,
-                cold_overcap: self.cold_overcap,
-                light_overcap: self.light_overcap,
-                missing_fire: self.missing_fire,
-                missing_cold: self.missing_cold,
-                missing_light: self.missing_light,
-                missing_chaos: self.missing_chaos,
-                phys_max_hit: self.phys_max_hit,
-                fire_max_hit: self.fire_max_hit,
-                cold_max_hit: self.cold_max_hit,
-                light_max_hit: self.light_max_hit,
-                chaos_max_hit: self.chaos_max_hit,
-                life: self.life,
-                energy_shield: self.energy_shield,
-                life_regen: self.life_regen_recovery,
-                es_regen: self.es_regen_recovery,
-                es_recharge: self.es_recharge,
-                life_leech: self.life_leech_rate,
-                es_leech: self.es_leech_rate,
-                life_recoup: self.life_recoup_avg,
-                es_recoup: self.es_recoup_avg,
-                life_on_hit: self.life_on_hit,
-                es_on_hit: self.es_on_hit,
-                life_flask: self.life_flask_recovery,
-                ward: self.ward,
-                ward_regen: self.ward_regen,
-                mom_mana: if effective_mom {
-                    self.mana.max(0.0)
-                } else {
-                    0.0
-                },
-                mom_recovery: if effective_mom {
-                    self.mana_recovery().max(0.0)
-                } else {
-                    0.0
-                },
-            },
-            floors,
-            false,
-        )
+        let mut inputs = self.pass4;
+        if self.shared_mom.map_or(has_mom, |v| v > 0.0) {
+            inputs.mom_mana = self.mana.max(0.0);
+            inputs.mom_recovery = self.mana_recovery().max(0.0);
+        }
+        compute_pass4_deficits(&inputs, floors, false)
     }
 }
 
@@ -318,13 +199,13 @@ mod tests {
         let (_, _, rec_shared_mom) = snap.pass4_deficits(floors, false);
         assert!(rec_no_mom > 0.0 && rec_shared_mom == 0.0);
 
-        snap.energy_shield = 500.0;
-        snap.es_recharge = 500.0;
+        snap.pass4.energy_shield = 500.0;
+        snap.pass4.es_recharge = 500.0;
         snap.es_per_second_cost = 50.0;
         assert!(!snap.es_and_ward_cost_covered());
-        snap.es_regen_recovery = 60.0;
+        snap.pass4.es_regen = 60.0;
         assert!(snap.es_and_ward_cost_covered());
-        snap.energy_shield = 0.0;
+        snap.pass4.energy_shield = 0.0;
         assert!(!snap.es_and_ward_cost_covered());
     }
 }

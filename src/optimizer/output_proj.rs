@@ -1,10 +1,15 @@
-use anyhow::Result;
+use std::collections::BTreeMap;
+
+use anyhow::{Result, bail};
 
 use crate::guardrails::pass4_survivability::{
     RecoveryInputs, compute_continuous_recovery_with_extras,
 };
+use crate::guardrails::types::is_chaos_inoculation;
 use crate::guardrails::{OutputKeyRegistry, SurvivabilityFloors};
-use crate::pob::{DeltaRequestOptions, EvalRequestOptions};
+use crate::pob::{
+    DeltaOverride, DeltaRequestOptions, DeltaResult, EvalRequestOptions, OutputScalar,
+};
 
 pub(crate) const OBJECTIVE_OUTPUT_KEYS: &[&str] = &[
     "FullDPS",
@@ -135,48 +140,97 @@ pub(crate) const SENSITIVITY_OUTPUT_KEYS: &[&str] = &[
     "Mana",
 ];
 
-pub(crate) fn objective_delta_opts(
+/// Tier A options that return only `output_keys`, without per-skill DPS.
+pub(crate) fn projected_delta_opts(
+    output_keys: &'static [&'static str],
     include_minion: bool,
     include_req_warnings: bool,
 ) -> DeltaRequestOptions<'static> {
     DeltaRequestOptions {
-        output_keys: Some(OBJECTIVE_OUTPUT_KEYS),
+        output_keys: Some(output_keys),
         include_skill_dps: Some(false),
         include_minion_outputs: Some(include_minion),
         include_requirement_warnings: Some(include_req_warnings),
     }
 }
 
-pub(crate) fn objective_eval_opts(
-    include_warnings: bool,
+/// Eval options that return only `output_keys`, without coverage or per-skill DPS.
+pub(crate) fn projected_eval_opts(
+    output_keys: &'static [&'static str],
     include_minion: bool,
+    include_warnings: bool,
 ) -> EvalRequestOptions<'static> {
     EvalRequestOptions {
         include_coverage: Some(false),
         include_warnings: Some(include_warnings),
-        output_keys: Some(OBJECTIVE_OUTPUT_KEYS),
+        output_keys: Some(output_keys),
         include_skill_dps: Some(false),
         include_minion_outputs: Some(include_minion),
     }
+}
+
+pub(crate) fn objective_delta_opts(
+    include_minion: bool,
+    include_req_warnings: bool,
+) -> DeltaRequestOptions<'static> {
+    projected_delta_opts(OBJECTIVE_OUTPUT_KEYS, include_minion, include_req_warnings)
+}
+
+pub(crate) fn objective_eval_opts(
+    include_warnings: bool,
+    include_minion: bool,
+) -> EvalRequestOptions<'static> {
+    projected_eval_opts(OBJECTIVE_OUTPUT_KEYS, include_minion, include_warnings)
 }
 
 pub(crate) fn clear_dps_delta_opts(include_minion: bool) -> DeltaRequestOptions<'static> {
-    DeltaRequestOptions {
-        output_keys: Some(CLEAR_DPS_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(include_minion),
-        include_requirement_warnings: Some(false),
-    }
+    projected_delta_opts(CLEAR_DPS_OUTPUT_KEYS, include_minion, false)
 }
 
 pub(crate) fn clear_dps_eval_opts(include_minion: bool) -> EvalRequestOptions<'static> {
-    EvalRequestOptions {
-        include_coverage: Some(false),
-        include_warnings: Some(false),
-        output_keys: Some(CLEAR_DPS_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(include_minion),
+    projected_eval_opts(CLEAR_DPS_OUTPUT_KEYS, include_minion, false)
+}
+
+/// Fails when the worker did not return one result per override. `what` names the overrides.
+pub(crate) fn check_result_count(
+    results: &[DeltaResult],
+    overrides: &[DeltaOverride],
+    what: &str,
+) -> Result<()> {
+    if results.len() != overrides.len() {
+        bail!(
+            "PoB2 worker returned {} results for {} {what}",
+            results.len(),
+            overrides.len()
+        );
     }
+    Ok(())
+}
+
+/// The player's `(CombinedDPS, TotalDPS, TotalDotDPS)`, or the minion's when the player has none.
+pub(crate) fn player_or_minion_dps(
+    keys: &OutputKeyRegistry,
+    minion_outputs: Option<&BTreeMap<String, OutputScalar>>,
+    opt: impl Fn(&str) -> Result<Option<f64>>,
+) -> Result<(f64, f64, f64)> {
+    let player = |k| Ok::<_, anyhow::Error>(opt(k)?.unwrap_or(0.0));
+    let (combined, total, dot) = (
+        player("CombinedDPS")?,
+        player("TotalDPS")?,
+        player("TotalDotDPS")?,
+    );
+    let Some(outputs) = minion_outputs
+        .filter(|_| combined.abs() <= 1e-9 && total.abs() <= 1e-9 && dot.abs() <= 1e-9)
+    else {
+        return Ok((combined, total, dot));
+    };
+    let minion = |k: &str| -> Result<Option<f64>> {
+        keys.verify_numeric_key(k)?;
+        Ok(outputs.get(k).and_then(OutputScalar::as_f64))
+    };
+    let total = minion("TotalDPS")?.unwrap_or(0.0);
+    let dot = minion("TotalDotDPS")?.unwrap_or(0.0);
+    Ok((minion("CombinedDPS")?.unwrap_or(total + dot), total, dot))
 }
 
 pub(crate) fn validate_objective_keys(keys: &OutputKeyRegistry) -> Result<()> {
@@ -188,8 +242,8 @@ pub(crate) fn validate_objective_keys(keys: &OutputKeyRegistry) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Pass4DeficitInputs {
-    pub(crate) ci: bool,
     pub(crate) fire_res: f64,
     pub(crate) cold_res: f64,
     pub(crate) light_res: f64,
@@ -224,11 +278,80 @@ pub(crate) struct Pass4DeficitInputs {
     pub(crate) mom_recovery: f64,
 }
 
+impl Pass4DeficitInputs {
+    /// Reads everything except the Mind over Matter terms, which start at zero. `req` fails on a
+    /// missing key, `opt` reads it as zero, and `regen` reads the two regeneration keys.
+    pub(crate) fn read(
+        req: impl Fn(&str) -> Result<f64>,
+        opt: impl Fn(&str) -> Result<f64>,
+        regen: impl Fn(&str) -> Result<f64>,
+    ) -> Result<Self> {
+        Ok(Self {
+            phys_max_hit: req("PhysicalMaximumHitTaken")?,
+            fire_max_hit: req("FireMaximumHitTaken")?,
+            cold_max_hit: req("ColdMaximumHitTaken")?,
+            light_max_hit: req("LightningMaximumHitTaken")?,
+            chaos_max_hit: req("ChaosMaximumHitTaken")?,
+            fire_res: req("FireResist")?,
+            cold_res: req("ColdResist")?,
+            light_res: req("LightningResist")?,
+            chaos_res: req("ChaosResist")?,
+            fire_overcap: req("FireResistOverCap")?,
+            cold_overcap: req("ColdResistOverCap")?,
+            light_overcap: req("LightningResistOverCap")?,
+            missing_fire: req("MissingFireResist")?,
+            missing_cold: req("MissingColdResist")?,
+            missing_light: req("MissingLightningResist")?,
+            missing_chaos: req("MissingChaosResist")?,
+            life: req("Life")?,
+            energy_shield: req("EnergyShield")?,
+            life_regen: regen("LifeRegenRecovery")?,
+            es_regen: regen("EnergyShieldRegenRecovery")?,
+            es_recharge: opt("EnergyShieldRecharge")?,
+            life_leech: opt("LifeLeechRateTotal")?,
+            es_leech: opt("EnergyShieldLeechRateTotal")?,
+            life_recoup: opt("LifeRecoupRecoveryAvg")?,
+            es_recoup: opt("EnergyShieldRecoupRecoveryAvg")?,
+            life_on_hit: opt("LifeOnHitRate")?,
+            es_on_hit: opt("EnergyShieldOnHitRate")?,
+            life_flask: opt("LifeFlaskRecovery")?,
+            ward: opt("Ward")?,
+            ward_regen: opt("WardRegenRecovery")?,
+            mom_mana: 0.0,
+            mom_recovery: 0.0,
+        })
+    }
+
+    pub(crate) fn is_ci(&self) -> bool {
+        is_chaos_inoculation(
+            self.life,
+            self.chaos_max_hit,
+            self.chaos_res,
+            self.missing_chaos,
+        )
+    }
+
+    pub(crate) fn min_elem_max_hit(&self) -> f64 {
+        self.fire_max_hit
+            .min(self.cold_max_hit)
+            .min(self.light_max_hit)
+    }
+
+    pub(crate) fn life_recovery(&self) -> f64 {
+        self.life_regen + self.life_leech + self.life_on_hit.max(0.0)
+    }
+
+    pub(crate) fn es_recovery(&self) -> f64 {
+        self.es_regen + self.es_leech + self.es_on_hit.max(0.0)
+    }
+}
+
 pub(crate) fn compute_pass4_deficits(
     inp: &Pass4DeficitInputs,
     floors: &SurvivabilityFloors,
     half_no_plan_on_missing_floor: bool,
 ) -> (f64, f64, f64) {
+    let ci = inp.is_ci();
     let mut resist_deficit = 0.0;
     for (res, missing, overcap) in [
         (inp.fire_res, inp.missing_fire, inp.fire_overcap),
@@ -246,7 +369,7 @@ pub(crate) fn compute_pass4_deficits(
             resist_deficit += (floors.elem_overcap_min - overcap) / 75.0;
         }
     }
-    if !inp.ci {
+    if !ci {
         if floors.chaos_capped_or_ci {
             if inp.missing_chaos > 1e-6 {
                 resist_deficit += inp.missing_chaos / 75.0;
@@ -265,7 +388,7 @@ pub(crate) fn compute_pass4_deficits(
             max_hit_deficit += (floors.elem_max_hit - elem_mh) / floors.elem_max_hit;
         }
     }
-    if !inp.ci
+    if !ci
         && !inp.chaos_max_hit.is_infinite()
         && floors.chaos_max_hit > 0.0
         && inp.chaos_max_hit + 1e-6 < floors.chaos_max_hit
@@ -274,7 +397,7 @@ pub(crate) fn compute_pass4_deficits(
     }
 
     let extra_pool = inp.ward.max(0.0) + inp.mom_mana;
-    let extra_recovery = if inp.ci {
+    let extra_recovery = if ci {
         0.0
     } else {
         inp.life_recoup.max(0.0) + inp.life_on_hit.max(0.0)
@@ -290,7 +413,7 @@ pub(crate) fn compute_pass4_deficits(
     let rec = compute_continuous_recovery_with_extras(
         floors,
         &RecoveryInputs {
-            chaos_inoculation: inp.ci,
+            chaos_inoculation: ci,
             life: inp.life,
             energy_shield: inp.energy_shield,
             life_regen_recovery: inp.life_regen,

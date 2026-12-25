@@ -5,6 +5,7 @@ use crate::pob::{DeltaResult, OutputScalar};
 use crate::tree::{EngineTreeGrants, PassiveGraph, PassiveNode};
 
 use super::greedy::{CandidateTargetKind, ObjectiveMetrics, PathBundle};
+use super::greedy_support::{is_main_tree_node, main_tree_roots};
 
 const INERT_EPS: f64 = 1e-9;
 
@@ -139,7 +140,7 @@ impl BaseRawScalarSnapshot {
 pub(crate) fn is_strictly_inert_candidate(
     base: &ObjectiveMetrics,
     cand: &ObjectiveMetrics,
-    base_raw: Option<&BaseRawScalarSnapshot>,
+    base_raw: &BaseRawScalarSnapshot,
     delta: &DeltaResult,
 ) -> bool {
     let f_eq = |a: f64, b: f64| {
@@ -160,7 +161,7 @@ pub(crate) fn is_strictly_inert_candidate(
         && f_eq(cand.str_deficit, base.str_deficit)
         && f_eq(cand.dex_deficit, base.dex_deficit)
         && f_eq(cand.int_deficit, base.int_deficit);
-    metrics_identical && base_raw.is_some_and(|raw| raw.matches_delta(delta))
+    metrics_identical && base_raw.matches_delta(delta)
 }
 
 pub(crate) fn node_requires_tier_c_flush(node: &PassiveNode) -> bool {
@@ -278,21 +279,9 @@ pub(crate) fn order_bundle_nodes_bfs(
         .nodes
         .iter()
         .copied()
-        .filter(|&id| {
-            graph
-                .node(id)
-                .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted)
-        })
+        .filter(|&id| is_main_tree_node(graph, id))
         .collect();
-    let mut roots: BTreeSet<u32> = engine_grants
-        .alternate_class_start_nodes
-        .iter()
-        .copied()
-        .filter(|&alt| graph.node(alt).is_some_and(PassiveNode::is_class_start))
-        .collect();
-    if let Some(cls) = graph.class(&spec.character.class) {
-        roots.insert(cls.start_node_id);
-    }
+    let roots = main_tree_roots(graph, spec, engine_grants);
     let mut visited: BTreeSet<u32> = collect_connected_subset(graph, &roots, &alloc_main);
     visited.extend(roots.iter().copied());
     let mut queue: VecDeque<u32> = visited.iter().copied().collect();

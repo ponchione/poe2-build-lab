@@ -12,12 +12,13 @@ use crate::config::WorkspacePaths;
 use crate::db::NodeInspection;
 use crate::tree::PassiveGraph;
 
+use super::helpers::create_parent_dir;
 use super::provenance::{
     NodeReason, PROVENANCE_SCHEMA, PickProvenance, ProvenanceRun, RunTool, allocated_weapon_sets,
     spec_node_attribute,
 };
 use super::provenance_why::{
-    attr_title, format_anoint_note, format_dropped_why, format_recorded_why, tool_label,
+    attr_title, format_anoint_note, format_dropped_why, format_recorded_why,
 };
 
 pub fn provenance_path_for(spec_path: &Path) -> PathBuf {
@@ -26,12 +27,7 @@ pub fn provenance_path_for(spec_path: &Path) -> PathBuf {
 
 pub fn write_pick_provenance(spec_path: &Path, prov: &PickProvenance) -> Result<PathBuf> {
     let path = provenance_path_for(spec_path);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create parent directory for {}", path.display()))?;
-    }
+    create_parent_dir(&path)?;
     let body =
         serde_json::to_string_pretty(prov).context("failed to serialize PickProvenance to JSON")?;
     fs::write(&path, body)
@@ -165,16 +161,20 @@ pub fn node_provenance_view(
     let dropped_match = prov.run.dropped.iter().find(|d| d.node_id == node_id);
     let anoint_match = prov.run.anoint.as_ref().filter(|a| a.node_id == node_id);
 
+    let recorded_why = |reason: &NodeReason| {
+        format_recorded_why(
+            node_id,
+            reason,
+            graph,
+            spec,
+            &allocated,
+            &prov.run.staged_attribute_flips,
+        )
+    };
+
     let (status, mut why) = match (is_alloc, rec, dropped_match) {
         (true, Some(reason), _) => {
-            let mut text = format_recorded_why(
-                node_id,
-                reason,
-                graph,
-                spec,
-                &allocated,
-                &prov.run.staged_attribute_flips,
-            );
+            let mut text = recorded_why(reason);
             if let Some(cur) = spec_node_attribute(spec, node_id)
                 && reason.attribute.as_deref() != Some(cur)
             {
@@ -189,7 +189,7 @@ pub fn node_provenance_view(
             ProvenanceStatus::AddedAfterRun,
             format!(
                 "Added after the {} run (hand edit or another tool)",
-                tool_label(prov.run.tool)
+                prov.run.tool.label()
             ),
         ),
         (false, _, Some(dropped)) => (
@@ -198,17 +198,7 @@ pub fn node_provenance_view(
         ),
         (false, Some(reason), None) => (
             ProvenanceStatus::RemovedAfterRun,
-            format!(
-                "Removed after the run; it was: {}",
-                format_recorded_why(
-                    node_id,
-                    reason,
-                    graph,
-                    spec,
-                    &allocated,
-                    &prov.run.staged_attribute_flips,
-                )
-            ),
+            format!("Removed after the run; it was: {}", recorded_why(reason)),
         ),
         (false, None, None) => (
             ProvenanceStatus::NotAllocated,
@@ -240,15 +230,13 @@ pub fn plan_why_map(
     graph: &PassiveGraph,
     spec: &BuildSpec,
 ) -> BTreeMap<u32, String> {
-    let allocated = allocated_weapon_sets(spec);
-    let mut out = BTreeMap::new();
-    for &nid in allocated.keys() {
-        out.insert(
-            nid,
-            node_provenance_view(Path::new(""), Some(prov), graph, spec, nid).why,
-        );
-    }
-    out
+    allocated_weapon_sets(spec)
+        .into_keys()
+        .map(|nid| {
+            let view = node_provenance_view(Path::new(""), Some(prov), graph, spec, nid);
+            (nid, view.why)
+        })
+        .collect()
 }
 
 pub fn node_report(

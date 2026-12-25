@@ -7,14 +7,15 @@ use crate::buildspec::BuildSpec;
 use crate::config::UpstreamPins;
 use crate::eval::InputFormat;
 use crate::guardrails::{
-    AuditContext, AuditFinding, AuditOptions, AuditReport, AuditResources, CANONICAL_MILESTONES,
-    FindingSeverity, MilestoneStageContext, audit_spec_with_eval_and_context,
+    AuditContext, AuditFinding, AuditOptions, AuditReport, AuditResources, AuditWithEval,
+    CANONICAL_MILESTONES, FindingSeverity, MilestoneStageContext, audit_spec_with_eval_and_context,
     canonical_milestone_index, derive_milestone_variant, fit_derived_spirit,
     has_sibling_milestone_override,
 };
 use crate::pob::PobSupervisor;
+use crate::pob::headline::round_to;
 
-use super::provenance::{RunAuditError, group_error_findings, round_decimals};
+use super::provenance::{RunAuditError, group_error_findings};
 
 pub(super) const ATTRIBUTE_REQUIREMENT_CODES: [&str; 2] =
     ["UNMET_ATTRIBUTE_REQUIREMENT", "POB_REQUIREMENT_WARNING"];
@@ -45,10 +46,7 @@ impl StagedAudit {
     ) -> Self {
         let budget = &report.tree_legality.budget;
         let (full_dps, total_ehp) = report.headline_metrics.as_ref().map_or((0.0, 0.0), |m| {
-            (
-                round_decimals(m.full_dps, 1),
-                round_decimals(m.total_ehp, 1),
-            )
+            (round_to(m.full_dps, 1), round_to(m.total_ehp, 1))
         });
         let top_errors: Vec<&AuditFinding> = report
             .findings
@@ -87,7 +85,8 @@ impl StagedAudit {
     }
 }
 
-pub(super) struct StagedAuditParams<'a> {
+/// Audits candidate specs of one optimizer run under the run's profile and point rules.
+pub(super) struct PlanAuditor<'a> {
     pub res: AuditResources<'a>,
     pub source: &'a str,
     pub input_format: InputFormat,
@@ -97,9 +96,37 @@ pub(super) struct StagedAuditParams<'a> {
     pub upstream: &'a UpstreamPins,
 }
 
+impl PlanAuditor<'_> {
+    pub(super) fn audit(
+        &self,
+        sup: &mut PobSupervisor,
+        spec: &BuildSpec,
+        milestone: &str,
+    ) -> Result<AuditWithEval> {
+        audit_spec_with_eval_and_context(
+            sup,
+            self.res,
+            self.source.to_string(),
+            self.input_format,
+            spec,
+            &AuditOptions {
+                profile: Some(self.profile.to_string()),
+                milestone: Some(milestone.to_string()),
+                strict_ws_pool: self.strict_ws_pool,
+                skip_starter_gear: false,
+            },
+            AuditContext {
+                upstream: Some(self.upstream),
+                export_index: None,
+                skip_milestone_db_verify: true,
+            },
+        )
+    }
+}
+
 pub(super) fn audit_staged_milestones(
     sup: &mut PobSupervisor,
-    p: &StagedAuditParams<'_>,
+    p: &PlanAuditor<'_>,
     spec: &BuildSpec,
     notes: &mut Vec<String>,
 ) -> Result<Vec<StagedAudit>> {
@@ -136,28 +163,10 @@ pub(super) fn audit_staged_milestones(
         } else {
             Vec::new()
         };
-        let audit_opts = AuditOptions {
-            profile: Some(p.profile.to_string()),
-            milestone: Some(name.to_string()),
-            strict_ws_pool: p.strict_ws_pool,
-            skip_starter_gear: false,
-        };
-        let audit_ctx = AuditContext {
-            upstream: Some(p.upstream),
-            export_index: None,
-            skip_milestone_db_verify: true,
-        };
-        let report = audit_spec_with_eval_and_context(
-            sup,
-            p.res,
-            p.source.to_string(),
-            p.input_format,
-            &staged.spec,
-            &audit_opts,
-            audit_ctx,
-        )
-        .with_context(|| format!("staged audit: failed to audit {name}"))?
-        .report;
+        let report = p
+            .audit(sup, &staged.spec, name)
+            .with_context(|| format!("staged audit: failed to audit {name}"))?
+            .report;
         out.push(StagedAudit::from_report(
             name,
             staged.level,

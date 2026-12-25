@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::BuildSpec;
 use crate::eval::{InputFormat, UpstreamPins};
 use crate::guardrails::{
-    AuditReport, BenchmarkJewelTemplate, GuardrailProfile, MilestoneProfile, OutputKeyRegistry,
-    Pass1CoverageReport, SurvivabilityFloors,
+    AuditReport, GuardrailProfile, MilestoneProfile, OutputKeyRegistry, Pass1CoverageReport,
 };
 use crate::pob::HelloFrame;
 use crate::tree::{
@@ -45,19 +44,6 @@ pub struct ServiceInput<'a> {
     pub source: String,
     pub input_format: InputFormat,
     pub spec: &'a BuildSpec,
-}
-
-/// Inputs for Tier A candidate bundle scoring (`score_candidate_bundles`).
-#[derive(Clone, Copy)]
-pub struct BundleScoreEnv<'a> {
-    pub spec: &'a BuildSpec,
-    pub profile: &'a GuardrailProfile,
-    pub floors: &'a SurvivabilityFloors,
-    pub keys: &'a OutputKeyRegistry,
-    pub base_metrics: &'a ObjectiveMetrics,
-    pub benchmark_jewel: Option<&'a BenchmarkJewelTemplate>,
-    pub clear_scaling_ratio: Option<f64>,
-    pub need_clear_delta: bool,
 }
 
 /// Per-stage wall-clock timings (milliseconds) for the M5 tree-solver / optimizer pipeline.

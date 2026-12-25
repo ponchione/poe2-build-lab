@@ -71,17 +71,20 @@ pub struct PreparedPatch {
 }
 
 fn strip_nodes(spec: &mut BuildSpec, ids: &BTreeSet<u32>) {
-    for &nid in ids {
-        spec.tree.nodes.retain(|&id| id != nid);
-        spec.tree.weapon_set_1.retain(|&id| id != nid);
-        spec.tree.weapon_set_2.retain(|&id| id != nid);
-        spec.tree.weapon_set_3.retain(|&id| id != nid);
-        spec.tree.attributes.str.retain(|&id| id != nid);
-        spec.tree.attributes.dex.retain(|&id| id != nid);
-        spec.tree.attributes.int.retain(|&id| id != nid);
-        spec.tree.attributes.other.remove(&nid);
-        spec.tree.variants.remove(&nid);
+    let tree = &mut spec.tree;
+    for list in [
+        &mut tree.nodes,
+        &mut tree.weapon_set_1,
+        &mut tree.weapon_set_2,
+        &mut tree.weapon_set_3,
+        &mut tree.attributes.str,
+        &mut tree.attributes.dex,
+        &mut tree.attributes.int,
+    ] {
+        list.retain(|id| !ids.contains(id));
     }
+    tree.attributes.other.retain(|id, _| !ids.contains(id));
+    tree.variants.retain(|id, _| !ids.contains(id));
 }
 
 pub fn prepare_patch(
@@ -114,19 +117,13 @@ pub fn prepare_patch(
     for add in &patch.add {
         match add.weapon_set {
             0 => candidate.tree.nodes.push(add.id),
-            1 => {
-                candidate.tree.weapon_set_1.push(add.id);
-                edited_non_zero_ws.insert(1);
-            }
-            2 => {
-                candidate.tree.weapon_set_2.push(add.id);
-                edited_non_zero_ws.insert(2);
-            }
-            3 => {
-                candidate.tree.weapon_set_3.push(add.id);
-                edited_non_zero_ws.insert(3);
-            }
+            1 => candidate.tree.weapon_set_1.push(add.id),
+            2 => candidate.tree.weapon_set_2.push(add.id),
+            3 => candidate.tree.weapon_set_3.push(add.id),
             _ => unreachable!(),
+        }
+        if add.weapon_set != 0 {
+            edited_non_zero_ws.insert(add.weapon_set);
         }
         let attr_opt = add.attribute.map(|attr| {
             match attr {

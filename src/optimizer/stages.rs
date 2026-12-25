@@ -201,34 +201,36 @@ pub(super) fn run_tree_pipeline_stages(
     let preflight_pass1 =
         run_preflight_pass1_check(sup, res.graph, res.db, &preflight_spec, &milestone_ctx)?;
     timings.preflight_ms = t_pre.elapsed().as_millis() as u64;
+    let engine_unverified = preflight_pass1.engine_unverified;
+    let mut header = TreeStagesHeader {
+        total_started,
+        effective_profile_name: effective_profile_name.to_string(),
+        effective_milestone: effective_milestone.to_string(),
+        upstream,
+        worker_hello,
+        preflight_pass1,
+        timings,
+        notes,
+    };
 
-    if cfg.run_greedy_and_beyond && preflight_pass1.engine_unverified && !cfg.allow_unverified {
+    if cfg.run_greedy_and_beyond && engine_unverified && !cfg.allow_unverified {
         let (_, tree_legality) = validate_tree_inferred(
             res.graph,
             &preflight_spec,
             &milestone_ctx,
             cfg.strict_ws_pool,
         );
-        timings.total_ms = total_started.elapsed().as_millis() as u64;
-        let aborted_reason = format_unverified_abort_reason(&preflight_pass1);
+        header.timings.total_ms = total_started.elapsed().as_millis() as u64;
+        let aborted_reason = format_unverified_abort_reason(&header.preflight_pass1);
         return Ok(TreeStagesOutcome::Aborted(Box::new(TreeStagesAborted {
-            header: TreeStagesHeader {
-                total_started,
-                effective_profile_name: effective_profile_name.to_string(),
-                effective_milestone: effective_milestone.to_string(),
-                upstream,
-                worker_hello,
-                preflight_pass1,
-                timings,
-                notes,
-            },
+            header,
             aborted_reason,
             preflight_spec,
             tree_legality,
         })));
     }
-    if cfg.record_optimize_notes && preflight_pass1.engine_unverified && cfg.allow_unverified {
-        notes.push(
+    if cfg.record_optimize_notes && engine_unverified && cfg.allow_unverified {
+        header.notes.push(
             "proceeding with --allow-unverified despite Pass 1 engine_unverified flag; results are exploratory and will fail final audit"
                 .to_string(),
         );
@@ -250,7 +252,7 @@ pub(super) fn run_tree_pipeline_stages(
     };
     let ascendancy =
         resolve_ascendancy_stage(&stage_env, res.db, &mut working_spec, sup, &asc_opts)?;
-    timings.ascendancy_ms = ascendancy.duration_ms;
+    header.timings.ascendancy_ms = ascendancy.duration_ms;
 
     let t_steiner = Instant::now();
     let backbone = if cfg.ascendancy_mode == AscendancyMode::FromSpec
@@ -269,24 +271,35 @@ pub(super) fn run_tree_pipeline_stages(
             .context("Stage 2 KMB Steiner backbone failed")?
     };
     let backbone_spec = backbone.apply_to_spec(&working_spec, res.graph);
-    timings.steiner_backbone_ms = t_steiner.elapsed().as_millis() as u64;
+    header.timings.steiner_backbone_ms = t_steiner.elapsed().as_millis() as u64;
     if cfg.record_optimize_notes && !backbone.omitted_jewel_sockets.is_empty() {
-        notes.push(format!(
+        header.notes.push(format!(
             "omitted non-required user jewel socket(s) {:?} during Stage 2 backbone due to insufficient passive point budget",
             backbone.omitted_jewel_sockets
         ));
     }
 
     let mut current_spec = backbone_spec.clone();
-    let mut greedy_res: Option<GreedyFillResult> = None;
-    let mut attr_res: Option<AttributeSolverResult> = None;
-    let mut attr_prune: Option<AttrPruneReport> = None;
-    let mut ws_res: Option<WeaponSetSplitReport> = None;
+    let mut greedy_res = None;
+    let mut attr_res = None;
+    let mut attr_prune = None;
+    let mut ws_res = None;
 
     let attr_cfg = AttributeSolverConfig {
         strict_ws_pool: cfg.strict_ws_pool,
         kept_attribute_nodes,
         ..Default::default()
+    };
+    let solve_stage_attributes = |sup: &mut PobSupervisor, spec: &BuildSpec| {
+        solve_attributes(
+            res.graph,
+            spec,
+            milestone_profile,
+            guardrail_profile,
+            res.keys,
+            sup,
+            &attr_cfg,
+        )
     };
     if cfg.run_greedy_and_beyond {
         let t_greedy = Instant::now();
@@ -311,53 +324,42 @@ pub(super) fn run_tree_pipeline_stages(
         )
         .context("Stage 3 greedy path-bundle fill failed")?;
         current_spec = fill.spec.clone();
-        greedy_res = Some(fill);
-        timings.greedy_fill_ms = t_greedy.elapsed().as_millis() as u64;
+        header.timings.greedy_fill_ms = t_greedy.elapsed().as_millis() as u64;
 
         if cfg.run_attributes {
             let t_attr = Instant::now();
-            let solved_attrs = solve_attributes(
-                res.graph,
-                &current_spec,
-                milestone_profile,
-                guardrail_profile,
-                res.keys,
-                sup,
-                &attr_cfg,
-            )
-            .context("Stage 4 attribute assignment failed")?;
-            current_spec = solved_attrs.spec.clone();
-            attr_res = Some(solved_attrs);
-            timings.attributes_ms = t_attr.elapsed().as_millis() as u64;
+            let mut solved = solve_stage_attributes(sup, &current_spec)
+                .context("Stage 4 attribute assignment failed")?;
+            header.timings.attributes_ms = t_attr.elapsed().as_millis() as u64;
 
-            if let (Some(fill), Some(attrs)) = (greedy_res.as_ref(), attr_res.as_ref()) {
-                let t_prune = Instant::now();
-                let candidates = attribute_pick_candidates(res.graph, &fill.steps, &attrs.spec);
-                let prune_cfg = AttrPruneConfig {
-                    greedy: GreedyFillConfig {
-                        benchmark_jewel: Some(fill.benchmark_jewel_used.clone()),
-                        ..greedy_cfg.clone()
-                    },
-                    attributes: attr_cfg.clone(),
-                    user_jewel_sockets: backbone_spec.tree.jewels.keys().copied().collect(),
-                };
-                let outcome = prune_attribute_only_picks(
-                    &stage_env,
-                    attrs,
-                    &candidates,
-                    res.starter_profiles,
-                    sup,
-                    &prune_cfg,
-                )
-                .context("Stage 4b attribute-only prune failed")?;
-                if let Some(pruned) = outcome.attributes {
-                    current_spec = pruned.spec.clone();
-                    attr_res = Some(pruned);
-                }
-                attr_prune = Some(outcome.report);
-                timings.attr_prune_ms = t_prune.elapsed().as_millis() as u64;
+            let t_prune = Instant::now();
+            let candidates = attribute_pick_candidates(res.graph, &fill.steps, &solved.spec);
+            let prune_cfg = AttrPruneConfig {
+                greedy: GreedyFillConfig {
+                    benchmark_jewel: Some(fill.benchmark_jewel_used.clone()),
+                    ..greedy_cfg.clone()
+                },
+                attributes: attr_cfg.clone(),
+                user_jewel_sockets: backbone_spec.tree.jewels.keys().copied().collect(),
+            };
+            let outcome = prune_attribute_only_picks(
+                &stage_env,
+                &solved,
+                &candidates,
+                res.starter_profiles,
+                sup,
+                &prune_cfg,
+            )
+            .context("Stage 4b attribute-only prune failed")?;
+            if let Some(pruned) = outcome.attributes {
+                solved = pruned;
             }
+            attr_prune = Some(outcome.report);
+            header.timings.attr_prune_ms = t_prune.elapsed().as_millis() as u64;
+            current_spec = solved.spec.clone();
+            attr_res = Some(solved);
         }
+        greedy_res = Some(fill);
 
         if cfg.run_weapon_set_split {
             let t_ws = Instant::now();
@@ -376,26 +378,20 @@ pub(super) fn run_tree_pipeline_stages(
                 });
             current_spec = split.spec.clone();
             ws_res = Some(split);
-            timings.weapon_set_split_ms = t_ws.elapsed().as_millis() as u64;
+            header.timings.weapon_set_split_ms = t_ws.elapsed().as_millis() as u64;
 
             if added_generic_attr && cfg.run_attributes {
                 let t_attr2 = Instant::now();
-                let solved_attrs = solve_attributes(
-                    res.graph,
-                    &current_spec,
-                    milestone_profile,
-                    guardrail_profile,
-                    res.keys,
-                    sup,
-                    &attr_cfg,
-                )
-                .context("post-Stage-5 attribute assignment failed")?;
-                current_spec = solved_attrs.spec.clone();
-                attr_res = Some(solved_attrs);
-                timings.attributes_ms += t_attr2.elapsed().as_millis() as u64;
+                let solved = solve_stage_attributes(sup, &current_spec)
+                    .context("post-Stage-5 attribute assignment failed")?;
+                current_spec = solved.spec.clone();
+                attr_res = Some(solved);
+                header.timings.attributes_ms += t_attr2.elapsed().as_millis() as u64;
             }
         } else if cfg.record_optimize_notes {
-            notes.push("skipped Stage 5 weapon-set split by request".to_string());
+            header
+                .notes
+                .push("skipped Stage 5 weapon-set split by request".to_string());
         }
     }
 
@@ -405,7 +401,7 @@ pub(super) fn run_tree_pipeline_stages(
             .as_ref()
             .is_some_and(|r| !r.final_deficits.all_requirements_met)
     {
-        notes.push(format!(
+        header.notes.push(format!(
             "attribute requirements are still unmet after the attribute stage while keeping the planned Str/Dex/Int choice of required attribute node(s) {:?}; to let optimize choose a node's attribute (a respec in game), remove its id from [tree.attributes]",
             attr_cfg.kept_attribute_nodes
         ));
@@ -422,16 +418,7 @@ pub(super) fn run_tree_pipeline_stages(
 
     Ok(TreeStagesOutcome::Completed(Box::new(
         TreeStagesCompleted {
-            header: TreeStagesHeader {
-                total_started,
-                effective_profile_name: effective_profile_name.to_string(),
-                effective_milestone: effective_milestone.to_string(),
-                upstream,
-                worker_hello,
-                preflight_pass1,
-                timings,
-                notes,
-            },
+            header,
             ascendancy,
             backbone,
             backbone_spec,

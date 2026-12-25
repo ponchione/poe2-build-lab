@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, buildspec_to_xml};
@@ -12,8 +12,9 @@ use crate::guardrails::types::parse_raw_item_header;
 use crate::guardrails::{MilestonesFile, OutputKeyRegistry, roll_mod_line};
 use crate::pob::{DeltaOverride, DeltaRequestOptions, PobSupervisor};
 
+use super::helpers::round3;
 use super::item_affixes::{AffixKind, ItemAffixes};
-use super::output_proj::SENSITIVITY_OUTPUT_KEYS;
+use super::output_proj::{SENSITIVITY_OUTPUT_KEYS, check_result_count, projected_delta_opts};
 use super::sensitivity::{SensitivityMetrics, SensitivityReport};
 
 pub(super) const ARMOUR_AND_JEWELLERY_SLOTS: [&str; 8] = [
@@ -146,17 +147,21 @@ pub(super) fn rank_slot_affixes(
         skip_ehp: Some(false),
         ..Default::default()
     };
-    let delta_opts = DeltaRequestOptions {
-        output_keys: Some(SENSITIVITY_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(true),
-        include_requirement_warnings: Some(false),
-    };
+    let delta_opts = projected_delta_opts(SENSITIVITY_OUTPUT_KEYS, true, false);
     let rank_dps = spec.skills.iter().any(|g| g.enabled);
     let mut groups: Vec<_> = catalog.mods_by_group.iter().collect();
     groups.sort_by(|a, b| a.0.cmp(b.0));
 
     let mut out = Vec::new();
+    let unranked = |slot: &str, base: Option<String>, note: String| SlotStatPriority {
+        slot: slot.into(),
+        equipped: base.is_some(),
+        base,
+        note: Some(note),
+        open_prefixes: None,
+        open_suffixes: None,
+        affixes: Vec::new(),
+    };
     for slot in weapon_slots(report.weapon_set)
         .into_iter()
         .chain(ARMOUR_AND_JEWELLERY_SLOTS)
@@ -164,28 +169,12 @@ pub(super) fn rank_slot_affixes(
         let carrier = match slot_carrier(spec, slot, item_level, &catalog) {
             Ok(c) => c,
             Err(note) => {
-                out.push(SlotStatPriority {
-                    slot: slot.into(),
-                    base: None,
-                    equipped: false,
-                    note: Some(note),
-                    open_prefixes: None,
-                    open_suffixes: None,
-                    affixes: Vec::new(),
-                });
+                out.push(unranked(slot, None, note));
                 continue;
             }
         };
         if let Some(note) = carrier.affixes.as_ref().and_then(|a| a.locked) {
-            out.push(SlotStatPriority {
-                slot: slot.into(),
-                base: Some(carrier.base.name.clone()),
-                equipped: true,
-                note: Some(note.into()),
-                open_prefixes: None,
-                open_suffixes: None,
-                affixes: Vec::new(),
-            });
+            out.push(unranked(slot, Some(carrier.base.name.clone()), note.into()));
             continue;
         }
         let ctx = SlotDeltaCtx {
@@ -289,13 +278,7 @@ fn run_batch(
     let results = sup
         .delta_with_options(overrides, opts)
         .with_context(|| format!("PoB2 delta batch failed for {slot} stat priorities"))?;
-    if results.len() != overrides.len() {
-        bail!(
-            "PoB2 worker returned {} results for {} {slot} overrides",
-            results.len(),
-            overrides.len()
-        );
-    }
+    check_result_count(&results, overrides, &format!("{slot} overrides"))?;
     Ok(results)
 }
 
@@ -427,12 +410,4 @@ fn slot_carrier<'a>(
         equipped: false,
         affixes: None,
     })
-}
-
-pub(super) fn round3(v: f64) -> f64 {
-    if v.is_finite() {
-        (v * 1000.0).round() / 1000.0
-    } else {
-        v
-    }
 }

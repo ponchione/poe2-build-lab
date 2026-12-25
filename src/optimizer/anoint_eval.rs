@@ -1,20 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::copilot::MetricDelta;
 use crate::guardrails::OutputKeyRegistry;
-use crate::pob::{
-    DeltaNodeAdd, DeltaOverride, DeltaRequestOptions, DeltaResult, EvalRequestOptions,
-    OutputScalar, PobSupervisor,
-};
+use crate::pob::{DeltaNodeAdd, DeltaOverride, DeltaResult, OutputScalar, PobSupervisor};
 
 use super::anoint::{
     AnointCandidate, AnointMetric, AnointOptions, AnointRecommendation, AnointTierCVerification,
     apply_anoint_line_to_item_raw, parse_anoint_line,
 };
-use super::output_proj::{ANOINT_DPS_ONLY_OUTPUT_KEYS, ANOINT_FULL_OUTPUT_KEYS};
+use super::output_proj::{
+    ANOINT_DPS_ONLY_OUTPUT_KEYS, ANOINT_FULL_OUTPUT_KEYS, check_result_count, projected_delta_opts,
+    projected_eval_opts,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AnointMetrics {
@@ -110,30 +110,26 @@ pub(crate) fn evaluate_anoint_candidates(
         skip_ehp: Some(skip_ehp),
         ..Default::default()
     };
-    let build_chunk_overrides = |chunk: &[AnointCandidate], include_base: bool, skip_ehp: bool| {
-        let mut overrides = Vec::with_capacity(chunk.len() + usize::from(include_base));
-        if include_base {
-            overrides.push(make_override(None, skip_ehp));
+    let mut run = |phase: &str, nodes: &[u32], chunk_size: usize, output_keys, skip_ehp: bool| {
+        let opts = projected_delta_opts(output_keys, true, false);
+        let mut results = Vec::with_capacity(nodes.len() + 1);
+        for (i, chunk) in nodes.chunks(chunk_size).enumerate() {
+            let overrides: Vec<DeltaOverride> = (i == 0)
+                .then_some(None)
+                .into_iter()
+                .chain(chunk.iter().copied().map(Some))
+                .map(|add_node| make_override(add_node, skip_ehp))
+                .collect();
+            let batch = sup
+                .delta_with_options(&overrides, &opts)
+                .with_context(|| format!("PoB2 Tier A {phase} failed during anoint ranking"))?;
+            check_result_count(&batch, &overrides, "anoint overrides")?;
+            results.extend(batch);
         }
-        overrides.extend(
-            chunk
-                .iter()
-                .map(|c| make_override(Some(c.node_id), skip_ehp)),
-        );
-        overrides
+        Ok::<_, anyhow::Error>(results)
     };
 
-    let full_opts = DeltaRequestOptions {
-        output_keys: Some(ANOINT_FULL_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(true),
-        include_requirement_warnings: Some(false),
-    };
-    let dps_opts = DeltaRequestOptions {
-        output_keys: Some(ANOINT_DPS_ONLY_OUTPUT_KEYS),
-        ..full_opts
-    };
-
+    let node_ids: Vec<u32> = candidates.iter().map(|c| c.node_id).collect();
     let chunk_size = ctx.opts.chunk_size.max(1);
     let use_two_pass_dps = matches!(
         ctx.opts.metric,
@@ -141,126 +137,79 @@ pub(crate) fn evaluate_anoint_candidates(
     ) && ctx.opts.top_n > 0
         && candidates.len() > ctx.opts.top_n;
 
-    if use_two_pass_dps {
-        let (mut base_full, mut base_comb) = (0.0_f64, 0.0_f64);
-        let mut pass1 = Vec::with_capacity(candidates.len());
-
-        for (chunk_idx, chunk) in candidates.chunks(chunk_size).enumerate() {
-            let include_base = chunk_idx == 0;
-            let overrides = build_chunk_overrides(chunk, include_base, true);
-            let results = run_anoint_delta(sup, &overrides, &dps_opts, "DPS pre-pass")?;
-            let cand_results = if include_base {
-                base_full = keys
-                    .optional_delta_f64(&results[0], "FullDPS")?
-                    .unwrap_or(0.0);
-                base_comb = effective_combined_dps_from_delta(keys, &results[0])?;
-                &results[1..]
-            } else {
-                &results[..]
-            };
-            let base_offset = chunk_idx * chunk_size;
-            let zero_ehp = MetricDelta::compute(0.0, 0.0);
-            for (local_i, res) in cand_results.iter().enumerate() {
-                let fd = MetricDelta::compute(
-                    base_full,
-                    keys.optional_delta_f64(res, "FullDPS")?.unwrap_or(0.0),
-                );
-                let cd =
-                    MetricDelta::compute(base_comb, effective_combined_dps_from_delta(keys, res)?);
-                let score = compute_anoint_score(
-                    ctx.opts.metric,
-                    ctx.has_full_dps_groups,
-                    &fd,
-                    &cd,
-                    &zero_ehp,
-                );
-                pass1.push((base_offset + local_i, score, cd.delta));
-            }
-        }
-
-        pass1.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| b.2.total_cmp(&a.2))
-                .then_with(|| candidates[a.0].node_id.cmp(&candidates[b.0].node_id))
-        });
-
-        let cutoff_idx = ctx.opts.top_n.min(pass1.len());
-        let (cut_score, cut_comb) = (pass1[cutoff_idx - 1].1, pass1[cutoff_idx - 1].2);
-        let shortlist: Vec<usize> = pass1
-            .into_iter()
-            .enumerate()
-            .take_while(|&(i, (_, sc, cd))| {
-                i < cutoff_idx || ((sc - cut_score).abs() <= 1e-9 && (cd - cut_comb).abs() <= 1e-9)
-            })
-            .map(|(_, (idx, _, _))| idx)
-            .collect();
-
-        let mut pass2_overrides = Vec::with_capacity(shortlist.len() + 1);
-        pass2_overrides.push(make_override(None, false));
-        pass2_overrides.extend(
-            shortlist
-                .iter()
-                .map(|&idx| make_override(Some(candidates[idx].node_id), false)),
-        );
-        let pass2_results =
-            run_anoint_delta(sup, &pass2_overrides, &full_opts, "full-metric pass")?;
-        let base_snap = AnointMetrics::from_delta(keys, &pass2_results[0])?;
-        shortlist
-            .iter()
-            .zip(pass2_results[1..].iter())
-            .map(|(&idx, res)| {
-                Ok(build_anoint_recommendation(
-                    &candidates[idx],
-                    base_snap,
-                    AnointMetrics::from_delta(keys, res)?,
-                    ctx,
-                ))
-            })
-            .collect()
+    let (ranked, results) = if use_two_pass_dps {
+        let results = run(
+            "DPS pre-pass",
+            &node_ids,
+            chunk_size,
+            ANOINT_DPS_ONLY_OUTPUT_KEYS,
+            true,
+        )?;
+        let shortlist = shortlist_by_dps(keys, candidates, &results, ctx)?;
+        let ids: Vec<u32> = shortlist.iter().map(|c| c.node_id).collect();
+        let phase = "full-metric pass";
+        let results = run(phase, &ids, ids.len(), ANOINT_FULL_OUTPUT_KEYS, false)?;
+        (shortlist, results)
     } else {
-        let mut base_snap_opt = None;
-        let mut recs = Vec::with_capacity(candidates.len());
-        for (chunk_idx, chunk) in candidates.chunks(chunk_size).enumerate() {
-            let include_base = chunk_idx == 0;
-            let overrides = build_chunk_overrides(chunk, include_base, false);
-            let results = run_anoint_delta(sup, &overrides, &full_opts, "delta batch")?;
-            let cand_results = if include_base {
-                base_snap_opt = Some(AnointMetrics::from_delta(keys, &results[0])?);
-                &results[1..]
-            } else {
-                &results[..]
-            };
-            let base_snap = base_snap_opt.expect("baseline evaluated in first chunk");
-            for (cand, res) in chunk.iter().zip(cand_results.iter()) {
-                recs.push(build_anoint_recommendation(
-                    cand,
-                    base_snap,
-                    AnointMetrics::from_delta(keys, res)?,
-                    ctx,
-                ));
-            }
-        }
-        Ok(recs)
-    }
+        let phase = "delta batch";
+        let results = run(phase, &node_ids, chunk_size, ANOINT_FULL_OUTPUT_KEYS, false)?;
+        (candidates.iter().collect(), results)
+    };
+    let base_snap = AnointMetrics::from_delta(keys, &results[0])?;
+    ranked
+        .into_iter()
+        .zip(&results[1..])
+        .map(|(cand, res)| {
+            let cand_snap = AnointMetrics::from_delta(keys, res)?;
+            Ok(build_anoint_recommendation(cand, base_snap, cand_snap, ctx))
+        })
+        .collect()
 }
 
-fn run_anoint_delta(
-    sup: &mut PobSupervisor,
-    overrides: &[DeltaOverride],
-    opts: &DeltaRequestOptions,
-    phase: &str,
-) -> Result<Vec<DeltaResult>> {
-    let results = sup
-        .delta_with_options(overrides, opts)
-        .with_context(|| format!("PoB2 Tier A {phase} failed during anoint ranking"))?;
-    if results.len() != overrides.len() {
-        bail!(
-            "PoB2 worker returned {} results for {} anoint overrides",
-            results.len(),
-            overrides.len()
+/// The `top_n` candidates by DPS score, plus every candidate tied with the last of them.
+/// `results` holds the baseline first, then one entry per candidate.
+fn shortlist_by_dps<'a>(
+    keys: &OutputKeyRegistry,
+    candidates: &'a [AnointCandidate],
+    results: &[DeltaResult],
+    ctx: &AnointEvalContext<'_>,
+) -> Result<Vec<&'a AnointCandidate>> {
+    let dps = |res: &DeltaResult| -> Result<(f64, f64)> {
+        let full = keys.optional_delta_f64(res, "FullDPS")?.unwrap_or(0.0);
+        Ok((full, effective_combined_dps_from_delta(keys, res)?))
+    };
+    let (base_full, base_comb) = dps(&results[0])?;
+    let zero_ehp = MetricDelta::compute(0.0, 0.0);
+    let mut scored = Vec::with_capacity(candidates.len());
+    for (cand, res) in candidates.iter().zip(&results[1..]) {
+        let (full, comb) = dps(res)?;
+        let fd = MetricDelta::compute(base_full, full);
+        let cd = MetricDelta::compute(base_comb, comb);
+        let score = compute_anoint_score(
+            ctx.opts.metric,
+            ctx.has_full_dps_groups,
+            &fd,
+            &cd,
+            &zero_ehp,
         );
+        scored.push((cand, score, cd.delta));
     }
-    Ok(results)
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.node_id.cmp(&b.0.node_id))
+    });
+
+    let cutoff = ctx.opts.top_n.min(scored.len());
+    let (_, cut_score, cut_comb) = scored[cutoff - 1];
+    Ok(scored
+        .into_iter()
+        .enumerate()
+        .take_while(|&(i, (_, score, comb))| {
+            i < cutoff || ((score - cut_score).abs() <= 1e-9 && (comb - cut_comb).abs() <= 1e-9)
+        })
+        .map(|(_, (cand, _, _))| cand)
+        .collect())
 }
 
 fn build_anoint_recommendation(
@@ -395,13 +344,7 @@ pub(crate) fn verify_anoint_tier_c(
             let eval_out = sup.eval_with_options(
                 Some(req.weapon_set),
                 Some(req.main_socket_group),
-                &EvalRequestOptions {
-                    include_coverage: Some(false),
-                    include_warnings: Some(false),
-                    output_keys: Some(ANOINT_DPS_ONLY_OUTPUT_KEYS),
-                    include_skill_dps: Some(false),
-                    include_minion_outputs: Some(true),
-                },
+                &projected_eval_opts(ANOINT_DPS_ONLY_OUTPUT_KEYS, true, false),
             )?;
             let tc_full = keys.optional_f64(&eval_out, "FullDPS")?.unwrap_or(0.0);
             let tc_comb = effective_combined_dps(keys, eval_out.minion_outputs.as_ref(), |k| {

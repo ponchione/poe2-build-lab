@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, buildspec_to_xml};
 use crate::copilot::MetricDelta;
 use crate::guardrails::{MilestonesFile, OutputKeyRegistry, primary_skill_group_for_ws};
-use crate::pob::{
-    DeltaOverride, DeltaRequestOptions, DeltaResult, OutputScalar, PartialModLine, PobSupervisor,
-};
+use crate::pob::{DeltaOverride, DeltaResult, PartialModLine, PobSupervisor};
 
-use super::helpers::resolve_milestone_name;
-use super::output_proj::SENSITIVITY_OUTPUT_KEYS;
+use super::helpers::{resolve_milestone_name, round3};
+use super::output_proj::{
+    SENSITIVITY_OUTPUT_KEYS, check_result_count, player_or_minion_dps, projected_delta_opts,
+};
 
 /// Broad category for a sensitivity probe modifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,22 +209,13 @@ pub fn run_sensitivity_report(
         ..base_ov.clone()
     }));
 
-    let delta_opts = DeltaRequestOptions {
-        output_keys: Some(SENSITIVITY_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(true),
-        include_requirement_warnings: Some(false),
-    };
     let results = sup
-        .delta_with_options(&overrides, &delta_opts)
+        .delta_with_options(
+            &overrides,
+            &projected_delta_opts(SENSITIVITY_OUTPUT_KEYS, true, false),
+        )
         .context("PoB2 Tier A delta batch failed during sensitivity report")?;
-    if results.len() != overrides.len() {
-        bail!(
-            "PoB2 worker returned {} results for {} sensitivity overrides",
-            results.len(),
-            overrides.len()
-        );
-    }
+    check_result_count(&results, &overrides, "sensitivity overrides")?;
 
     let base_snap = SensitivityMetrics::from_delta(keys, &results[0])?;
     let mut evaluated = Vec::with_capacity(probes.len());
@@ -288,12 +279,12 @@ pub fn run_sensitivity_report(
             chaos_max_hit: MetricDelta::compute(base_snap.chaos_max_hit, cand_snap.chaos_max_hit),
             spirit: MetricDelta::compute(base_snap.spirit, cand_snap.spirit),
             mana: MetricDelta::compute(base_snap.mana, cand_snap.mana),
-            dps_gain_pct: round_metric(dps_gain_pct),
-            ehp_gain_pct: round_metric(ehp_gain_pct),
-            phys_max_hit_gain_pct: round_metric(phys_max_hit_gain_pct),
-            dps_per_unit: round_metric(dps_per_unit),
-            ehp_per_unit: round_metric(ehp_per_unit),
-            composite_weight: round_metric(dps_gain_pct.max(0.0) + ehp_gain_pct.max(0.0)),
+            dps_gain_pct: round3(dps_gain_pct),
+            ehp_gain_pct: round3(ehp_gain_pct),
+            phys_max_hit_gain_pct: round3(phys_max_hit_gain_pct),
+            dps_per_unit: round3(dps_per_unit),
+            ehp_per_unit: round3(ehp_per_unit),
+            composite_weight: round3(dps_gain_pct.max(0.0) + ehp_gain_pct.max(0.0)),
         });
     }
 
@@ -398,26 +389,11 @@ pub(super) struct SensitivityMetrics {
 impl SensitivityMetrics {
     pub(super) fn from_delta(keys: &OutputKeyRegistry, res: &DeltaResult) -> Result<Self> {
         let req = |k| keys.require_delta_f64(res, k);
-        let opt = |k| Ok::<_, anyhow::Error>(keys.optional_delta_f64(res, k)?.unwrap_or(0.0));
-        let (player_combined, player_total, player_dot) =
-            (opt("CombinedDPS")?, opt("TotalDPS")?, opt("TotalDotDPS")?);
-        let (combined_dps, total_dps, total_dot_dps) = if player_combined.abs() <= 1e-9
-            && player_total.abs() <= 1e-9
-            && player_dot.abs() <= 1e-9
-            && let Some(minion) = res.minion_outputs.as_ref()
-        {
-            let mget = |k: &str| -> Result<Option<f64>> {
-                keys.verify_numeric_key(k)?;
-                Ok(minion.get(k).and_then(OutputScalar::as_f64))
-            };
-            let mt = mget("TotalDPS")?.unwrap_or(0.0);
-            let md = mget("TotalDotDPS")?.unwrap_or(0.0);
-            (mget("CombinedDPS")?.unwrap_or(mt + md), mt, md)
-        } else {
-            (player_combined, player_total, player_dot)
-        };
+        let opt = |k: &str| keys.optional_delta_f64(res, k);
+        let (combined_dps, total_dps, total_dot_dps) =
+            player_or_minion_dps(keys, res.minion_outputs.as_ref(), opt)?;
         Ok(Self {
-            full_dps: opt("FullDPS")?,
+            full_dps: opt("FullDPS")?.unwrap_or(0.0),
             combined_dps,
             total_dps,
             total_dot_dps,
@@ -439,12 +415,4 @@ impl SensitivityMetrics {
 
 fn finite_or_zero(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
-}
-
-fn round_metric(v: f64) -> f64 {
-    if v.is_finite() {
-        (v * 1000.0).round() / 1000.0
-    } else {
-        v
-    }
 }

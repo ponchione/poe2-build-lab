@@ -16,6 +16,16 @@ pub(super) enum AffixKind {
     Unknown,
 }
 
+impl AffixKind {
+    pub(super) fn from_is_prefix(is_prefix: bool) -> Self {
+        if is_prefix {
+            Self::Prefix
+        } else {
+            Self::Suffix
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ItemAffix {
     pub(super) kind: AffixKind,
@@ -146,11 +156,7 @@ impl ItemAffixes {
         worth: &[f64],
         tie_tol: f64,
     ) -> Option<(AffixAction, Vec<ReplacedAffix>, String)> {
-        let kind = if is_prefix {
-            AffixKind::Prefix
-        } else {
-            AffixKind::Suffix
-        };
+        let kind = AffixKind::from_is_prefix(is_prefix);
         if let Some((idx, existing)) = self
             .affixes
             .iter()

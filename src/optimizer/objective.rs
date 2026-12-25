@@ -8,10 +8,10 @@ use crate::guardrails::{GuardrailProfile, OutputKeyRegistry, SurvivabilityFloors
 use crate::pob::protocol::lookup_output_f64;
 use crate::pob::{EvalOutput, OutputScalar};
 
-use super::greedy::spec_has_claimed_life_sustain;
+use super::greedy::{spec_has_claimed_life_sustain, spec_has_claimed_mana_sustain};
 use super::output_proj::{Pass4DeficitInputs, compute_pass4_deficits, validate_objective_keys};
 
-use crate::guardrails::types::{has_mind_over_matter_spec, is_chaos_inoculation};
+use crate::guardrails::types::has_mind_over_matter_spec;
 
 pub(crate) const SCORE_EPS: f64 = 1e-9;
 pub(crate) const PRUNE_DPS_LOSS_TOL: f64 = 0.005;
@@ -52,13 +52,31 @@ pub struct ObjectiveOutputs<'a> {
     pub minion_outputs: Option<&'a BTreeMap<String, OutputScalar>>,
 }
 
-/// Pre-computed sustain and validation flags for hot-path objective scoring.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ObjectiveFlags {
-    pub(crate) clear_primary_dps_none: Option<f64>,
+/// Profile, floors, output keys, and claimed flask sustain that score every engine output of one build.
+#[derive(Clone, Copy)]
+pub(crate) struct ObjectiveScoring<'a> {
+    pub(crate) profile: &'a GuardrailProfile,
+    pub(crate) floors: &'a SurvivabilityFloors,
+    pub(crate) keys: &'a OutputKeyRegistry,
     pub(crate) has_claimed_mana_sustain: bool,
     pub(crate) has_claimed_life_sustain: bool,
-    pub(crate) keys_validated: bool,
+}
+
+impl<'a> ObjectiveScoring<'a> {
+    pub(crate) fn for_spec(
+        spec: &BuildSpec,
+        profile: &'a GuardrailProfile,
+        floors: &'a SurvivabilityFloors,
+        keys: &'a OutputKeyRegistry,
+    ) -> Self {
+        Self {
+            profile,
+            floors,
+            keys,
+            has_claimed_mana_sustain: spec_has_claimed_mana_sustain(spec, profile),
+            has_claimed_life_sustain: spec_has_claimed_life_sustain(spec, profile),
+        }
+    }
 }
 
 /// Evaluates the §6.10 feasibility barrier and objective metrics from raw PoB2 output maps
@@ -72,33 +90,21 @@ pub fn evaluate_outputs_objective(
     clear_primary_dps_none: Option<f64>,
     has_claimed_mana_sustain: bool,
 ) -> Result<ObjectiveMetrics> {
-    let has_claimed_life_sustain = spec_has_claimed_life_sustain(spec, profile);
-    evaluate_outputs_objective_fast(
-        spec,
-        profile,
-        floors,
-        keys,
-        out,
-        ObjectiveFlags {
-            clear_primary_dps_none,
-            has_claimed_mana_sustain,
-            has_claimed_life_sustain,
-            keys_validated: false,
-        },
-    )
+    validate_objective_keys(keys)?;
+    let scoring = ObjectiveScoring {
+        has_claimed_mana_sustain,
+        ..ObjectiveScoring::for_spec(spec, profile, floors, keys)
+    };
+    evaluate_outputs_objective_fast(&scoring, spec, out, clear_primary_dps_none)
 }
 
+/// [`evaluate_outputs_objective`] for callers that already ran [`validate_objective_keys`].
 pub(crate) fn evaluate_outputs_objective_fast(
+    scoring: &ObjectiveScoring<'_>,
     spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
     out: ObjectiveOutputs<'_>,
-    flags: ObjectiveFlags,
+    clear_primary_dps_none: Option<f64>,
 ) -> Result<ObjectiveMetrics> {
-    if !flags.keys_validated {
-        validate_objective_keys(keys)?;
-    }
     let req = |k: &str| -> Result<f64> {
         lookup_output_f64(out.outputs, out.non_finite, k).ok_or_else(|| {
             anyhow::anyhow!("required verified PoB2 output key '{k}' is missing from engine output")
@@ -138,41 +144,12 @@ pub(crate) fn evaluate_outputs_objective_fast(
         combined_dps
     };
 
-    let phys_max_hit = req("PhysicalMaximumHitTaken")?;
-    let fire_max_hit = req("FireMaximumHitTaken")?;
-    let cold_max_hit = req("ColdMaximumHitTaken")?;
-    let light_max_hit = req("LightningMaximumHitTaken")?;
-    let chaos_max_hit = req("ChaosMaximumHitTaken")?;
-    let min_elem_max_hit = fire_max_hit.min(cold_max_hit).min(light_max_hit);
-
-    let fire_res = req("FireResist")?;
-    let cold_res = req("ColdResist")?;
-    let light_res = req("LightningResist")?;
-    let chaos_res = req("ChaosResist")?;
-
-    let fire_overcap = req("FireResistOverCap")?;
-    let cold_overcap = req("ColdResistOverCap")?;
-    let light_overcap = req("LightningResistOverCap")?;
-
-    let missing_fire = req("MissingFireResist")?;
-    let missing_cold = req("MissingColdResist")?;
-    let missing_light = req("MissingLightningResist")?;
-    let missing_chaos = req("MissingChaosResist")?;
-
+    let opt_or_zero = |k: &str| Ok(opt(k));
+    let mut pass4 = Pass4DeficitInputs::read(req, opt_or_zero, opt_or_zero)?;
     let total_ehp = req("TotalEHP")?;
-    let life = req("Life")?;
+    let life = pass4.life;
     let life_unreserved = opt_raw("LifeUnreserved").unwrap_or(life);
-    let energy_shield = req("EnergyShield")?;
-
-    let life_regen = opt("LifeRegenRecovery");
-    let es_regen = opt("EnergyShieldRegenRecovery");
-    let life_leech = opt("LifeLeechRateTotal");
-    let es_leech = opt("EnergyShieldLeechRateTotal");
-    let life_on_hit = opt("LifeOnHitRate");
-    let es_on_hit = opt("EnergyShieldOnHitRate");
     let mana_on_hit = opt("ManaOnHitRate");
-    let ward = opt("Ward");
-    let ward_regen = opt("WardRegenRecovery");
 
     let spirit_unreserved = req("SpiritUnreserved")?;
     let mana = opt("Mana");
@@ -197,59 +174,17 @@ pub(crate) fn evaluate_outputs_objective_fast(
         Some(OutputScalar::Bool(true))
     );
 
-    let ci = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
+    let ci = pass4.is_ci();
     let has_mom = opt_raw("sharedMindOverMatter")
         .map_or_else(|| has_mind_over_matter_spec(spec), |v| v > 0.0);
-    let (mom_mana, mom_recovery) = if has_mom {
-        (
-            mana.max(0.0),
-            (mana_regen + mana_leech + mana_on_hit).max(0.0),
-        )
-    } else {
-        (0.0, 0.0)
-    };
+    if has_mom {
+        pass4.mom_mana = mana.max(0.0);
+        pass4.mom_recovery = (mana_regen + mana_leech + mana_on_hit).max(0.0);
+    }
+    let (resist_deficit, max_hit_deficit, recovery_deficit) =
+        compute_pass4_deficits(&pass4, scoring.floors, true);
 
-    let (resist_deficit, max_hit_deficit, recovery_deficit) = compute_pass4_deficits(
-        &Pass4DeficitInputs {
-            ci,
-            fire_res,
-            cold_res,
-            light_res,
-            chaos_res,
-            fire_overcap,
-            cold_overcap,
-            light_overcap,
-            missing_fire,
-            missing_cold,
-            missing_light,
-            missing_chaos,
-            phys_max_hit,
-            fire_max_hit,
-            cold_max_hit,
-            light_max_hit,
-            chaos_max_hit,
-            life,
-            energy_shield,
-            life_regen,
-            es_regen,
-            es_recharge: opt("EnergyShieldRecharge"),
-            life_leech,
-            es_leech,
-            life_recoup: opt("LifeRecoupRecoveryAvg"),
-            es_recoup: opt("EnergyShieldRecoupRecoveryAvg"),
-            life_on_hit,
-            es_on_hit,
-            life_flask: opt("LifeFlaskRecovery"),
-            ward,
-            ward_regen,
-            mom_mana,
-            mom_recovery,
-        },
-        floors,
-        true,
-    );
-
-    let res_cfg = &profile.resources;
+    let res_cfg = &scoring.profile.resources;
     let mut resource_deficit = 0.0;
     if res_cfg.require_spirit_non_negative && spirit_unreserved < -1e-6 {
         resource_deficit += (-spirit_unreserved) / 100.0;
@@ -266,7 +201,7 @@ pub(crate) fn evaluate_outputs_objective_fast(
             resource_deficit += attr_def / 100.0;
         }
     }
-    if res_cfg.require_mana_sustain && !flags.has_claimed_mana_sustain && mana_cost > 1e-6 {
+    if res_cfg.require_mana_sustain && !scoring.has_claimed_mana_sustain && mana_cost > 1e-6 {
         let mana_recovery = mana_regen + mana_leech + mana_on_hit.max(0.0);
         if mana_recovery + 1e-6 < mana_cost {
             resource_deficit += (mana_cost - mana_recovery) / mana_cost;
@@ -286,19 +221,18 @@ pub(crate) fn evaluate_outputs_objective_fast(
     if ci && life_per_second_cost > 1e-6 {
         resource_deficit += 10.0 + life_per_second_cost;
     } else if res_cfg.require_mana_sustain
-        && !flags.has_claimed_life_sustain
+        && !scoring.has_claimed_life_sustain
         && life_per_second_cost > 1e-6
     {
-        let life_recovery = life_regen + life_leech + life_on_hit.max(0.0);
+        let life_recovery = pass4.life_recovery();
         if life_recovery + 1e-6 < life_per_second_cost {
             resource_deficit += (life_per_second_cost - life_recovery) / life_per_second_cost;
         }
     }
     if res_cfg.require_mana_sustain {
-        let es_rec = es_regen + es_leech + es_on_hit.max(0.0);
         for (pool, rec, cost) in [
-            (energy_shield, es_rec, es_per_second_cost),
-            (ward, ward_regen, ward_per_second_cost),
+            (pass4.energy_shield, pass4.es_recovery(), es_per_second_cost),
+            (pass4.ward, pass4.ward_regen, ward_per_second_cost),
         ] {
             if cost > 1e-6 {
                 resource_deficit += if pool <= 1e-6 {
@@ -313,7 +247,7 @@ pub(crate) fn evaluate_outputs_objective_fast(
     }
 
     let clear_dps_floor = spec.objective.clear_dps_floor.max(0.0);
-    let clear_primary_dps = flags.clear_primary_dps_none.unwrap_or(combined_dps);
+    let clear_primary_dps = clear_primary_dps_none.unwrap_or(combined_dps);
     let clear_dps_deficit = if clear_dps_floor > 0.0 && clear_primary_dps + 1e-6 < clear_dps_floor {
         (clear_dps_floor - clear_primary_dps) / clear_dps_floor
     } else {
@@ -335,11 +269,11 @@ pub(crate) fn evaluate_outputs_objective_fast(
         clear_primary_dps,
         clear_dps_floor,
         total_ehp,
-        phys_max_hit,
-        min_elem_max_hit,
-        chaos_max_hit,
+        phys_max_hit: pass4.phys_max_hit,
+        min_elem_max_hit: pass4.min_elem_max_hit(),
+        chaos_max_hit: pass4.chaos_max_hit,
         life,
-        energy_shield,
+        energy_shield: pass4.energy_shield,
         spirit_unreserved,
         mana_unreserved,
         str_deficit,

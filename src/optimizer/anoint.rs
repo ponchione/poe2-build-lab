@@ -15,7 +15,7 @@ use crate::pob::PobSupervisor;
 use super::anoint_eval::{
     AnointEvalContext, AnointTierCRequest, evaluate_anoint_candidates, verify_anoint_tier_c,
 };
-use super::db_cache::load_anointable_notables_cached;
+use super::db_cache::load_anointable_notables;
 use super::helpers::resolve_milestone_name;
 
 /// Ranking metric for amulet anoint proposals (§6.10 step 6).
@@ -156,12 +156,6 @@ pub struct AnointReport {
     pub top_tier_c_verification: Option<AnointTierCVerification>,
 }
 
-/// Loads every notable passive carrying a non-empty Distilled Emotion `recipe` from `data/poe2.db`,
-/// along with its `coverage` status and unparsed/partial stat lines.
-pub fn load_anointable_notables(db: &IndexDb) -> Result<Vec<AnointCandidate>> {
-    Ok(load_anointable_notables_cached(db)?.as_ref().clone())
-}
-
 /// Ranks unallocated notables that carry a Distilled Emotion `recipe` in `data/poe2.db` via
 /// Tier A `addNodes` (anointed node ID key) and returns top recommendations with emotion recipes
 /// (§6.10 step 6).
@@ -195,7 +189,7 @@ pub fn propose_anoints(
         .context("failed to load BuildSpec into PoB2 worker for anoint proposal")?;
 
     let tree_allocated = crate::guardrails::types::collect_allocated_passives(spec, None);
-    let all_anointables = load_anointable_notables_cached(db)?;
+    let all_anointables = load_anointable_notables(db)?;
     let total_recipe_notables_in_db = all_anointables.len();
     let mut name_to_node_ids: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut anointable_ids: BTreeSet<u32> = BTreeSet::new();

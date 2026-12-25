@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
+use crate::guardrails::types::collect_allocated_passives;
 use crate::pob::AttributeChoice;
 use crate::tree::{PassiveGraph, TreeValidationReport};
 
@@ -35,23 +36,19 @@ impl Default for AttributeSolverConfig {
 
 /// Generic attribute nodes in `spec.tree.required` that `spec` allocates with an explicit Str/Dex/Int choice.
 pub fn kept_required_attribute_nodes(graph: &PassiveGraph, spec: &BuildSpec) -> BTreeSet<u32> {
-    let mut kept = BTreeSet::new();
-    for &id in &spec.tree.required {
-        let allocated = spec.tree.nodes.contains(&id)
-            || spec.tree.weapon_set_1.contains(&id)
-            || spec.tree.weapon_set_2.contains(&id)
-            || spec.tree.weapon_set_3.contains(&id);
-        let explicit = spec.tree.attributes.str.contains(&id)
-            || spec.tree.attributes.dex.contains(&id)
-            || spec.tree.attributes.int.contains(&id);
-        if allocated
-            && explicit
-            && !spec.tree.attributes.other.contains_key(&id)
-            && graph.node(id).is_some_and(|n| n.is_generic_attribute)
-        {
-            kept.insert(id);
-        }
-    }
+    let attrs = &spec.tree.attributes;
+    let explicit: BTreeSet<u32> = [&attrs.str, &attrs.dex, &attrs.int]
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+    let mut kept = collect_allocated_passives(spec, None);
+    kept.retain(|id| {
+        spec.tree.required.contains(id)
+            && explicit.contains(id)
+            && !attrs.other.contains_key(id)
+            && graph.node(*id).is_some_and(|n| n.is_generic_attribute)
+    });
     kept
 }
 
@@ -141,6 +138,14 @@ impl WeaponSetAttrState {
             AttributeChoice::Strength => self.str_deficit,
             AttributeChoice::Dexterity => self.dex_deficit,
             AttributeChoice::Intelligence => self.int_deficit,
+        }
+    }
+
+    pub(super) fn value_mut(&mut self, attr: AttributeChoice) -> &mut f64 {
+        match attr {
+            AttributeChoice::Strength => &mut self.str_val,
+            AttributeChoice::Dexterity => &mut self.dex_val,
+            AttributeChoice::Intelligence => &mut self.int_val,
         }
     }
 
@@ -242,7 +247,14 @@ pub(crate) struct SymmetricSolveState<'a> {
     pub(crate) changes_made: &'a mut usize,
 }
 
-pub(crate) fn attr_rank(a: AttributeChoice) -> u8 {
+pub(crate) const ALL_ATTRS: [AttributeChoice; 3] = [
+    AttributeChoice::Strength,
+    AttributeChoice::Dexterity,
+    AttributeChoice::Intelligence,
+];
+
+/// Position of `a` in [`ALL_ATTRS`].
+pub(crate) fn attr_rank(a: AttributeChoice) -> usize {
     match a {
         AttributeChoice::Strength => 0,
         AttributeChoice::Dexterity => 1,
@@ -250,51 +262,15 @@ pub(crate) fn attr_rank(a: AttributeChoice) -> u8 {
     }
 }
 
-pub(crate) fn compare_deficit_phase_candidates(
-    a: &EvalSnapshot,
-    a_attr: AttributeChoice,
-    a_node: u32,
-    b: &EvalSnapshot,
-    b_attr: AttributeChoice,
-    b_node: u32,
-) -> Ordering {
-    if (a.deficits.total_deficit - b.deficits.total_deficit).abs() > ATTR_EPS {
-        return if a.deficits.total_deficit < b.deficits.total_deficit {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
+/// Lower total deficit first, then fewer requirement warnings, then [`compare_objective_metrics`].
+pub(crate) fn compare_deficits(a: &EvalSnapshot, b: &EvalSnapshot) -> Ordering {
+    let (da, db) = (&a.deficits, &b.deficits);
+    if (da.total_deficit - db.total_deficit).abs() > ATTR_EPS {
+        return db.total_deficit.total_cmp(&da.total_deficit);
     }
-    if a.deficits.req_warning_count != b.deficits.req_warning_count {
-        return b
-            .deficits
-            .req_warning_count
-            .cmp(&a.deficits.req_warning_count);
-    }
-    let obj_cmp = compare_objective_metrics(&a.metrics, &b.metrics);
-    if obj_cmp != Ordering::Equal {
-        return obj_cmp;
-    }
-    attr_rank(b_attr)
-        .cmp(&attr_rank(a_attr))
-        .then_with(|| b_node.cmp(&a_node))
-}
-
-pub(crate) fn compare_surplus_phase_candidates(
-    a: &ObjectiveMetrics,
-    a_attr: AttributeChoice,
-    a_node: u32,
-    b: &ObjectiveMetrics,
-    b_attr: AttributeChoice,
-    b_node: u32,
-) -> Ordering {
-    let obj_cmp = compare_objective_metrics(a, b);
-    if obj_cmp != Ordering::Equal {
-        return obj_cmp;
-    }
-    attr_rank(b_attr)
-        .cmp(&attr_rank(a_attr))
-        .then_with(|| b_node.cmp(&a_node))
+    db.req_warning_count
+        .cmp(&da.req_warning_count)
+        .then_with(|| compare_objective_metrics(&a.metrics, &b.metrics))
 }
 
 /// Lexicographic comparison of two [`ObjectiveMetrics`] snapshots:
@@ -303,37 +279,13 @@ pub(crate) fn compare_surplus_phase_candidates(
 /// 3. Higher `total_ehp`
 /// 4. Higher `life + energy_shield`
 pub(crate) fn compare_objective_metrics(a: &ObjectiveMetrics, b: &ObjectiveMetrics) -> Ordering {
-    let barrier_diff = b.barrier_violation - a.barrier_violation;
-    if barrier_diff.abs() > METRIC_EPS {
-        return if barrier_diff > 0.0 {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    let dps_diff = finite_delta(a.boss_full_dps, b.boss_full_dps);
-    if dps_diff.abs() > METRIC_EPS {
-        return if dps_diff > 0.0 {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    let ehp_diff = finite_delta(a.total_ehp, b.total_ehp);
-    if ehp_diff.abs() > METRIC_EPS {
-        return if ehp_diff > 0.0 {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    let pool_diff = (a.life + a.energy_shield) - (b.life + b.energy_shield);
-    if pool_diff.abs() > METRIC_EPS {
-        return if pool_diff > 0.0 {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    Ordering::Equal
+    [
+        b.barrier_violation - a.barrier_violation,
+        finite_delta(a.boss_full_dps, b.boss_full_dps),
+        finite_delta(a.total_ehp, b.total_ehp),
+        (a.life + a.energy_shield) - (b.life + b.energy_shield),
+    ]
+    .into_iter()
+    .find(|diff| diff.abs() > METRIC_EPS)
+    .map_or(Ordering::Equal, |diff| diff.total_cmp(&0.0))
 }

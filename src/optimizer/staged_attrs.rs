@@ -4,20 +4,18 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
-use crate::config::UpstreamPins;
-use crate::eval::InputFormat;
-use crate::guardrails::{
-    AuditReport, AuditResources, CANONICAL_MILESTONES, canonical_milestone_index,
-};
+use crate::guardrails::{AuditReport, CANONICAL_MILESTONES, canonical_milestone_index};
 use crate::pob::{AttributeChoice, PobSupervisor};
 
-use super::attrs_types::{GenericAttrNode, build_assignment_map, collect_allocated_generic_nodes};
+use super::attrs_types::{
+    GenericAttrNode, attr_rank, build_assignment_map, collect_allocated_generic_nodes,
+};
 use super::greedy::ObjectiveMetrics;
 use super::staged_attrs_eval::{
-    AttrDeficitSummary, apply_attr_flip, attr_code, attr_index, audit_derived_act, audit_milestone,
+    AttrDeficitSummary, apply_attr_flip, attr_code, audit_derived_act, audit_milestone,
     extract_attr_deficits, rank_candidates_for_target,
 };
-use super::staged_audit::{ATTRIBUTE_REQUIREMENT_CODES, StagedAudit};
+use super::staged_audit::{ATTRIBUTE_REQUIREMENT_CODES, PlanAuditor, StagedAudit};
 
 /// Generic attribute node flip accepted so an earlier staged milestone meets its attribute requirements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,17 +26,6 @@ pub struct StagedAttributeFlip {
     pub act: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirement: Option<String>,
-}
-
-pub(super) struct StagedAttrRepairParams<'a> {
-    pub res: AuditResources<'a>,
-    pub source: &'a str,
-    pub input_format: InputFormat,
-    pub profile: &'a str,
-    pub target_milestone: &'a str,
-    pub strict_ws_pool: bool,
-    pub upstream: &'a UpstreamPins,
-    pub kept_attribute_nodes: &'a BTreeSet<u32>,
 }
 
 pub(super) struct StagedAttrRepairOutcome {
@@ -86,7 +73,8 @@ pub(super) fn format_staged_repair_note(
 
 pub(super) fn repair_staged_attributes(
     sup: &mut PobSupervisor,
-    p: &StagedAttrRepairParams<'_>,
+    p: &PlanAuditor<'_>,
+    kept_attribute_nodes: &BTreeSet<u32>,
     initial_spec: &BuildSpec,
     initial_target_audit: &AuditReport,
     initial_clear_floor_met: bool,
@@ -132,7 +120,7 @@ pub(super) fn repair_staged_attributes(
                     .copied()
                     .filter(|n| {
                         prefix_nodes.contains(&n.node_id)
-                            && !p.kept_attribute_nodes.contains(&n.node_id)
+                            && !kept_attribute_nodes.contains(&n.node_id)
                             && assignments.get(&n.node_id) != Some(&to_attr)
                     })
                     .collect();
@@ -179,7 +167,7 @@ pub(super) fn repair_staged_attributes(
                     {
                         continue;
                     }
-                    let requirement = act_deficits.req_names[attr_index(to_attr)].clone();
+                    let requirement = act_deficits.req_names[attr_rank(to_attr)].clone();
                     current_spec = trial_spec;
                     act_deficits = act_after.clone();
                     act_deficits_by_idx.insert(act_idx, act_after);
@@ -215,7 +203,7 @@ pub(super) fn repair_staged_attributes(
 
 fn check_earlier_acts(
     sup: &mut PobSupervisor,
-    p: &StagedAttrRepairParams<'_>,
+    p: &PlanAuditor<'_>,
     trial_spec: &BuildSpec,
     act_idx: usize,
     node_id: u32,

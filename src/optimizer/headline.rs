@@ -95,12 +95,7 @@ impl SupportsServiceReport {
             .iter()
             .take(HEADLINE_SUPPORT_ROWS)
             .map(|row| {
-                let metric_delta = match rep.metric {
-                    SupportRankMetric::CombinedDps => &row.combined_dps,
-                    SupportRankMetric::FullDps => &row.full_dps,
-                    SupportRankMetric::TotalDps => &row.total_dps,
-                    SupportRankMetric::TotalDotDps => &row.total_dot_dps,
-                };
+                let metric_delta = row.metric_delta(rep.metric);
                 let dps_pct = metric_delta.pct.map(|v| round_to(v, 2));
                 let dps_delta = dps_pct.is_none().then(|| round_to(metric_delta.delta, 1));
                 let mut req = BTreeMap::new();

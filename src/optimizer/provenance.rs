@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{AttributeOverrides, BuildSpec};
 use crate::config::UpstreamPins;
 use crate::guardrails::{AuditFinding, FindingSeverity};
+use crate::pob::headline::round_to;
 use crate::tree::PassiveGraph;
 
 use super::anoint::AnointRecommendation;
@@ -29,6 +30,15 @@ pub struct PickProvenance {
 pub enum RunTool {
     Optimize,
     SolveTree,
+}
+
+impl RunTool {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Optimize => "optimize",
+            Self::SolveTree => "solve-tree",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,7 +127,7 @@ pub struct AnointPick {
     pub total_ehp_pct: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasonKind {
     Required,
@@ -127,6 +137,7 @@ pub enum ReasonKind {
     Greedy,
     Travel,
     WsSplit,
+    #[default]
     Unexplained,
 }
 
@@ -155,7 +166,7 @@ pub struct WsMove {
     pub net_dps_gain_pct: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeReason {
     pub name: String,
     pub kind: ReasonKind,
@@ -195,15 +206,6 @@ fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
-pub(super) fn round_decimals(v: f64, places: i32) -> f64 {
-    if !v.is_finite() {
-        return 0.0;
-    }
-    let scale = 10_f64.powi(places);
-    let r = (v * scale).round() / scale;
-    if r == 0.0 { 0.0 } else { r }
-}
-
 pub(super) fn override_node_attribute(
     attrs: &AttributeOverrides,
     node_id: u32,
@@ -225,17 +227,13 @@ pub(super) fn spec_node_attribute(spec: &BuildSpec, node_id: u32) -> Option<&'st
 
 pub(super) fn allocated_weapon_sets(spec: &BuildSpec) -> BTreeMap<u32, u8> {
     let mut out = BTreeMap::new();
-    for &id in &spec.tree.nodes {
-        out.insert(id, 0);
-    }
     for (ws, list) in [
+        (0u8, &spec.tree.nodes),
         (1u8, &spec.tree.weapon_set_1),
         (2u8, &spec.tree.weapon_set_2),
         (3u8, &spec.tree.weapon_set_3),
     ] {
-        for &id in list {
-            out.insert(id, ws);
-        }
+        out.extend(list.iter().map(|&id| (id, ws)));
     }
     out
 }
@@ -284,10 +282,10 @@ impl RunAudit {
             passed: outcome.passed,
             audit_passed: outcome.audit_passed,
             clear_dps_floor_met: outcome.clear_dps_floor_met,
-            clear_dps: round_decimals(m.clear_primary_dps, 1),
-            clear_dps_floor: round_decimals(m.clear_dps_floor, 1),
-            full_dps: round_decimals(m.boss_full_dps, 1),
-            total_ehp: round_decimals(m.total_ehp, 1),
+            clear_dps: round_to(m.clear_primary_dps, 1),
+            clear_dps_floor: round_to(m.clear_dps_floor, 1),
+            full_dps: round_to(m.boss_full_dps, 1),
+            total_ehp: round_to(m.total_ehp, 1),
             points: budget.total_points_used,
             points_cap: budget.total_points_cap,
             errors: group_error_findings(&outcome.final_audit.findings),
@@ -301,8 +299,8 @@ impl AnointPick {
             node_id: rec.node_id,
             name: rec.name.clone(),
             rank: rec.rank,
-            full_dps_pct: rec.full_dps.pct.map(|v| round_decimals(v, 2)),
-            total_ehp_pct: rec.total_ehp.pct.map(|v| round_decimals(v, 2)),
+            full_dps_pct: rec.full_dps.pct.map(|v| round_to(v, 2)),
+            total_ehp_pct: rec.total_ehp.pct.map(|v| round_to(v, 2)),
         }
     }
 }

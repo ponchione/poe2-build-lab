@@ -2,7 +2,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
 use crate::buildspec::BuildSpec;
-use crate::tree::{EngineTreeGrants, PassiveGraph, PassiveNode};
+use crate::tree::{EngineTreeGrants, PassiveGraph};
+
+use super::greedy_support::{main_tree_roots, set0_main_nodes, spec_ascendancy_id};
 
 const PURE_ATTR_NOTABLE_PENALTY: u32 = 4;
 const JEWEL_SOCKET_LEVELING_PENALTY: u32 = 6;
@@ -22,43 +24,10 @@ pub fn build_leveling_allocation_order(
     existing_order: &[u32],
     preferred_hints: &[u32],
 ) -> Vec<u32> {
-    let ws_non_zero: BTreeSet<u32> = [
-        &spec.tree.weapon_set_1,
-        &spec.tree.weapon_set_2,
-        &spec.tree.weapon_set_3,
-    ]
-    .into_iter()
-    .flatten()
-    .copied()
-    .collect();
-    let set0_main: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .copied()
-        .filter(|&nid| {
-            !ws_non_zero.contains(&nid)
-                && graph.node(nid).is_some_and(|n| {
-                    n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted
-                })
-        })
-        .collect();
+    let set0_main = set0_main_nodes(graph, spec);
     if set0_main.is_empty() {
         return Vec::new();
     }
-
-    let mut main_roots: BTreeSet<u32> = graph
-        .class(&spec.character.class)
-        .map(|c| c.start_node_id)
-        .into_iter()
-        .collect();
-    main_roots.extend(
-        grants
-            .alternate_class_start_nodes
-            .iter()
-            .copied()
-            .filter(|&alt| graph.node(alt).is_some_and(PassiveNode::is_class_start)),
-    );
 
     let allocated_asc: BTreeSet<u32> = spec
         .tree
@@ -70,14 +39,6 @@ pub fn build_leveling_allocation_order(
 
     let cls_opt =
         (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc_opt = (!spec.character.ascendancy.trim().is_empty())
-        .then(|| {
-            graph
-                .ascendancy(&spec.character.ascendancy)
-                .map(|a| a.id.as_str())
-        })
-        .flatten();
-
     let mut preferred_rank: HashMap<u32, usize> = HashMap::with_capacity(set0_main.len());
     for &id in existing_order.iter().chain(preferred_hints.iter()) {
         if set0_main.contains(&id) {
@@ -92,12 +53,12 @@ pub fn build_leveling_allocation_order(
         set0_main: &set0_main,
         allocated_asc: &allocated_asc,
         cls_opt,
-        asc_opt,
+        asc_opt: spec_ascendancy_id(graph, spec),
         preferred_rank: &preferred_rank,
     };
 
     let mut state = OrderState {
-        frontier: main_roots,
+        frontier: main_tree_roots(graph, spec, grants),
         ordered: Vec::with_capacity(set0_main.len()),
         last_step_nodes: BTreeSet::new(),
         last_added: None,
@@ -162,26 +123,21 @@ fn prereqs_satisfied(ctx: &OrderContext<'_>, nid: u32, allocated: &BTreeSet<u32>
     let Some(node) = ctx.graph.node(nid) else {
         return false;
     };
-    let present = |req: u32| allocated.contains(&req) || ctx.allocated_asc.contains(&req);
-    for &req in &node.unlock_constraint_nodes {
-        if ctx.set0_main.contains(&req) && !present(req) {
-            return false;
-        }
-    }
-    if let Some(vreq) = node.variant_requirement
-        && ctx.set0_main.contains(&vreq.parent_node_id)
-        && !present(vreq.parent_node_id)
-    {
-        return false;
-    }
-    if node.is_multiple_choice_option
-        && let Some(parent) = node.multiple_choice_parent
-        && ctx.set0_main.contains(&parent)
-        && !present(parent)
-    {
-        return false;
-    }
-    true
+    let missing = |req: u32| {
+        ctx.set0_main.contains(&req)
+            && !allocated.contains(&req)
+            && !ctx.allocated_asc.contains(&req)
+    };
+    let option_parent = node
+        .multiple_choice_parent
+        .filter(|_| node.is_multiple_choice_option);
+    !node
+        .unlock_constraint_nodes
+        .iter()
+        .copied()
+        .chain(node.variant_requirement.map(|vr| vr.parent_node_id))
+        .chain(option_parent)
+        .any(missing)
 }
 
 fn consume_existing_prefix(
