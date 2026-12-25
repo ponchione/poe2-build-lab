@@ -146,19 +146,14 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
         .retain(|g| !g.id.contains("ControlledDestruction"));
     live_spec.skills.push(SkillGroup {
         role: "utility".to_string(),
-        enabled: true,
         sets: vec![1, 2],
-        full_dps: false,
         label: Some("Temp Leap Slam".to_string()),
-        slot: None,
-        source: None,
-        group_count: None,
-        main_active_skill: 1,
         gems: vec![GemSpec {
             id: "Metadata/Items/Gems/SkillGemLeapSlam".to_string(),
             level: 10,
             ..Default::default()
         }],
+        ..Default::default()
     });
 
     let helm_item = live_spec

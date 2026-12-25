@@ -3,8 +3,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use poe2lab::buildspec::{
-    AttributeOverrides, BuildSpec, ClaimSource, ConfigValue, MilestoneContext,
-    QUEST_REWARD_PASSIVE_ACTS, UptimeClaim, buildspec_to_xml,
+    AttributeOverrides, BuildSpec, MilestoneContext, QUEST_REWARD_PASSIVE_ACTS, buildspec_to_xml,
 };
 use poe2lab::guardrails::{
     AuditResources, OutputKeyRegistry, derive_milestone_tree_only, primary_skill_group_for_ws,
@@ -703,9 +702,7 @@ fn test_attribute_solver_eliminates_deficits_and_maximizes_surplus_gain() {
     );
     shadow.tree.attributes = AttributeOverrides {
         str: all_shadow_generic.clone(),
-        dex: Vec::new(),
-        int: Vec::new(),
-        other: Default::default(),
+        ..Default::default()
     };
 
     let endgame_profile = milestones.get("endgame").unwrap();
@@ -759,10 +756,8 @@ fn test_attribute_solver_eliminates_deficits_and_maximizes_surplus_gain() {
         .into_iter()
         .collect();
     duelist.tree.attributes = AttributeOverrides {
-        str: Vec::new(),
-        dex: Vec::new(),
         int: all_duelist_generic.clone(),
-        other: Default::default(),
+        ..Default::default()
     };
 
     let early_maps_profile = milestones.get("early-maps").unwrap();
@@ -925,10 +920,8 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
         .filter(|&id| graph.node(id).is_some_and(|n| n.is_generic_attribute))
         .collect();
     attr_backbone_spec.tree.attributes = AttributeOverrides {
-        str: Vec::new(),
-        dex: Vec::new(),
         int: bb_generic,
-        other: Default::default(),
+        ..Default::default()
     };
 
     let mut sup = common::lock_supervisor();
@@ -1454,27 +1447,12 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
     }
 
     let mut delayed_only = healthy.clone();
-    delayed_only
-        .outputs
-        .insert("Life".to_string(), OutputScalar::Number(1.0));
-    delayed_only.outputs.insert(
-        "ChaosMaximumHitTaken".to_string(),
-        OutputScalar::Number(f64::INFINITY),
-    );
-    delayed_only
-        .outputs
-        .insert("EnergyShield".to_string(), OutputScalar::Number(8266.0));
-    delayed_only.outputs.insert(
-        "EnergyShieldRecharge".to_string(),
-        OutputScalar::Number(1260.6),
-    );
-    delayed_only
-        .outputs
-        .insert("LifeRegenRecovery".to_string(), OutputScalar::Number(0.0));
-    delayed_only.outputs.insert(
-        "EnergyShieldRegenRecovery".to_string(),
-        OutputScalar::Number(0.0),
-    );
+    common::set_output(&mut delayed_only, "Life", 1.0);
+    common::set_output(&mut delayed_only, "ChaosMaximumHitTaken", f64::INFINITY);
+    common::set_output(&mut delayed_only, "EnergyShield", 8266.0);
+    common::set_output(&mut delayed_only, "EnergyShieldRecharge", 1260.6);
+    common::set_output(&mut delayed_only, "LifeRegenRecovery", 0.0);
+    common::set_output(&mut delayed_only, "EnergyShieldRegenRecovery", 0.0);
     let p4_delayed =
         run_pass4_survivability(&spec, endgame_floors, keys, &delayed_only, graph, &db).unwrap();
     let obj_delayed = evaluate_outputs_objective(
@@ -1510,14 +1488,8 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
     );
 
     let mut life_degen = healthy.clone();
-    life_degen.outputs.insert(
-        "LifeRegenRecovery".to_string(),
-        OutputScalar::Number(-120.0),
-    );
-    life_degen.outputs.insert(
-        "EnergyShieldRegenRecovery".to_string(),
-        OutputScalar::Number(1500.0),
-    );
+    common::set_output(&mut life_degen, "LifeRegenRecovery", -120.0);
+    common::set_output(&mut life_degen, "EnergyShieldRegenRecovery", 1500.0);
     let p4_degen =
         run_pass4_survivability(&spec, endgame_floors, keys, &life_degen, graph, &db).unwrap();
     let obj_degen = evaluate_outputs_objective(
@@ -1549,13 +1521,8 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
     );
 
     let mut cont_ci = delayed_only.clone();
-    cont_ci
-        .outputs
-        .insert("EnergyShield".to_string(), OutputScalar::Number(8000.0));
-    cont_ci.outputs.insert(
-        "EnergyShieldRegenRecovery".to_string(),
-        OutputScalar::Number(1400.0),
-    );
+    common::set_output(&mut cont_ci, "EnergyShield", 8000.0);
+    common::set_output(&mut cont_ci, "EnergyShieldRegenRecovery", 1400.0);
     let p4_cont =
         run_pass4_survivability(&spec, endgame_floors, keys, &cont_ci, graph, &db).unwrap();
     let obj_cont = evaluate_outputs_objective(
@@ -1583,19 +1550,16 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
     assert_eq!(obj_cont.recovery_deficit, 0.0);
 
     let mut ci_life_cost = cont_ci;
-    ci_life_cost
-        .outputs
-        .insert("LifePerSecondCost".to_string(), OutputScalar::Number(12.0));
+    common::set_output(&mut ci_life_cost, "LifePerSecondCost", 12.0);
     let mut spec_with_life_claim = spec.clone();
-    spec_with_life_claim.uptime_claims.push(UptimeClaim {
-        var: "conditionFullLife".to_string(),
-        value: ConfigValue::Bool(true),
-        uptime: 1.0,
-        source: ClaimSource {
-            kind: "flask".to_string(),
-            id: "flask:flask-life".to_string(),
-        },
-    });
+    spec_with_life_claim
+        .uptime_claims
+        .push(common::uptime_claim(
+            "conditionFullLife",
+            "flask",
+            "flask:flask-life",
+            1.0,
+        ));
     let obj_ci_cost = evaluate_outputs_objective(
         &spec_with_life_claim,
         balanced,
@@ -1617,12 +1581,8 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
     );
 
     let mut non_ci_life_cost = healthy;
-    non_ci_life_cost
-        .outputs
-        .insert("LifePerSecondCost".to_string(), OutputScalar::Number(40.0));
-    non_ci_life_cost
-        .outputs
-        .insert("LifeRegenRecovery".to_string(), OutputScalar::Number(10.0));
+    common::set_output(&mut non_ci_life_cost, "LifePerSecondCost", 40.0);
+    common::set_output(&mut non_ci_life_cost, "LifeRegenRecovery", 10.0);
     let obj_non_ci_cost = evaluate_outputs_objective(
         &spec,
         balanced,

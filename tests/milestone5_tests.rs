@@ -1,6 +1,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use poe2lab::buildspec::{BuildSpec, GemSpec, SkillGroup, buildspec_to_xml};
@@ -46,6 +47,22 @@ fn clean_act6_warrior_required_only_spec() -> BuildSpec {
     spec
 }
 
+fn warrior_optimize_options(out_spec_path: Option<PathBuf>) -> OptimizeOptions {
+    OptimizeOptions {
+        seed: 20261212,
+        max_bundle_cost: 6,
+        max_candidates_per_step: Some(36),
+        max_main_points: Some(46),
+        anoint_options: AnointOptions {
+            top_n: 5,
+            verify_top_with_tier_c: true,
+            ..Default::default()
+        },
+        out_spec_path,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() {
     let paths = common::workspace_paths();
@@ -58,18 +75,7 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
     let base_spec = clean_act6_warrior_required_only_spec();
     let mut sup = common::lock_supervisor();
 
-    let opts = OptimizeOptions {
-        seed: 20261212,
-        max_bundle_cost: 6,
-        max_candidates_per_step: Some(36),
-        max_main_points: Some(46),
-        anoint_options: AnointOptions {
-            top_n: 5,
-            verify_top_with_tier_c: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let opts = warrior_optimize_options(None);
 
     let run1 = optimize_spec_with_supervisor(
         &mut sup,
@@ -205,19 +211,7 @@ fn test_optimize_reports_staged_milestone_audits() {
     let dir = tempdir().expect("tempdir");
     let plan_path = dir.path().join("plan.toml");
 
-    let opts = OptimizeOptions {
-        seed: 20261212,
-        max_bundle_cost: 6,
-        max_candidates_per_step: Some(36),
-        max_main_points: Some(46),
-        anoint_options: AnointOptions {
-            top_n: 5,
-            verify_top_with_tier_c: true,
-            ..Default::default()
-        },
-        out_spec_path: Some(plan_path.clone()),
-        ..Default::default()
-    };
+    let opts = warrior_optimize_options(Some(plan_path.clone()));
 
     let report = optimize_spec_with_supervisor(
         &mut sup,
@@ -792,16 +786,11 @@ fn derived_act_plan_disables_spirit_skills_it_cannot_pay_for() {
     ] {
         spec.skills.push(SkillGroup {
             role: role.to_string(),
-            enabled: true,
             sets: vec![1],
-            full_dps: false,
             label: Some(label.to_string()),
-            main_active_skill: 1,
             gems: vec![GemSpec {
                 id: gem_id.to_string(),
                 level: 14,
-                quality: 0,
-                enabled: true,
                 ..Default::default()
             }],
             ..Default::default()
@@ -905,18 +894,7 @@ fn test_optimize_keeps_attribute_choice_of_required_nodes() {
     spec.tree.attributes.int = vec![1207, 13397];
 
     let mut sup = common::lock_supervisor();
-    let opts = OptimizeOptions {
-        seed: 20261212,
-        max_bundle_cost: 6,
-        max_candidates_per_step: Some(36),
-        max_main_points: Some(46),
-        anoint_options: AnointOptions {
-            top_n: 5,
-            verify_top_with_tier_c: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let opts = warrior_optimize_options(None);
 
     let report = optimize_spec_with_supervisor(
         &mut sup,
@@ -1617,19 +1595,7 @@ fn test_optimize_records_pick_provenance_and_flags_later_edits() {
     let dir = tempdir().expect("tempdir");
     let plan_path = dir.path().join("plan.toml");
 
-    let opts = OptimizeOptions {
-        seed: 20261212,
-        max_bundle_cost: 6,
-        max_candidates_per_step: Some(36),
-        max_main_points: Some(46),
-        anoint_options: AnointOptions {
-            top_n: 5,
-            verify_top_with_tier_c: true,
-            ..Default::default()
-        },
-        out_spec_path: Some(plan_path.clone()),
-        ..Default::default()
-    };
+    let opts = warrior_optimize_options(Some(plan_path.clone()));
 
     let report = optimize_spec_with_supervisor(
         &mut sup,
@@ -1779,19 +1745,7 @@ fn test_optimize_out_description_states_failed_run_and_replaces_old_status() {
     let dir = tempdir().expect("tempdir");
     let plan_path = dir.path().join("plan.toml");
 
-    let opts = OptimizeOptions {
-        seed: 20261212,
-        max_bundle_cost: 6,
-        max_candidates_per_step: Some(36),
-        max_main_points: Some(46),
-        anoint_options: AnointOptions {
-            top_n: 5,
-            verify_top_with_tier_c: true,
-            ..Default::default()
-        },
-        out_spec_path: Some(plan_path.clone()),
-        ..Default::default()
-    };
+    let opts = warrior_optimize_options(Some(plan_path.clone()));
 
     let report = optimize_spec_with_supervisor(
         &mut sup,

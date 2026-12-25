@@ -7,10 +7,7 @@ use common::{
     load_fixture_spec, open_db, shared_graph, shared_guardrails, shared_keys, shared_milestones,
     shared_starter_profiles, workspace_paths,
 };
-use poe2lab::buildspec::{
-    BuildSpec, ClaimSource, ConfigValue as SpecConfigValue, GemSpec, ItemSpec, SkillGroup,
-    UptimeClaim,
-};
+use poe2lab::buildspec::{BuildSpec, GemSpec, ItemSpec, SkillGroup};
 use poe2lab::db::{IndexDb, default_db_path};
 use poe2lab::guardrails::{
     FindingSeverity, Pass3Env, generate_starter_build, run_pass3_starter_gear,
@@ -95,13 +92,7 @@ fn has_unparsed_base_implicit(db: &IndexDb, base_name: &str) -> bool {
         })
 }
 
-#[test]
-fn c9_quarterstaff_warstaff_routes_to_weapon_attack_and_picks_clean_base() {
-    let db = open_db();
-    let milestones = shared_milestones();
-    let guardrails = shared_guardrails();
-    let starter = shared_starter_profiles();
-
+fn early_maps_shadow_with_weapon(raw: &str) -> BuildSpec {
     let mut spec = load_shadow_fixture();
     spec.meta.milestone = "early-maps".to_string();
     spec.starter_gear.priorities = vec![
@@ -119,14 +110,28 @@ fn c9_quarterstaff_warstaff_routes_to_weapon_attack_and_picks_clean_base() {
         .iter_mut()
         .find(|it| it.slot.as_deref() == Some("Weapon 1"))
         .unwrap();
-    w1.raw = r#"Rarity: RARE
+    w1.raw = raw.to_string();
+    spec.tree.weapon_set_1.clear();
+    spec.tree.weapon_set_2.clear();
+    spec
+}
+
+#[test]
+fn c9_quarterstaff_warstaff_routes_to_weapon_attack_and_picks_clean_base() {
+    let db = open_db();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
+
+    let mut spec = early_maps_shadow_with_weapon(
+        r#"Rarity: RARE
 Tempest Stick
 Smooth Quarterstaff
 Implicits: 1
 50% increased Broken Stance Magnitude
 120% increased Physical Damage
-"#
-    .to_string();
+"#,
+    );
     spec.items.push(ItemSpec {
         key: "qstaff-ws2".to_string(),
         slot: Some("Weapon 1 Swap".to_string()),
@@ -138,32 +143,19 @@ Implicits: 1
 120% increased Physical Damage
 "#
         .to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: Default::default(),
+        ..Default::default()
     });
-    spec.tree.weapon_set_1.clear();
-    spec.tree.weapon_set_2.clear();
     spec.skills = vec![SkillGroup {
         role: "clear_primary".to_string(),
-        enabled: true,
         sets: vec![1, 2],
         full_dps: true,
         label: Some("Ice Strike".to_string()),
-        slot: None,
-        source: None,
-        group_count: None,
-        main_active_skill: 1,
         gems: vec![GemSpec {
             id: "Metadata/Items/Gems/SkillGemIceStrike".to_string(),
             level: 18,
-            quality: 0,
-            enabled: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let generated = generate_starter_build(
@@ -260,21 +252,15 @@ fn c9_spear_fallback_picks_highest_req_level_and_preserves_in_level_spears() {
     spec.tree.weapon_set_2.clear();
     spec.skills = vec![SkillGroup {
         role: "clear_primary".to_string(),
-        enabled: true,
         sets: vec![1],
         full_dps: true,
         label: Some("Lightning Spear".to_string()),
-        slot: None,
-        source: None,
-        group_count: None,
-        main_active_skill: 1,
         gems: vec![GemSpec {
             id: "Metadata/Items/Gems/SkillGemLightningSpear".to_string(),
             level: 18,
-            quality: 0,
-            enabled: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let w1 = spec
@@ -386,49 +372,25 @@ fn c9_sceptre_routes_to_weapon_sceptre_with_spirit_minion_aura_and_attributes() 
     let guardrails = shared_guardrails();
     let starter = shared_starter_profiles();
 
-    let mut spec = load_shadow_fixture();
-    spec.meta.milestone = "early-maps".to_string();
-    spec.starter_gear.priorities = vec![
-        "maximum life".to_string(),
-        "elemental resistances".to_string(),
-    ];
-    spec.items.retain(|it| {
-        !matches!(
-            it.slot.as_deref(),
-            Some("Weapon 2" | "Weapon 1 Swap" | "Weapon 2 Swap")
-        )
-    });
-    let w1 = spec
-        .items
-        .iter_mut()
-        .find(|it| it.slot.as_deref() == Some("Weapon 1"))
-        .unwrap();
-    w1.raw = r#"Rarity: RARE
+    let mut spec = early_maps_shadow_with_weapon(
+        r#"Rarity: RARE
 Command Baton
 Hallowed Sceptre
 Implicits: 1
 Grants Skill: Level 18 Skeletal Warrior Minion
-"#
-    .to_string();
-    spec.tree.weapon_set_1.clear();
-    spec.tree.weapon_set_2.clear();
+"#,
+    );
     spec.skills = vec![SkillGroup {
         role: "clear_primary".to_string(),
-        enabled: true,
         sets: vec![1],
         full_dps: true,
         label: Some("Skeletal Sniper".to_string()),
-        slot: None,
-        source: None,
-        group_count: None,
-        main_active_skill: 1,
         gems: vec![GemSpec {
             id: "Metadata/Items/Gems/SkillGemSkeletalSniper".to_string(),
             level: 18,
-            quality: 0,
-            enabled: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let generated = generate_starter_build(
@@ -827,11 +789,7 @@ Defend with 200% of Armour during effect
         raw: "Rarity: NORMAL\nThawing Charm\nImplicits: 1\nUsed when you become Frozen\n"
             .to_string(),
         active: true,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: Default::default(),
+        ..Default::default()
     });
 
     let f1 = spec
@@ -850,69 +808,23 @@ Excess Life Recovery added as Guard for 10 seconds
     .to_string();
 
     spec.uptime_claims = vec![
-        UptimeClaim {
-            var: "conditionEnemyShocked".to_string(),
-            value: SpecConfigValue::Bool(true),
-            source: ClaimSource {
-                kind: "item".to_string(),
-                id: "ring-1".to_string(),
-            },
-            uptime: 0.9,
-        },
-        UptimeClaim {
-            var: "conditionLeeching".to_string(),
-            value: SpecConfigValue::Bool(true),
-            source: ClaimSource {
-                kind: "jewel".to_string(),
-                id: "jewel-sapphire-1".to_string(),
-            },
-            uptime: 0.9,
-        },
-        UptimeClaim {
-            var: "conditionEnemyIgnited".to_string(),
-            value: SpecConfigValue::Bool(true),
-            source: ClaimSource {
-                kind: "charm".to_string(),
-                id: "Beira's Anguish".to_string(),
-            },
-            uptime: 0.9,
-        },
-        UptimeClaim {
-            var: "conditionEnemyFrozen".to_string(),
-            value: SpecConfigValue::Bool(true),
-            source: ClaimSource {
-                kind: "charm".to_string(),
-                id: "charm-3".to_string(),
-            },
-            uptime: 0.9,
-        },
-        UptimeClaim {
-            var: "conditionUsingFlask".to_string(),
-            value: SpecConfigValue::Bool(true),
-            source: ClaimSource {
-                kind: "flask".to_string(),
-                id: "Olroth's Resolve".to_string(),
-            },
-            uptime: 0.9,
-        },
-        UptimeClaim {
-            var: "conditionEnemyChilled".to_string(),
-            value: SpecConfigValue::Bool(true),
-            source: ClaimSource {
-                kind: "gem".to_string(),
-                id: "Metadata/Items/Gems/SkillGemIceNova".to_string(),
-            },
-            uptime: 0.9,
-        },
-        UptimeClaim {
-            var: "conditionEnemyExitedPresenceRecently".to_string(),
-            value: SpecConfigValue::Bool(true),
-            source: ClaimSource {
-                kind: "unique".to_string(),
-                id: "Atziri's Disdain".to_string(),
-            },
-            uptime: 1.0,
-        },
+        common::uptime_claim("conditionEnemyShocked", "item", "ring-1", 0.9),
+        common::uptime_claim("conditionLeeching", "jewel", "jewel-sapphire-1", 0.9),
+        common::uptime_claim("conditionEnemyIgnited", "charm", "Beira's Anguish", 0.9),
+        common::uptime_claim("conditionEnemyFrozen", "charm", "charm-3", 0.9),
+        common::uptime_claim("conditionUsingFlask", "flask", "Olroth's Resolve", 0.9),
+        common::uptime_claim(
+            "conditionEnemyChilled",
+            "gem",
+            "Metadata/Items/Gems/SkillGemIceNova",
+            0.9,
+        ),
+        common::uptime_claim(
+            "conditionEnemyExitedPresenceRecently",
+            "unique",
+            "Atziri's Disdain",
+            1.0,
+        ),
     ];
     for claim in &spec.uptime_claims {
         spec.config.insert(claim.var.clone(), claim.value.clone());

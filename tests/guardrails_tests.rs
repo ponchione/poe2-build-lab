@@ -8,9 +8,8 @@ use common::{
     shared_graph, shared_guardrails, shared_keys, shared_milestones, workspace_paths,
 };
 use poe2lab::buildspec::{
-    AilmentAnswer, BuildSpec, CharacterSpec, ClaimSource, ConfigValue as SpecConfigValue, GemSpec,
-    ItemSpec, MetaSpec, ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec, UptimeClaim,
-    buildspec_to_xml,
+    AilmentAnswer, BuildSpec, CharacterSpec, ConfigValue as SpecConfigValue, GemSpec, ItemSpec,
+    MetaSpec, ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec, buildspec_to_xml,
 };
 use poe2lab::eval::InputFormat;
 use poe2lab::guardrails::{
@@ -571,15 +570,12 @@ fn planted_cheat_unclaimed_config_toggle_and_burst_separation() {
     );
 
     let mut bogus_claim = base.clone();
-    bogus_claim.uptime_claims.push(UptimeClaim {
-        var: "conditionEnemyShocked".to_string(),
-        value: SpecConfigValue::Bool(true),
-        source: ClaimSource {
-            kind: "gem".to_string(),
-            id: "Metadata/Items/Gems/SkillGemSpark".to_string(),
-        },
-        uptime: 0.9,
-    });
+    bogus_claim.uptime_claims.push(common::uptime_claim(
+        "conditionEnemyShocked",
+        "gem",
+        "Metadata/Items/Gems/SkillGemSpark",
+        0.9,
+    ));
     let r = run_audit_in_test(&bogus_claim, &fast_opts);
     assert!(!r.passed);
     assert!(!r.pass2_config.as_ref().unwrap().passed);
@@ -590,15 +586,12 @@ fn planted_cheat_unclaimed_config_toggle_and_burst_separation() {
     );
 
     let mut burst_claim = base.clone();
-    burst_claim.uptime_claims.push(UptimeClaim {
-        var: "conditionEnemyShocked".to_string(),
-        value: SpecConfigValue::Bool(true),
-        source: ClaimSource {
-            kind: "gem".to_string(),
-            id: "Metadata/Items/Gem/SkillGemPlayerDefault1HMace".to_string(),
-        },
-        uptime: 0.25,
-    });
+    burst_claim.uptime_claims.push(common::uptime_claim(
+        "conditionEnemyShocked",
+        "gem",
+        "Metadata/Items/Gem/SkillGemPlayerDefault1HMace",
+        0.25,
+    ));
     let r = run_audit_in_test(&burst_claim, &fast_opts);
     assert!(
         r.passed,
@@ -644,21 +637,13 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
     {
         neg_spirit.skills.push(SkillGroup {
             role: "persistent".to_string(),
-            enabled: true,
             sets: vec![1],
-            full_dps: false,
             label: Some(format!("Spirit Reserve {idx}")),
-            slot: None,
-            source: None,
-            group_count: None,
-            main_active_skill: 1,
             gems: vec![GemSpec {
                 id: (*gem_id).to_string(),
-                level: 1,
-                quality: 0,
-                enabled: true,
                 ..Default::default()
             }],
+            ..Default::default()
         });
     }
     let r = run_audit_in_test(&neg_spirit, &fast_opts);
@@ -673,21 +658,14 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
     let mut unmet_attr = base.clone();
     unmet_attr.skills.push(SkillGroup {
         role: "boss".to_string(),
-        enabled: true,
         sets: vec![1],
-        full_dps: false,
         label: Some("High-Int Fireball".to_string()),
-        slot: None,
-        source: None,
-        group_count: None,
-        main_active_skill: 1,
         gems: vec![GemSpec {
             id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
             level: 20,
-            quality: 0,
-            enabled: true,
             ..Default::default()
         }],
+        ..Default::default()
     });
     let r = run_audit_in_test(&unmet_attr, &fast_opts);
     assert!(!r.passed);
@@ -705,12 +683,7 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
         raw:
             "Rarity: RARE\nSwap Stick\nBrigand Mace\nImplicits: 0\n50% increased Physical Damage\n"
                 .to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: Default::default(),
+        ..Default::default()
     });
     let r = run_audit_in_test(&bad_swap, &fast_opts);
     assert!(!r.passed);
@@ -1142,24 +1115,18 @@ Lasts 4 Seconds",
             enabled: true,
             text: "50% more Damage".to_string(),
         });
-        spec.uptime_claims.push(UptimeClaim {
-            var: "conditionUsingFlask".to_string(),
-            value: ConfigValue::Bool(true),
-            uptime: 1.0,
-            source: ClaimSource {
-                kind: "item".to_string(),
-                id: "life_flask".to_string(),
-            },
-        });
-        spec.uptime_claims.push(UptimeClaim {
-            var: "conditionUsingFlask".to_string(),
-            value: ConfigValue::Bool(true),
-            uptime: 0.5,
-            source: ClaimSource {
-                kind: "item".to_string(),
-                id: "mana_flask".to_string(),
-            },
-        });
+        spec.uptime_claims.push(crate::common::uptime_claim(
+            "conditionUsingFlask",
+            "item",
+            "life_flask",
+            1.0,
+        ));
+        spec.uptime_claims.push(crate::common::uptime_claim(
+            "conditionUsingFlask",
+            "item",
+            "mana_flask",
+            0.5,
+        ));
 
         let report = run_audit_in_test(&spec, &fast_opts());
         assert!(!report.passed);
@@ -1258,25 +1225,11 @@ Amethyst Ring
         );
 
         let mut naked_ci_eval = eval_out.clone();
-        naked_ci_eval
-            .outputs
-            .insert("Life".to_string(), poe2lab::pob::OutputScalar::Number(1.0));
-        naked_ci_eval.outputs.insert(
-            "ChaosMaximumHitTaken".to_string(),
-            poe2lab::pob::OutputScalar::Number(f64::INFINITY),
-        );
-        naked_ci_eval.outputs.insert(
-            "EnergyShield".to_string(),
-            poe2lab::pob::OutputScalar::Number(200.0),
-        );
-        naked_ci_eval.outputs.insert(
-            "StunAvoidChance".to_string(),
-            poe2lab::pob::OutputScalar::Number(0.0),
-        );
-        naked_ci_eval.outputs.insert(
-            "StunThreshold".to_string(),
-            poe2lab::pob::OutputScalar::Number(100.0),
-        );
+        crate::common::set_output(&mut naked_ci_eval, "Life", 1.0);
+        crate::common::set_output(&mut naked_ci_eval, "ChaosMaximumHitTaken", f64::INFINITY);
+        crate::common::set_output(&mut naked_ci_eval, "EnergyShield", 200.0);
+        crate::common::set_output(&mut naked_ci_eval, "StunAvoidChance", 0.0);
+        crate::common::set_output(&mut naked_ci_eval, "StunThreshold", 100.0);
         let mut ci_floors = endgame_floors.clone();
         ci_floors.required_ailments = vec!["stun".to_string(), "freeze".to_string()];
         let p4_ci =
@@ -1294,34 +1247,13 @@ Amethyst Ring
         }
 
         let mut m12_eval = eval_out;
-        m12_eval.outputs.insert(
-            "LifeRegenRecovery".to_string(),
-            poe2lab::pob::OutputScalar::Number(-120.0),
-        );
-        m12_eval.outputs.insert(
-            "EnergyShieldRegenRecovery".to_string(),
-            poe2lab::pob::OutputScalar::Number(400.0),
-        );
-        m12_eval.outputs.insert(
-            "LifeLeechRateTotal".to_string(),
-            poe2lab::pob::OutputScalar::Number(0.0),
-        );
-        m12_eval.outputs.insert(
-            "EnergyShieldLeechRateTotal".to_string(),
-            poe2lab::pob::OutputScalar::Number(0.0),
-        );
-        m12_eval.outputs.insert(
-            "EnergyShield".to_string(),
-            poe2lab::pob::OutputScalar::Number(1500.0),
-        );
-        m12_eval.outputs.insert(
-            "EnergyShieldRecharge".to_string(),
-            poe2lab::pob::OutputScalar::Number(900.0),
-        );
-        m12_eval.outputs.insert(
-            "LifeFlaskRecovery".to_string(),
-            poe2lab::pob::OutputScalar::Number(0.0),
-        );
+        crate::common::set_output(&mut m12_eval, "LifeRegenRecovery", -120.0);
+        crate::common::set_output(&mut m12_eval, "EnergyShieldRegenRecovery", 400.0);
+        crate::common::set_output(&mut m12_eval, "LifeLeechRateTotal", 0.0);
+        crate::common::set_output(&mut m12_eval, "EnergyShieldLeechRateTotal", 0.0);
+        crate::common::set_output(&mut m12_eval, "EnergyShield", 1500.0);
+        crate::common::set_output(&mut m12_eval, "EnergyShieldRecharge", 900.0);
+        crate::common::set_output(&mut m12_eval, "LifeFlaskRecovery", 0.0);
         let p4_regen =
             run_pass4_survivability(&spec, &endgame_floors, keys, &m12_eval, graph, &db).unwrap();
         assert!(
@@ -1333,14 +1265,8 @@ Amethyst Ring
             p4_regen.findings
         );
 
-        m12_eval.outputs.insert(
-            "LifeRegenRecovery".to_string(),
-            poe2lab::pob::OutputScalar::Number(0.0),
-        );
-        m12_eval.outputs.insert(
-            "EnergyShieldRegenRecovery".to_string(),
-            poe2lab::pob::OutputScalar::Number(0.0),
-        );
+        crate::common::set_output(&mut m12_eval, "LifeRegenRecovery", 0.0);
+        crate::common::set_output(&mut m12_eval, "EnergyShieldRegenRecovery", 0.0);
         let p4_recharge =
             run_pass4_survivability(&spec, &endgame_floors, keys, &m12_eval, graph, &db).unwrap();
         assert!(
@@ -1379,15 +1305,9 @@ Amethyst Ring
             sup.load_xml(&xml).unwrap();
             sup.eval(Some(1), Some(1)).unwrap()
         };
-        ws1_eval
-            .outputs
-            .insert("ManaPerSecondCost".to_string(), OutputScalar::Number(80.0));
-        ws1_eval
-            .outputs
-            .insert("ManaRegenRecovery".to_string(), OutputScalar::Number(10.0));
-        ws1_eval
-            .outputs
-            .insert("ManaLeechRateTotal".to_string(), OutputScalar::Number(0.0));
+        crate::common::set_output(&mut ws1_eval, "ManaPerSecondCost", 80.0);
+        crate::common::set_output(&mut ws1_eval, "ManaRegenRecovery", 10.0);
+        crate::common::set_output(&mut ws1_eval, "ManaLeechRateTotal", 0.0);
         let mut ws_evals = BTreeMap::new();
         ws_evals.insert(1u8, ws1_eval);
         let p5 = run_pass5_resources(&fake_mana_spec, balanced, keys, &ws_evals).unwrap();
@@ -1454,15 +1374,12 @@ Amethyst Ring
         );
 
         let mut on_kill_spec = base_spec(ultimate_flask);
-        on_kill_spec.uptime_claims.push(UptimeClaim {
-            var: "conditionKilledRecently".to_string(),
-            value: ConfigValue::Bool(true),
-            uptime: 0.9,
-            source: ClaimSource {
-                kind: "item".to_string(),
-                id: "mace-1".to_string(),
-            },
-        });
+        on_kill_spec.uptime_claims.push(crate::common::uptime_claim(
+            "conditionKilledRecently",
+            "item",
+            "mace-1",
+            0.9,
+        ));
         let on_kill_p5 = run_audit_in_test(&on_kill_spec, &fast_opts())
             .pass5_resources
             .expect("pass5 report");
@@ -1714,15 +1631,12 @@ Withered Wand
         let balanced = guardrails.get("balanced").unwrap();
 
         let mut spec = clean_act6_warrior_baseline();
-        spec.uptime_claims.push(UptimeClaim {
-            var: "conditionFullLife".to_string(),
-            value: ConfigValue::Bool(true),
-            uptime: 1.0,
-            source: ClaimSource {
-                kind: "flask".to_string(),
-                id: "flask:flask-life".to_string(),
-            },
-        });
+        spec.uptime_claims.push(crate::common::uptime_claim(
+            "conditionFullLife",
+            "flask",
+            "flask:flask-life",
+            1.0,
+        ));
         let ctx = milestones.get("act6").unwrap().to_milestone_context();
         let xml = buildspec_to_xml(&spec, &ctx).unwrap();
         let base_eval = {
@@ -1732,25 +1646,12 @@ Withered Wand
         };
 
         let mut ci_eval = base_eval.clone();
-        ci_eval
-            .outputs
-            .insert("Life".to_string(), OutputScalar::Number(1.0));
-        ci_eval.outputs.insert(
-            "ChaosMaximumHitTaken".to_string(),
-            OutputScalar::Number(f64::INFINITY),
-        );
-        ci_eval
-            .outputs
-            .insert("EnergyShield".to_string(), OutputScalar::Number(8000.0));
-        ci_eval
-            .outputs
-            .insert("LifePerSecondCost".to_string(), OutputScalar::Number(12.0));
-        ci_eval
-            .outputs
-            .insert("LifeRegenRecovery".to_string(), OutputScalar::Number(100.0));
-        ci_eval
-            .outputs
-            .insert("LifeLeechRateTotal".to_string(), OutputScalar::Number(50.0));
+        crate::common::set_output(&mut ci_eval, "Life", 1.0);
+        crate::common::set_output(&mut ci_eval, "ChaosMaximumHitTaken", f64::INFINITY);
+        crate::common::set_output(&mut ci_eval, "EnergyShield", 8000.0);
+        crate::common::set_output(&mut ci_eval, "LifePerSecondCost", 12.0);
+        crate::common::set_output(&mut ci_eval, "LifeRegenRecovery", 100.0);
+        crate::common::set_output(&mut ci_eval, "LifeLeechRateTotal", 50.0);
 
         let mut ws_evals = BTreeMap::new();
         ws_evals.insert(1u8, ci_eval.clone());
@@ -1780,9 +1681,7 @@ Withered Wand
             p5_uncond.findings
         );
 
-        ci_eval
-            .outputs
-            .insert("LifePerSecondCost".to_string(), OutputScalar::Number(0.0));
+        crate::common::set_output(&mut ci_eval, "LifePerSecondCost", 0.0);
         ws_evals.insert(1u8, ci_eval);
         let p5_ok = run_pass5_resources(&spec, balanced, keys, &ws_evals).unwrap();
         assert!(
@@ -1813,78 +1712,29 @@ Withered Wand
             }
         }
         valid_spec.uptime_claims = vec![
-            UptimeClaim {
-                var: "conditionEnemyShocked".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "passive".to_string(),
-                    id: "passive:7721".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "conditionEnemyChilled".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "passive".to_string(),
-                    id: "32416".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "conditionEnemyIgnited".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "notable".to_string(),
-                    id: "Notable:Relentless".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "conditionMoving".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "gem".to_string(),
-                    id: "gem:Metadata/Items/Gem/SkillGemPlayerDefault1HMace".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "conditionFullMana".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "support".to_string(),
-                    id: "support:Heavy Swing".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "conditionLowMana".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "item".to_string(),
-                    id: "item:mace-1".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "conditionHaveEnergyShield".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "charm".to_string(),
-                    id: "charm:charm-freeze".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "conditionFullLife".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "flask".to_string(),
-                    id: "flask:flask-life".to_string(),
-                },
-            },
+            crate::common::uptime_claim("conditionEnemyShocked", "passive", "passive:7721", 0.9),
+            crate::common::uptime_claim("conditionEnemyChilled", "passive", "32416", 0.9),
+            crate::common::uptime_claim(
+                "conditionEnemyIgnited",
+                "notable",
+                "Notable:Relentless",
+                0.9,
+            ),
+            crate::common::uptime_claim(
+                "conditionMoving",
+                "gem",
+                "gem:Metadata/Items/Gem/SkillGemPlayerDefault1HMace",
+                0.9,
+            ),
+            crate::common::uptime_claim("conditionFullMana", "support", "support:Heavy Swing", 0.9),
+            crate::common::uptime_claim("conditionLowMana", "item", "item:mace-1", 0.9),
+            crate::common::uptime_claim(
+                "conditionHaveEnergyShield",
+                "charm",
+                "charm:charm-freeze",
+                0.9,
+            ),
+            crate::common::uptime_claim("conditionFullLife", "flask", "flask:flask-life", 0.9),
         ];
 
         let loaded = {
@@ -1919,60 +1769,17 @@ Withered Wand
 
         let mut bad_spec = clean_act6_warrior_baseline();
         bad_spec.uptime_claims = vec![
-            UptimeClaim {
-                var: "badUnallocated".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "passive".to_string(),
-                    id: "passive:56349".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "badDoublePrefix".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "passive".to_string(),
-                    id: "passive:passive:7721".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "badCrossKind".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "passive".to_string(),
-                    id: "gem:7721".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "badEmptyRest".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "passive".to_string(),
-                    id: "passive:".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "badMissingGem".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "gem".to_string(),
-                    id: "gem:Metadata/Items/Gems/SkillGemSpark".to_string(),
-                },
-            },
-            UptimeClaim {
-                var: "badMissingItem".to_string(),
-                value: ConfigValue::Bool(true),
-                uptime: 0.9,
-                source: ClaimSource {
-                    kind: "unique".to_string(),
-                    id: "unique:Headhunter".to_string(),
-                },
-            },
+            crate::common::uptime_claim("badUnallocated", "passive", "passive:56349", 0.9),
+            crate::common::uptime_claim("badDoublePrefix", "passive", "passive:passive:7721", 0.9),
+            crate::common::uptime_claim("badCrossKind", "passive", "gem:7721", 0.9),
+            crate::common::uptime_claim("badEmptyRest", "passive", "passive:", 0.9),
+            crate::common::uptime_claim(
+                "badMissingGem",
+                "gem",
+                "gem:Metadata/Items/Gems/SkillGemSpark",
+                0.9,
+            ),
+            crate::common::uptime_claim("badMissingItem", "unique", "unique:Headhunter", 0.9),
         ];
         let p2_bad =
             run_pass2_config(&bad_spec, act6, balanced, &loaded.applied_state, graph, &db).unwrap();
@@ -2301,9 +2108,6 @@ fn guardrails_derive_milestone_variant_with_db_export_index_caps_tree_and_gems()
     ] {
         base.skills[0].gems.push(GemSpec {
             id: sup_id.to_string(),
-            level: 1,
-            quality: 0,
-            enabled: true,
             ..Default::default()
         });
     }
@@ -2584,34 +2388,13 @@ fn audit_ci_ignores_incidental_life_recovery_and_eternal_youth_counts_life_recha
     .expect("load shadow");
     ey_spec.tree.nodes.push(ey_id);
     let mut eval_ey = eval_ci.clone();
-    eval_ey.outputs.insert(
-        "Life".to_string(),
-        poe2lab::pob::OutputScalar::Number(4000.0),
-    );
-    eval_ey.outputs.insert(
-        "EnergyShield".to_string(),
-        poe2lab::pob::OutputScalar::Number(500.0),
-    );
-    eval_ey.outputs.insert(
-        "ChaosMaximumHitTaken".to_string(),
-        poe2lab::pob::OutputScalar::Number(12000.0),
-    );
-    eval_ey.outputs.insert(
-        "LifeOnHitRate".to_string(),
-        poe2lab::pob::OutputScalar::Number(0.0),
-    );
-    eval_ey.outputs.insert(
-        "LifeRecoupRecoveryAvg".to_string(),
-        poe2lab::pob::OutputScalar::Number(0.0),
-    );
-    eval_ey.outputs.insert(
-        "EnergyShieldRecharge".to_string(),
-        poe2lab::pob::OutputScalar::Number(0.0),
-    );
-    eval_ey.outputs.insert(
-        "LifeRecharge".to_string(),
-        poe2lab::pob::OutputScalar::Number(1500.0),
-    );
+    common::set_output(&mut eval_ey, "Life", 4000.0);
+    common::set_output(&mut eval_ey, "EnergyShield", 500.0);
+    common::set_output(&mut eval_ey, "ChaosMaximumHitTaken", 12000.0);
+    common::set_output(&mut eval_ey, "LifeOnHitRate", 0.0);
+    common::set_output(&mut eval_ey, "LifeRecoupRecoveryAvg", 0.0);
+    common::set_output(&mut eval_ey, "EnergyShieldRecharge", 0.0);
+    common::set_output(&mut eval_ey, "LifeRecharge", 1500.0);
     let p4_ey =
         run_pass4_survivability(&ey_spec, floors, keys, &eval_ey, graph, &db).expect("p4 ey");
     assert!(
@@ -2700,18 +2483,9 @@ fn pass4_charm_limit_enforces_no_belt_single_slot_belt_additives_and_oasis() {
     floors.required_ailments = vec!["freeze".to_string()];
 
     let mut base_eval = minimal_ci_eval();
-    base_eval.outputs.insert(
-        "FreezeAvoidChance".to_string(),
-        poe2lab::pob::OutputScalar::Number(0.0),
-    );
-    base_eval.outputs.insert(
-        "EnergyShield".to_string(),
-        poe2lab::pob::OutputScalar::Number(6000.0),
-    );
-    base_eval.outputs.insert(
-        "EnergyShieldRegenRecovery".to_string(),
-        poe2lab::pob::OutputScalar::Number(1200.0),
-    );
+    common::set_output(&mut base_eval, "FreezeAvoidChance", 0.0);
+    common::set_output(&mut base_eval, "EnergyShield", 6000.0);
+    common::set_output(&mut base_eval, "EnergyShieldRegenRecovery", 1200.0);
 
     let mut no_belt = clean_act6_warrior_baseline();
     no_belt
@@ -2733,12 +2507,7 @@ fn pass4_charm_limit_enforces_no_belt_single_slot_belt_additives_and_oasis() {
         key: "belt".to_string(),
         slot: Some("Belt".to_string()),
         raw: "Rarity: RARE\nThin Sash\nStalking Belt\nCharm Slots: 1\n".to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: Default::default(),
+        ..Default::default()
     });
     one_slot
         .items
@@ -2755,12 +2524,8 @@ fn pass4_charm_limit_enforces_no_belt_single_slot_belt_additives_and_oasis() {
         key: "elevore".to_string(),
         slot: Some("Helmet".to_string()),
         raw: "Rarity: UNIQUE\nElevore\nHunter Hood\nVariant: Pre 0.1.1\nVariant: Pre 0.5.0\nVariant: Current\nSelected Variant: 2\n{variant:2}+1 Charm Slot\n".to_string(),
-        active: false,
-        note: None,
         variant: Some(2),
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: Default::default(),
+        ..Default::default()
     });
     let p4_with_helm =
         run_pass4_survivability(&with_helm, &floors, keys, &base_eval, graph, &db).unwrap();
@@ -2769,19 +2534,13 @@ fn pass4_charm_limit_enforces_no_belt_single_slot_belt_additives_and_oasis() {
     let mut oasis_spec = with_helm.clone();
     oasis_spec.tree.nodes.push(25100);
     let mut eval_with_limit = base_eval.clone();
-    eval_with_limit.outputs.insert(
-        "CharmLimit".to_string(),
-        poe2lab::pob::OutputScalar::Number(2.0),
-    );
+    common::set_output(&mut eval_with_limit, "CharmLimit", 2.0);
     let p4_oasis =
         run_pass4_survivability(&oasis_spec, &floors, keys, &eval_with_limit, graph, &db).unwrap();
     assert!(!p4_oasis.ailment_answers[0].answered);
 
     let mut eval_limit_one = base_eval;
-    eval_limit_one.outputs.insert(
-        "CharmLimit".to_string(),
-        poe2lab::pob::OutputScalar::Number(1.0),
-    );
+    common::set_output(&mut eval_limit_one, "CharmLimit", 1.0);
     let p4_engine_one =
         run_pass4_survivability(&with_helm, &floors, keys, &eval_limit_one, graph, &db).unwrap();
     assert!(!p4_engine_one.ailment_answers[0].answered);
@@ -2817,14 +2576,8 @@ fn pass4_ci_ignores_positive_life_regen_and_leech_while_retaining_degen() {
     );
 
     let mut eval_leech = eval_regen.clone();
-    eval_leech.outputs.insert(
-        "LifeRegenRecovery".to_string(),
-        poe2lab::pob::OutputScalar::Number(0.0),
-    );
-    eval_leech.outputs.insert(
-        "LifeLeechRateTotal".to_string(),
-        poe2lab::pob::OutputScalar::Number(250.0),
-    );
+    common::set_output(&mut eval_leech, "LifeRegenRecovery", 0.0);
+    common::set_output(&mut eval_leech, "LifeLeechRateTotal", 250.0);
     let p4_leech = run_pass4_survivability(&spec, floors, keys, &eval_leech, graph, &db).unwrap();
     assert_eq!(p4_leech.recovery.total_recovery_per_sec, 0.0);
     assert!(
@@ -2835,14 +2588,8 @@ fn pass4_ci_ignores_positive_life_regen_and_leech_while_retaining_degen() {
     );
 
     let mut eval_degen = eval_regen;
-    eval_degen.outputs.insert(
-        "LifeRegenRecovery".to_string(),
-        poe2lab::pob::OutputScalar::Number(-50.0),
-    );
-    eval_degen.outputs.insert(
-        "EnergyShieldRegenRecovery".to_string(),
-        poe2lab::pob::OutputScalar::Number(200.0),
-    );
+    common::set_output(&mut eval_degen, "LifeRegenRecovery", -50.0);
+    common::set_output(&mut eval_degen, "EnergyShieldRegenRecovery", 200.0);
     let p4_degen = run_pass4_survivability(&spec, floors, keys, &eval_degen, graph, &db).unwrap();
     assert!(
         p4_degen
@@ -2908,30 +2655,18 @@ fn granted_skill_groups_enforce_milestone_support_and_level_caps() {
         key: "granted-wand".to_string(),
         slot: Some("Weapon 1 Swap".to_string()),
         raw: "Rarity: RARE\nChaos Wand\nWithered Wand\nImplicits: 1\nGrants Skill: Level 18 Chaos Bolt\n".to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: Default::default(),
+        ..Default::default()
     });
     let wand_id = spec.items.len();
     spec.skills.push(SkillGroup {
         role: "utility".to_string(),
-        enabled: true,
         sets: vec![2],
-        full_dps: false,
-        label: None,
         slot: Some("Weapon 1 Swap".to_string()),
         source: Some(format!("Item:{wand_id}:Chaos Wand, Withered Wand")),
-        group_count: None,
-        main_active_skill: 1,
         gems: vec![
             GemSpec {
-                id: String::new(),
                 skill_id: Some("WeaponGrantedChaosboltPlayer".to_string()),
                 level: 18,
-                enabled: true,
                 ..Default::default()
             },
             common::make_gem("Metadata/Items/Gem/SkillGemFireball", 18),
@@ -2940,6 +2675,7 @@ fn granted_skill_groups_enforce_milestone_support_and_level_caps() {
             common::make_gem("Metadata/Items/Gems/SupportGemConcentratedEffect", 1),
             common::make_gem("Metadata/Items/Gems/SupportGemMagnifiedEffect", 1),
         ],
+        ..Default::default()
     });
     let report = run_audit_in_test(
         &spec,
@@ -2972,34 +2708,13 @@ fn pass4_mom_recognizes_shared_mind_over_matter_and_cloak_of_defiance() {
     spec.answers.clear();
 
     let mut eval = minimal_ci_eval();
-    eval.outputs.insert(
-        "Life".to_string(),
-        poe2lab::pob::OutputScalar::Number(2000.0),
-    );
-    eval.outputs.insert(
-        "EnergyShield".to_string(),
-        poe2lab::pob::OutputScalar::Number(0.0),
-    );
-    eval.outputs.insert(
-        "ChaosMaximumHitTaken".to_string(),
-        poe2lab::pob::OutputScalar::Number(12000.0),
-    );
-    eval.outputs.insert(
-        "LifeRegenRecovery".to_string(),
-        poe2lab::pob::OutputScalar::Number(100.0),
-    );
-    eval.outputs.insert(
-        "Mana".to_string(),
-        poe2lab::pob::OutputScalar::Number(1000.0),
-    );
-    eval.outputs.insert(
-        "ManaRegenRecovery".to_string(),
-        poe2lab::pob::OutputScalar::Number(400.0),
-    );
-    eval.outputs.insert(
-        "sharedMindOverMatter".to_string(),
-        poe2lab::pob::OutputScalar::Number(50.0),
-    );
+    common::set_output(&mut eval, "Life", 2000.0);
+    common::set_output(&mut eval, "EnergyShield", 0.0);
+    common::set_output(&mut eval, "ChaosMaximumHitTaken", 12000.0);
+    common::set_output(&mut eval, "LifeRegenRecovery", 100.0);
+    common::set_output(&mut eval, "Mana", 1000.0);
+    common::set_output(&mut eval, "ManaRegenRecovery", 400.0);
+    common::set_output(&mut eval, "sharedMindOverMatter", 50.0);
     let p4 = run_pass4_survivability(&spec, floors, keys, &eval, graph, &db).unwrap();
     assert_eq!(p4.recovery.primary_pool, 3000.0);
     assert_eq!(p4.recovery.total_recovery_per_sec, 500.0);

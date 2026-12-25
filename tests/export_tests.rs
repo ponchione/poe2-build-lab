@@ -2244,26 +2244,21 @@ fn f11_l4_meta_gem_sibling_warning_main_active_skill_and_note_markup_preservatio
         ),
         SkillGroup {
             role: "clear_primary".to_string(),
-            enabled: true,
             sets: vec![1],
             full_dps: true,
             label: Some("Unknown Skip Preserves Index".to_string()),
-            slot: None,
-            source: None,
-            group_count: None,
             main_active_skill: 2,
             gems: vec![
                 common::make_gem("Metadata/Items/Gems/SkillGemCompletelyBogusActive", 20),
                 GemSpec {
                     id: "Metadata/Items/Gems/SkillGemArc".to_string(),
                     level: 20,
-                    quality: 0,
-                    enabled: true,
                     note: Some("Swap for <red>{Boss} <i>{phase} {stray}".to_string()),
                     ..Default::default()
                 },
                 common::make_gem("Metadata/Items/Gem/SkillGemFireball", 20),
             ],
+            ..Default::default()
         },
         common::make_group(
             "boss",
@@ -2351,12 +2346,8 @@ fn audit_export_strips_disabled_mods_and_preserves_prefix_suffix_lines() {
         key: "export-mod-clean-ring".to_string(),
         slot: Some("Ring 1".to_string()),
         active: true,
-        build_enabler: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        mod_ranges: Default::default(),
         raw: "Rarity: RARE\nVortex Loop\nRuby Ring\nImplicits: 1\n{enchant}+20% to Fire Resistance\n{prefix}+60 to maximum Life\n{disabled}+9999 to maximum Life\n{suffix}+30% to Cold Resistance\n".to_string(),
+        ..Default::default()
     };
     let text = poe2lab::export::format_item_additional_text(&item, &[]);
     assert!(text.contains("+60 to maximum Life"), "text={text}");
@@ -2373,12 +2364,8 @@ fn parse_item_text_decrements_remaining_implicits_for_disabled_implicit_lines() 
         key: "disabled-implicit-ring".to_string(),
         slot: Some("Ring 1".to_string()),
         active: true,
-        build_enabler: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        mod_ranges: Default::default(),
         raw: raw.to_string(),
+        ..Default::default()
     };
 
     let two_imp = make_ring(

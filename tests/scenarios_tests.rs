@@ -11,10 +11,9 @@ use common::{
     shared_starter_profiles, workspace_paths,
 };
 use poe2lab::buildspec::{
-    AttributeOverrides, BuildSpec, CharacterSpec, ClaimSource, ConfigValue, CustomModifierBlock,
-    GemSpec, ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec, SkillGroup, StarterGearSpec,
-    TreeSpec, UptimeClaim, buildspec_to_xml, decode_share_code, encode_share_code,
-    xml_to_buildspec,
+    AttributeOverrides, BuildSpec, CharacterSpec, ConfigValue, CustomModifierBlock, GemSpec,
+    ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec,
+    buildspec_to_xml, decode_share_code, encode_share_code, xml_to_buildspec,
 };
 use poe2lab::copilot::{
     ClipboardPayload, DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogOptions,
@@ -34,7 +33,7 @@ use poe2lab::optimizer::{
     SupportRankOptions, apply_anoint_line_to_item_raw, compatible_supports_for_group, greedy_fill,
     propose_anoints, rank_supports,
 };
-use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, EvalOutput, OutputScalar, PobSupervisor};
+use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, EvalOutput, PobSupervisor};
 use poe2lab::regress::{parse_embedded_player_stats, verify_player_stat_parity};
 use poe2lab::tree::{
     EngineTreeGrants, PassiveGraph, SteinerOptions, WeaponSetSplitOptions, WeaponSetSplitResources,
@@ -129,7 +128,6 @@ fn build_witch_ci_spec(graph: &PassiveGraph, include_node_1433: bool) -> BuildSp
                 id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
                 level: 20,
                 quality: 20,
-                enabled: true,
                 ..Default::default()
             },
             make_gem("Metadata/Items/Gems/SupportGemControlledDestruction", 1),
@@ -308,34 +306,27 @@ fn build_item_granted_skill_spec(graph: &PassiveGraph) -> BuildSpec {
             attributes: AttributeOverrides {
                 str: vec![55342],
                 dex: vec![44343],
-                int: Vec::new(),
-                other: Default::default(),
+                ..Default::default()
             },
             required: vec![42857],
             ..Default::default()
         },
         skills: vec![SkillGroup {
             role: "clear_primary".to_string(),
-            enabled: true,
             sets: vec![1],
             full_dps: true,
-            label: None,
             slot: Some("Weapon 1".to_string()),
             source: Some("Item:1:Chaos Wand, Withered Wand".to_string()),
-            group_count: None,
-            main_active_skill: 1,
             gems: vec![
                 GemSpec {
-                    id: String::new(),
                     skill_id: Some("WeaponGrantedChaosboltPlayer".to_string()),
                     level: 10,
-                    quality: 0,
-                    enabled: true,
                     ..Default::default()
                 },
                 make_gem("Metadata/Items/Gems/SupportGemArcaneTempo", 1),
                 make_gem("Metadata/Items/Gems/SupportGemControlledDestruction", 1),
             ],
+            ..Default::default()
         }],
         items: vec![
             make_item(
@@ -1380,11 +1371,8 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
     );
 
     let spellslinger_gem = GemSpec {
-        id: String::new(),
         skill_id: Some("MetaSpellslingerPlayer".to_string()),
         level: 10,
-        quality: 0,
-        enabled: true,
         ..Default::default()
     };
     let spellslinger_solo_group = make_group(
@@ -1441,11 +1429,8 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
         false,
         "Mana Drain Wand",
         vec![GemSpec {
-            id: String::new(),
             skill_id: Some("ManaDrainPlayer".to_string()),
             level: 10,
-            quality: 0,
-            enabled: true,
             ..Default::default()
         }],
     );
@@ -1603,12 +1588,8 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
 50% chance to count as being boosted by Chilled Ground
 "
         .to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
         build_enabler: true,
-        mod_ranges: Default::default(),
+        ..Default::default()
     });
     pass3_enablers
         .items
@@ -1618,12 +1599,8 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
         slot: Some("Boots".to_string()),
         raw: "Rarity: UNIQUE\nWanderlust\nWrapped Sandals\n20% increased Movement Speed\n+15 to maximum Energy Shield\n+5 to Dexterity\nYour speed is unaffected by Slows\n"
             .to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
         build_enabler: true,
-        mod_ranges: Default::default(),
+        ..Default::default()
     });
     pass3_enablers
         .items
@@ -1689,23 +1666,11 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
         sup.eval(Some(1), Some(1)).expect("eval CI")
     };
     let mut naked_ci_eval = base_ci_eval.clone();
-    naked_ci_eval
-        .outputs
-        .insert("EnergyShield".to_string(), OutputScalar::Number(200.0));
-    naked_ci_eval.outputs.insert(
-        "EnergyShieldRecharge".to_string(),
-        OutputScalar::Number(500.0),
-    );
-    naked_ci_eval.outputs.insert(
-        "EnergyShieldRegenRecovery".to_string(),
-        OutputScalar::Number(0.0),
-    );
-    naked_ci_eval
-        .outputs
-        .insert("StunAvoidChance".to_string(), OutputScalar::Number(0.0));
-    naked_ci_eval
-        .outputs
-        .insert("StunThreshold".to_string(), OutputScalar::Number(50.0));
+    common::set_output(&mut naked_ci_eval, "EnergyShield", 200.0);
+    common::set_output(&mut naked_ci_eval, "EnergyShieldRecharge", 500.0);
+    common::set_output(&mut naked_ci_eval, "EnergyShieldRegenRecovery", 0.0);
+    common::set_output(&mut naked_ci_eval, "StunAvoidChance", 0.0);
+    common::set_output(&mut naked_ci_eval, "StunThreshold", 50.0);
     let mut ci_req_floors = endgame_floors.clone();
     ci_req_floors.required_ailments = vec!["stun".to_string(), "freeze".to_string()];
     let mut naked_ci_spec = ci_spec.clone();
@@ -1737,21 +1702,10 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
     );
 
     let mut degen_masked = base_ci_eval;
-    degen_masked
-        .outputs
-        .insert("Life".to_string(), OutputScalar::Number(2000.0));
-    degen_masked.outputs.insert(
-        "ChaosMaximumHitTaken".to_string(),
-        OutputScalar::Number(9000.0),
-    );
-    degen_masked.outputs.insert(
-        "LifeRegenRecovery".to_string(),
-        OutputScalar::Number(-100.0),
-    );
-    degen_masked.outputs.insert(
-        "EnergyShieldRegenRecovery".to_string(),
-        OutputScalar::Number(500.0),
-    );
+    common::set_output(&mut degen_masked, "Life", 2000.0);
+    common::set_output(&mut degen_masked, "ChaosMaximumHitTaken", 9000.0);
+    common::set_output(&mut degen_masked, "LifeRegenRecovery", -100.0);
+    common::set_output(&mut degen_masked, "EnergyShieldRegenRecovery", 500.0);
     let p4_degen =
         run_pass4_survivability(&ci_spec, endgame_floors, keys, &degen_masked, graph, &db)
             .expect("Pass 4 masked life degen");
@@ -1766,15 +1720,12 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
 
     let mut pass5_ci_life_cost = build_witch_ci_spec(graph, true);
     pass5_ci_life_cost.tree.nodes.push(48530);
-    pass5_ci_life_cost.uptime_claims.push(UptimeClaim {
-        var: "conditionFullLife".to_string(),
-        value: ConfigValue::Bool(true),
-        uptime: 1.0,
-        source: ClaimSource {
-            kind: "passive".to_string(),
-            id: "passive:56349".to_string(),
-        },
-    });
+    pass5_ci_life_cost.uptime_claims.push(common::uptime_claim(
+        "conditionFullLife",
+        "passive",
+        "passive:56349",
+        1.0,
+    ));
     let r_p5_ci = audit_with_shared_supervisor(&pass5_ci_life_cost, &fast_opts);
     assert!(!r_p5_ci.passed);
     assert!(
@@ -1818,15 +1769,9 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
         sup.load_xml(&xml).expect("load act6 baseline");
         sup.eval(Some(1), Some(1)).expect("eval act6 baseline")
     };
-    pass5_mana_eval
-        .outputs
-        .insert("ManaPerSecondCost".to_string(), OutputScalar::Number(90.0));
-    pass5_mana_eval
-        .outputs
-        .insert("ManaRegenRecovery".to_string(), OutputScalar::Number(10.0));
-    pass5_mana_eval
-        .outputs
-        .insert("ManaLeechRateTotal".to_string(), OutputScalar::Number(0.0));
+    common::set_output(&mut pass5_mana_eval, "ManaPerSecondCost", 90.0);
+    common::set_output(&mut pass5_mana_eval, "ManaRegenRecovery", 10.0);
+    common::set_output(&mut pass5_mana_eval, "ManaLeechRateTotal", 0.0);
     let mut mana_ws_evals = BTreeMap::new();
     mana_ws_evals.insert(1u8, pass5_mana_eval);
     let p5_mana = run_pass5_resources(

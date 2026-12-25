@@ -980,7 +980,6 @@ fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
             slug: "shot-char".to_string(),
             display_name: Some("Shot Char".to_string()),
             class: Some("Witch".to_string()),
-            ascendancy: None,
             league: Some("Standard".to_string()),
             current_level: Some(20),
             current_milestone: Some("act2".to_string()),

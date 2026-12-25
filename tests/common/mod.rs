@@ -8,8 +8,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use poe2lab::buildspec::{
-    AilmentAnswer, AttributeOverrides, BuildSpec, CharacterSpec, GemSpec, ItemSpec, MetaSpec,
-    ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec,
+    AilmentAnswer, AttributeOverrides, BuildSpec, CharacterSpec, ClaimSource, ConfigValue, GemSpec,
+    ItemSpec, MetaSpec, ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec, UptimeClaim,
 };
 use poe2lab::config::WorkspacePaths;
 use poe2lab::db::{IndexDb, default_db_path};
@@ -19,7 +19,7 @@ use poe2lab::guardrails::{
     StarterGearProfileFile, audit_spec_with_supervisor,
 };
 use poe2lab::ingest::{IngestOptions, run_ingest};
-use poe2lab::pob::PobSupervisor;
+use poe2lab::pob::{EvalOutput, OutputScalar, PobSupervisor};
 use poe2lab::tree::{PassiveGraph, PassiveNode};
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
@@ -121,14 +121,8 @@ pub fn ensure_default_index_db() -> PathBuf {
     let paths = workspace_paths();
     let db_path = default_db_path(&paths);
     if !db_path.is_file() {
-        run_ingest(
-            &paths,
-            &IngestOptions {
-                db_path: None,
-                overlay_path: None,
-            },
-        )
-        .expect("ingest default data/poe2.db for tests");
+        run_ingest(&paths, &IngestOptions::default())
+            .expect("ingest default data/poe2.db for tests");
     }
     db_path
 }
@@ -576,12 +570,7 @@ pub fn make_item(key: &str, slot: Option<&str>, raw: &str) -> ItemSpec {
         key: key.to_string(),
         slot: slot.map(ToString::to_string),
         raw: raw.to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -589,8 +578,6 @@ pub fn make_gem(id: &str, level: u32) -> GemSpec {
     GemSpec {
         id: id.to_string(),
         level,
-        quality: 0,
-        enabled: true,
         ..Default::default()
     }
 }
@@ -604,15 +591,11 @@ pub fn make_group(
 ) -> SkillGroup {
     SkillGroup {
         role: role.to_string(),
-        enabled: true,
         sets,
         full_dps,
         label: Some(label.to_string()),
-        slot: None,
-        source: None,
-        group_count: None,
-        main_active_skill: 1,
         gems,
+        ..Default::default()
     }
 }
 
@@ -650,9 +633,7 @@ pub fn clean_act6_warrior_baseline() -> BuildSpec {
             nodes,
             attributes: AttributeOverrides {
                 str: str_attrs,
-                dex: Vec::new(),
-                int: Vec::new(),
-                other: Default::default(),
+                ..Default::default()
             },
             required: vec![7721, 32416],
             ..Default::default()
@@ -855,4 +836,21 @@ pub fn expand_backbone_bfs_to_points(
     spec.tree.attributes.int.sort_unstable();
     spec.tree.attributes.int.dedup();
     spec
+}
+
+pub fn uptime_claim(var: &str, kind: &str, id: &str, uptime: f64) -> UptimeClaim {
+    UptimeClaim {
+        var: var.to_string(),
+        value: ConfigValue::Bool(true),
+        uptime,
+        source: ClaimSource {
+            kind: kind.to_string(),
+            id: id.to_string(),
+        },
+    }
+}
+
+pub fn set_output(eval: &mut EvalOutput, key: &str, value: f64) {
+    eval.outputs
+        .insert(key.to_string(), OutputScalar::Number(value));
 }

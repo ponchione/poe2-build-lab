@@ -151,7 +151,6 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
 
     let sniper_group = SkillGroup {
         role: "boss".to_string(),
-        enabled: true,
         sets: vec![1],
         full_dps: true,
         gems: vec![GemSpec {
@@ -202,7 +201,6 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
 
     let coc_fb_group = SkillGroup {
         role: "boss".to_string(),
-        enabled: true,
         sets: vec![1],
         full_dps: true,
         gems: vec![
@@ -253,7 +251,6 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
 
     let un_sup_group = SkillGroup {
         role: "clear_primary".to_string(),
-        enabled: true,
         sets: vec![1],
         gems: vec![GemSpec {
             id: "Metadata/Items/Gem/SkillGemTriggeredAbyssalApparition".to_string(),
@@ -1233,14 +1230,11 @@ fn support_ranker_ranks_minion_skills_using_minion_outputs() {
     let mut minion_spec = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     minion_spec.skills = vec![SkillGroup {
         role: "boss".to_string(),
-        enabled: true,
         sets: vec![1],
-        full_dps: false,
         label: Some("Skeletal Sniper".to_string()),
         gems: vec![GemSpec {
             id: "Metadata/Items/Gems/SkillGemSkeletalSniper".to_string(),
             level: 20,
-            quality: 0,
             ..Default::default()
         }],
         ..Default::default()

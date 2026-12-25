@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use common::{create_temp_workspace, fixture_path, poe2lab_cmd};
 use poe2lab::buildspec::{
-    BuildSpec, ClaimSource, ConfigValue, InputFormat, ItemSpec, MilestoneContext, UptimeClaim,
-    buildspec_to_xml, encode_share_code, load_buildspec_input,
+    BuildSpec, ConfigValue, InputFormat, ItemSpec, MilestoneContext, buildspec_to_xml,
+    encode_share_code, load_buildspec_input,
 };
 use poe2lab::character::{
     CreateCharacterOptions, UpdateCharacterOptions, character_dir, create_character,
@@ -143,6 +143,14 @@ fn http_request(
     }
 }
 
+fn http_get(addr: SocketAddr, path: &str) -> HttpResponse {
+    http_request(addr, "GET", path, None)
+}
+
+fn http_post(addr: SocketAddr, path: &str, body: &Value) -> HttpResponse {
+    http_request(addr, "POST", path, Some(body))
+}
+
 fn decode_chunked_body(mut input: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
@@ -231,6 +239,33 @@ fn shutdown_app_supervisor(state: Arc<AppState>) {
     }
 }
 
+fn create_ranger_with_fresh_live(
+    paths: &poe2lab::config::WorkspacePaths,
+    addr: SocketAddr,
+    slug: &str,
+    level: u8,
+    milestone: &str,
+) {
+    create_character(
+        paths,
+        CreateCharacterOptions {
+            slug: slug.to_string(),
+            class: Some("Ranger".to_string()),
+            current_level: Some(level),
+            current_milestone: Some(milestone.to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create ranger profile");
+    let init = http_post(
+        addr,
+        &format!("/api/characters/{slug}/live/init"),
+        &json!({ "mode": "fresh", "milestone": milestone }),
+    );
+    assert_eq!(init.status, 200, "body={}", init.text());
+}
+
 #[test]
 fn full_ui_server_e2e_workflow() {
     let (tempdir, paths) = create_temp_workspace();
@@ -239,7 +274,7 @@ fn full_ui_server_e2e_workflow() {
     assert!(addr.ip().is_loopback(), "server must bind to 127.0.0.1");
     assert_ne!(addr.port(), 0, "ephemeral port must be assigned");
 
-    let index_resp = http_request(addr, "GET", "/", None);
+    let index_resp = http_get(addr, "/");
     assert_eq!(index_resp.status, 200);
     assert!(
         index_resp
@@ -253,7 +288,7 @@ fn full_ui_server_e2e_workflow() {
             .contains(r#"<script type="module" src="app.js"></script>"#)
     );
 
-    let css_resp = http_request(addr, "GET", "/styles.css", None);
+    let css_resp = http_get(addr, "/styles.css");
     assert_eq!(css_resp.status, 200);
     assert!(
         css_resp
@@ -263,7 +298,7 @@ fn full_ui_server_e2e_workflow() {
     );
 
     for js_path in ["/app.js", "/core.js", "/panels/stats.js"] {
-        let js_resp = http_request(addr, "GET", js_path, None);
+        let js_resp = http_get(addr, js_path);
         assert_eq!(js_resp.status, 200, "path={js_path}");
         assert!(
             js_resp
@@ -281,7 +316,7 @@ fn full_ui_server_e2e_workflow() {
         );
     }
 
-    let frame_json_resp = http_request(addr, "GET", "/tree-assets/frame.json", None);
+    let frame_json_resp = http_get(addr, "/tree-assets/frame.json");
     assert_eq!(frame_json_resp.status, 200);
     assert!(
         frame_json_resp
@@ -291,7 +326,7 @@ fn full_ui_server_e2e_workflow() {
     );
     assert!(frame_json_resp.json()["frames"]["frame:KeystoneFrameAllocated"].is_object());
 
-    let skills_webp_resp = http_request(addr, "GET", "/tree-assets/skills.webp", None);
+    let skills_webp_resp = http_get(addr, "/tree-assets/skills.webp");
     assert_eq!(skills_webp_resp.status, 200);
     assert!(
         skills_webp_resp
@@ -308,11 +343,11 @@ fn full_ui_server_e2e_workflow() {
     );
     assert!(skills_webp_resp.body.starts_with(b"RIFF"));
 
-    let api_404 = http_request(addr, "GET", "/api/does-not-exist", None);
+    let api_404 = http_get(addr, "/api/does-not-exist");
     assert_eq!(api_404.status, 404);
     assert_eq!(api_404.json()["code"], "NOT_FOUND");
 
-    let health = http_request(addr, "GET", "/api/health", None);
+    let health = http_get(addr, "/api/health");
     assert_eq!(health.status, 200);
     let health_json = health.json();
     assert_eq!(health_json["ok"], true);
@@ -320,83 +355,77 @@ fn full_ui_server_e2e_workflow() {
     assert!(!health_json["skilltree_rev"].as_str().unwrap().is_empty());
     assert!(health_json["active_character"].is_null());
 
-    let empty_chars = http_request(addr, "GET", "/api/characters", None);
+    let empty_chars = http_get(addr, "/api/characters");
     assert_eq!(empty_chars.status, 200);
     let empty_chars_json = empty_chars.json();
     assert!(empty_chars_json["active_slug"].is_null());
     assert_eq!(empty_chars_json["characters"].as_array().unwrap().len(), 0);
 
-    let bad_slug = http_request(
+    let bad_slug = http_post(
         addr,
-        "POST",
         "/api/characters",
-        Some(&json!({ "slug": "../bad", "class": "Witch" })),
+        &json!({ "slug": "../bad", "class": "Witch" }),
     );
     assert_eq!(bad_slug.status, 400);
 
-    let witch_create = http_request(
+    let witch_create = http_post(
         addr,
-        "POST",
         "/api/characters",
-        Some(&json!({
+        &json!({
             "slug": "witch-starter",
             "display_name": "Blood Starter",
             "class": "Witch",
             "ascendancy": "Blood Mage",
             "activate": true
-        })),
+        }),
     );
     assert_eq!(witch_create.status, 201, "body={}", witch_create.text());
 
-    let witch_dup = http_request(
+    let witch_dup = http_post(
         addr,
-        "POST",
         "/api/characters",
-        Some(&json!({
+        &json!({
             "slug": "witch-starter",
             "class": "Witch"
-        })),
+        }),
     );
     assert_eq!(witch_dup.status, 409);
 
     let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let shadow_create = http_request(
+    let shadow_create = http_post(
         addr,
-        "POST",
         "/api/characters",
-        Some(&json!({
+        &json!({
             "slug": "shadow-endgame",
             "display_name": "Shadow Endgame",
             "from": fixture_spec.display().to_string(),
             "notes": "safe note with </script><script>alert(1)</script> marker",
             "activate": true
-        })),
+        }),
     );
     assert_eq!(shadow_create.status, 201, "body={}", shadow_create.text());
 
-    let chars_list = http_request(addr, "GET", "/api/characters", None);
+    let chars_list = http_get(addr, "/api/characters");
     assert_eq!(chars_list.status, 200);
     let chars_json = chars_list.json();
     assert_eq!(chars_json["active_slug"], "shadow-endgame");
     assert_eq!(chars_json["characters"].as_array().unwrap().len(), 2);
 
-    let switch_witch = http_request(
+    let switch_witch = http_post(
         addr,
-        "POST",
         "/api/characters/active",
-        Some(&json!({ "slug": "witch-starter" })),
+        &json!({ "slug": "witch-starter" }),
     );
     assert_eq!(switch_witch.status, 200);
     assert_eq!(
-        http_request(addr, "GET", "/api/health", None).json()["active_character"],
+        http_get(addr, "/api/health").json()["active_character"],
         "witch-starter"
     );
 
-    let switch_shadow = http_request(
+    let switch_shadow = http_post(
         addr,
-        "POST",
         "/api/characters/active",
-        Some(&json!({ "slug": "shadow-endgame" })),
+        &json!({ "slug": "shadow-endgame" }),
     );
     assert_eq!(switch_shadow.status, 200);
 
@@ -415,11 +444,9 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(patched_json["current_level"], 91);
     assert_eq!(patched_json["notes"], "updated note </script> safe");
 
-    let geom_witch_resp = http_request(
+    let geom_witch_resp = http_get(
         addr,
-        "GET",
         "/api/tree/geometry?class=Witch&ascendancy=Blood%20Mage",
-        None,
     );
     assert_eq!(geom_witch_resp.status, 200);
     let geom_witch = geom_witch_resp.json();
@@ -485,11 +512,9 @@ fn full_ui_server_e2e_workflow() {
     );
     assert!(geom_witch["decorations"].as_array().unwrap().len() >= 400);
 
-    let geom_shadow_resp = http_request(
+    let geom_shadow_resp = http_get(
         addr,
-        "GET",
         "/api/tree/geometry?class=Shadow&ascendancy=Infiltrator",
-        None,
     );
     assert_eq!(geom_shadow_resp.status, 200);
     let geom_shadow = geom_shadow_resp.json();
@@ -531,7 +556,7 @@ fn full_ui_server_e2e_workflow() {
         &shadow_live_path,
     )
     .expect("seed live.toml with the endgame build");
-    let overview_resp = http_request(addr, "GET", "/api/characters/shadow-endgame/overview", None);
+    let overview_resp = http_get(addr, "/api/characters/shadow-endgame/overview");
     assert_eq!(overview_resp.status, 200, "body={}", overview_resp.text());
     let overview = overview_resp.json();
     let full_dps = overview["eval"]["headline"]["full_dps"].as_f64().unwrap();
@@ -566,11 +591,9 @@ fn full_ui_server_e2e_workflow() {
             .is_empty()
     );
 
-    let act1_overview_resp = http_request(
+    let act1_overview_resp = http_get(
         addr,
-        "GET",
         "/api/characters/shadow-endgame/overview?milestone=act1",
-        None,
     );
     assert_eq!(
         act1_overview_resp.status,
@@ -670,7 +693,7 @@ fn full_ui_server_e2e_workflow() {
         None
     };
 
-    let live_health = http_request(addr, "GET", "/api/health", None).json();
+    let live_health = http_get(addr, "/api/health").json();
     let live_bundle_path = tempdir.path().join("live_shape_check.json");
     fs::write(
         &live_bundle_path,
@@ -753,11 +776,10 @@ fn full_ui_server_e2e_workflow() {
         .as_u64()
         .unwrap() as u32;
 
-    let illegal_save = http_request(
+    let illegal_save = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-endgame/live/tree",
-        Some(&json!({ "toggle_node": { "node_id": disconnected_node, "allocated": true } })),
+        &json!({ "toggle_node": { "node_id": disconnected_node, "allocated": true } }),
     );
     assert_eq!(illegal_save.status, 422, "body={}", illegal_save.text());
     let illegal_save_json = illegal_save.json();
@@ -772,18 +794,17 @@ fn full_ui_server_e2e_workflow() {
         illegal_save_json["violations"]
     );
 
-    let legal_save = http_request(
+    let legal_save = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-endgame/live/tree",
-        Some(&json!({
+        &json!({
             "toggle_node": {
                 "node_id": candidate_node,
                 "allocated": true,
                 "pool": "set0",
                 "attribute": candidate_attr,
             }
-        })),
+        }),
     );
     assert_eq!(legal_save.status, 200, "body={}", legal_save.text());
     let saved_overview = legal_save.json();
@@ -819,14 +840,13 @@ fn full_ui_server_e2e_workflow() {
     );
     let helmet_raw = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt"))
         .expect("read rare_helmet_upgrade.txt");
-    let item_eval = http_request(
+    let item_eval = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-endgame/item-eval",
-        Some(&json!({
+        &json!({
             "raw_text": helmet_raw,
             "slot": "Helmet"
-        })),
+        }),
     );
     assert_eq!(item_eval.status, 200, "body={}", item_eval.text());
     let ie_json = item_eval.json();
@@ -845,11 +865,10 @@ fn full_ui_server_e2e_workflow() {
             .is_file()
     );
 
-    let supports_resp = http_request(
+    let supports_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-endgame/supports",
-        Some(&json!({ "group_index": 1, "top": 5 })),
+        &json!({ "group_index": 1, "top": 5 }),
     );
     assert_eq!(supports_resp.status, 200, "body={}", supports_resp.text());
     let supp_json = supports_resp.json();
@@ -860,15 +879,14 @@ fn full_ui_server_e2e_workflow() {
 
     let live_before_opt =
         fs::read_to_string(&shadow_live_path).expect("read live.toml before optional supports");
-    let opt_supports_resp = http_request(
+    let opt_supports_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-endgame/supports",
-        Some(&json!({
+        &json!({
             "gem_id": "Metadata/Items/Gem/SkillGemVineArrow",
             "stat_set": 2,
             "top": 5
-        })),
+        }),
     );
     assert_eq!(
         opt_supports_resp.status,
@@ -889,19 +907,17 @@ fn full_ui_server_e2e_workflow() {
         live_before_opt,
         "optional support ranking must not mutate live.toml"
     );
-    let bad_opt_resp = http_request(
+    let bad_opt_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-endgame/supports",
-        Some(&json!({ "gem_id": "Metadata/Items/Gems/SupportGemBrutality" })),
+        &json!({ "gem_id": "Metadata/Items/Gems/SupportGemBrutality" }),
     );
     assert_eq!(bad_opt_resp.status, 400);
 
-    let sens_resp = http_request(
+    let sens_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-endgame/sensitivity",
-        Some(&json!({})),
+        &json!({}),
     );
     assert_eq!(sens_resp.status, 200, "body={}", sens_resp.text());
     let sens_json = sens_resp.json();
@@ -910,11 +926,10 @@ fn full_ui_server_e2e_workflow() {
         poe2lab::optimizer::default_sensitivity_probes().len()
     );
 
-    let export_resp = http_request(
+    let export_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-endgame/export",
-        Some(&json!({ "install": false })),
+        &json!({ "install": false }),
     );
     assert_eq!(export_resp.status, 200, "body={}", export_resp.text());
     let exp_json = export_resp.json();
@@ -924,11 +939,10 @@ fn full_ui_server_e2e_workflow() {
     for f in files {
         assert!(Path::new(f.as_str().unwrap()).is_file());
     }
-    let act1_export_resp = http_request(
+    let act1_export_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-endgame/export",
-        Some(&json!({ "install": false, "milestone": "act1" })),
+        &json!({ "install": false, "milestone": "act1" }),
     );
     assert_eq!(
         act1_export_resp.status,
@@ -1023,16 +1037,9 @@ fn cli_ui_export_html_produces_valid_offline_bundle() {
         poe2lab::character::CreateCharacterOptions {
             slug: "cli-shadow".to_string(),
             display_name: Some("CLI Shadow".to_string()),
-            class: None,
-            ascendancy: None,
-            league: None,
-            current_level: None,
-            current_milestone: None,
-            guardrail_profile: None,
             from: Some(fixture_spec.display().to_string()),
-            tags: vec![],
-            notes: None,
             activate: true,
+            ..Default::default()
         },
     )
     .expect("create cli-shadow");
@@ -1208,31 +1215,29 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert!(probe_existing_ui_server(addr.port()));
 
     let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let create_resp = http_request(
+    let create_resp = http_post(
         addr,
-        "POST",
         "/api/characters",
-        Some(&json!({
+        &json!({
             "slug": "shadow-comp",
             "display_name": "Shadow Companion",
             "from": fixture_spec.display().to_string(),
             "activate": true
-        })),
+        }),
     );
     assert_eq!(create_resp.status, 201, "body={}", create_resp.text());
 
-    let create_leveling = http_request(
+    let create_leveling = http_post(
         addr,
-        "POST",
         "/api/characters",
-        Some(&json!({
+        &json!({
             "slug": "sorc-leveling",
             "display_name": "Sorc Leveling",
             "class": "Sorceress",
             "current_level": 12,
             "current_milestone": "act1",
             "activate": false
-        })),
+        }),
     );
     assert_eq!(
         create_leveling.status,
@@ -1253,7 +1258,7 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     let (hud_bridge, hud_log) = HudOverlayBridge::new_recording();
     state.companion.replace_hud_bridge(hud_bridge);
 
-    let initial_comp = http_request(addr, "GET", "/api/companion", None);
+    let initial_comp = http_get(addr, "/api/companion");
     assert_eq!(initial_comp.status, 200);
     let comp_json = initial_comp.json();
     assert_eq!(comp_json["companion_mode"], false);
@@ -1291,18 +1296,17 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     )
     .expect("write isolated poe2lab.toml");
 
-    let toggled = http_request(
+    let toggled = http_post(
         addr,
-        "POST",
         "/api/companion",
-        Some(&json!({
+        &json!({
             "watch_enabled": true,
             "auto_install_build": true,
             "client_log_enabled": true,
             "hud_overlay_enabled": true,
             "audio_cues_enabled": true,
             "hud_corner": "bottom_right"
-        })),
+        }),
     );
     assert_eq!(toggled.status, 200, "body={}", toggled.text());
     let toggled_json = toggled.json();
@@ -1321,11 +1325,10 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert_eq!(live_state_ev["audio_cues_enabled"], true);
     assert_eq!(live_state_ev["hud_corner"], "bottom_right");
 
-    let hud_test = http_request(
+    let hud_test = http_post(
         addr,
-        "POST",
         "/api/companion/hud-test",
-        Some(&json!({ "corner": "bottom_right" })),
+        &json!({ "corner": "bottom_right" }),
     );
     assert_eq!(hud_test.status, 200, "body={}", hud_test.text());
     let hud_test_json = hud_test.json();
@@ -1454,11 +1457,10 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
         .join("live.toml");
     assert!(!live_path.exists());
 
-    let snap_resp = http_request(
+    let snap_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-comp/snapshot-clipboard",
-        Some(&json!({ "note": "confirmed from companion test" })),
+        &json!({ "note": "confirmed from companion test" }),
     );
     assert_eq!(snap_resp.status, 200, "body={}", snap_resp.text());
     let snap_json = snap_resp.json();
@@ -1524,11 +1526,10 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
             .is_file()
     );
 
-    let live_tree_save = http_request(
+    let live_tree_save = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-comp/live/tree",
-        Some(&json!({ "toggle_node": { "node_id": 16705, "allocated": false } })),
+        &json!({ "toggle_node": { "node_id": 16705, "allocated": false } }),
     );
     assert_eq!(live_tree_save.status, 200, "body={}", live_tree_save.text());
     let tree_ev = sse.wait_for_event("live_updated");
@@ -1559,7 +1560,7 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert_eq!(fail_ev["ok"], false);
     assert!(fail_ev["error"].as_str().is_some_and(|s| !s.is_empty()));
 
-    let upstream_resp = http_request(addr, "GET", "/api/upstream/status", None);
+    let upstream_resp = http_get(addr, "/api/upstream/status");
     assert_eq!(upstream_resp.status, 200);
     let upstream_json = upstream_resp.json();
     assert_eq!(upstream_json["checking"], false);
@@ -1578,7 +1579,7 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
             .is_empty()
     );
 
-    let shutdown_resp = http_request(addr, "POST", "/api/session/shutdown", Some(&json!({})));
+    let shutdown_resp = http_post(addr, "/api/session/shutdown", &json!({}));
     assert_eq!(shutdown_resp.status, 200, "body={}", shutdown_resp.text());
     assert_eq!(shutdown_resp.json()["shutting_down"], true);
 
@@ -1609,15 +1610,14 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
     let srv = TestUiServer::from_state(state);
     let addr = srv.addr;
 
-    let missing = http_request(addr, "GET", "/api/characters/no-such-char/overview", None);
+    let missing = http_get(addr, "/api/characters/no-such-char/overview");
     assert_eq!(missing.status, 404);
     assert!(missing.headers.contains_key("x-request-id"));
 
-    let ingest = http_request(
+    let ingest = http_post(
         addr,
-        "POST",
         "/api/client-log",
-        Some(&json!({
+        &json!({
             "events": [
                 {
                     "level": "error",
@@ -1636,13 +1636,13 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
                     "url": "/tree-assets/skills.json"
                 }
             ]
-        })),
+        }),
     );
     assert_eq!(ingest.status, 202, "body={}", ingest.text());
     assert_eq!(ingest.json()["accepted"], 2);
     assert_eq!(ingest.json()["dropped"], 0);
 
-    let logs_before_diag = http_request(addr, "GET", "/api/logs?level=warn", None);
+    let logs_before_diag = http_get(addr, "/api/logs?level=warn");
     assert_eq!(logs_before_diag.status, 200);
     let logs_json = logs_before_diag.json();
     assert_eq!(logs_json["warn_count"], 2);
@@ -1657,11 +1657,9 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
     assert_eq!(entries[2]["fields"]["kind"], "sprite_error");
 
     let first_seq = entries[0]["seq"].as_u64().expect("seq");
-    let browser_after = http_request(
+    let browser_after = http_get(
         addr,
-        "GET",
         &format!("/api/logs?since_seq={first_seq}&target=browser&level=error"),
-        None,
     );
     assert_eq!(browser_after.status, 200);
     let filtered = browser_after.json()["entries"]
@@ -1671,7 +1669,7 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0]["message"], "TypeError: canvas ctx null");
 
-    let diag = http_request(addr, "GET", "/api/diagnostics", None);
+    let diag = http_get(addr, "/api/diagnostics");
     assert_eq!(diag.status, 200);
     let diag_json = diag.json();
     assert_eq!(diag_json["ok"], true);
@@ -1683,7 +1681,7 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
     assert_eq!(diag_json["logs"]["client_error_count"], 2);
     assert!(diag_json["worker"]["lock_busy"].is_boolean());
 
-    let logs_after_polls = http_request(addr, "GET", "/api/logs?level=info", None);
+    let logs_after_polls = http_get(addr, "/api/logs?level=info");
     assert_eq!(
         logs_after_polls.json()["latest_seq"],
         logs_json["latest_seq"],
@@ -1754,16 +1752,9 @@ fn audit_ui_overview_propagates_passive_coverage_and_guards_headline_spec_reuse(
         CreateCharacterOptions {
             slug: "shadow-cov".to_string(),
             display_name: Some("Shadow Coverage".to_string()),
-            class: None,
-            ascendancy: None,
-            league: None,
-            current_level: None,
-            current_milestone: None,
-            guardrail_profile: None,
             from: Some(seeded_path.display().to_string()),
-            tags: Vec::new(),
-            notes: None,
             activate: true,
+            ..Default::default()
         },
     )
     .expect("create shadow-cov character");
@@ -1789,15 +1780,12 @@ fn audit_ui_overview_propagates_passive_coverage_and_guards_headline_spec_reuse(
 
     spec.config
         .insert("conditionEnemyShocked".to_string(), ConfigValue::Bool(true));
-    spec.uptime_claims.push(UptimeClaim {
-        var: "conditionEnemyShocked".to_string(),
-        value: ConfigValue::Bool(true),
-        source: ClaimSource {
-            kind: "gem".to_string(),
-            id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
-        },
-        uptime: 0.25,
-    });
+    spec.uptime_claims.push(common::uptime_claim(
+        "conditionEnemyShocked",
+        "gem",
+        "Metadata/Items/Gem/SkillGemFireball",
+        0.25,
+    ));
     fs::write(
         &live_spec_path,
         spec.to_toml_string().expect("serialize burst spec"),
@@ -1891,16 +1879,9 @@ fn live_tree_toggle_prunes_attributes_other_on_deallocate_and_reassign() {
         CreateCharacterOptions {
             slug: "shadow-other".to_string(),
             display_name: Some("Shadow Other Attrs".to_string()),
-            class: None,
-            ascendancy: None,
-            league: None,
-            current_level: None,
-            current_milestone: None,
-            guardrail_profile: None,
             from: Some(fixture_spec.display().to_string()),
-            tags: Vec::new(),
-            notes: None,
             activate: true,
+            ..Default::default()
         },
     )
     .expect("create shadow-other character");
@@ -1930,11 +1911,10 @@ fn live_tree_toggle_prunes_attributes_other_on_deallocate_and_reassign() {
             .insert(node_id, stale.to_string());
         fs::write(&saved_path, spec.to_toml_string().expect("serialize"))
             .expect("seed live.toml with an attributes.other choice");
-        let resp = http_request(
+        let resp = http_post(
             srv.addr,
-            "POST",
             "/api/characters/shadow-other/live/tree",
-            Some(&json!({ "toggle_node": toggle })),
+            &json!({ "toggle_node": toggle }),
         );
         assert_eq!(resp.status, 200, "body={}", resp.text());
         let saved = BuildSpec::from_file(&saved_path).expect("reload saved live.toml");
@@ -2048,11 +2028,10 @@ fn companion_adopts_fresh_character_and_offers_to_track_unknown_ones() {
         Some(("Newcomer", 2))
     );
 
-    let tracked = http_request(
+    let tracked = http_post(
         srv.addr,
-        "POST",
         "/api/companion/new-character",
-        Some(&json!({ "character_name": "newcomer" })),
+        &json!({ "character_name": "newcomer" }),
     );
     assert_eq!(tracked.status, 201, "body={}", tracked.text());
     let slug = tracked.json()["slug"].as_str().unwrap().to_string();
@@ -2065,7 +2044,7 @@ fn companion_adopts_fresh_character_and_offers_to_track_unknown_ones() {
         ),
         (Some("Newcomer"), "Witch", 2)
     );
-    let chars = http_request(srv.addr, "GET", "/api/characters", None).json();
+    let chars = http_get(srv.addr, "/api/characters").json();
     assert_eq!(chars["active_slug"], slug.as_str());
     assert!(
         state
@@ -2094,11 +2073,10 @@ fn companion_adopts_fresh_character_and_offers_to_track_unknown_ones() {
         Some("Alt".to_string()),
         "an unknown character must be offered even while the active profile is bound"
     );
-    let dismissed = http_request(
+    let dismissed = http_post(
         srv.addr,
-        "POST",
         "/api/companion",
-        Some(&json!({ "dismiss_pending_new_character": true })),
+        &json!({ "dismiss_pending_new_character": true }),
     );
     assert_eq!(dismissed.status, 200, "body={}", dismissed.text());
     level_up("Alt", 8);
@@ -2120,45 +2098,20 @@ fn companion_records_spirit_quest_from_achievement_and_closes_live_spirit_gap() 
     let srv = TestUiServer::start(paths.clone());
     let state = Arc::clone(&srv.state);
     let slug = "spirit-ranger";
-    create_character(
-        &paths,
-        CreateCharacterOptions {
-            slug: slug.to_string(),
-            class: Some("Ranger".to_string()),
-            current_level: Some(15),
-            current_milestone: Some("act1".to_string()),
-            activate: true,
-            ..Default::default()
-        },
-    )
-    .expect("create ranger profile");
+    create_ranger_with_fresh_live(&paths, srv.addr, slug, 15, "act1");
 
-    let init = http_request(
+    let add_wd = http_post(
         srv.addr,
-        "POST",
-        &format!("/api/characters/{slug}/live/init"),
-        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
-    );
-    assert_eq!(init.status, 200, "body={}", init.text());
-
-    let add_wd = http_request(
-        srv.addr,
-        "POST",
         &format!("/api/characters/{slug}/live/skills"),
-        Some(&json!({
+        &json!({
             "milestone": "act1",
             "action": "add_group",
             "gem_id": "Metadata/Items/Gem/SkillGemWindDancer"
-        })),
+        }),
     );
     assert_eq!(add_wd.status, 200, "body={}", add_wd.text());
 
-    let before = http_request(
-        srv.addr,
-        "GET",
-        &format!("/api/characters/{slug}/overview"),
-        None,
-    );
+    let before = http_get(srv.addr, &format!("/api/characters/{slug}/overview"));
     assert_eq!(before.status, 200, "body={}", before.text());
     let before_json = before.json();
     assert_eq!(
@@ -2225,12 +2178,7 @@ fn companion_records_spirit_quest_from_achievement_and_closes_live_spirit_gap() 
         live_spec.skills
     );
 
-    let after = http_request(
-        srv.addr,
-        "GET",
-        &format!("/api/characters/{slug}/overview"),
-        None,
-    );
+    let after = http_get(srv.addr, &format!("/api/characters/{slug}/overview"));
     assert_eq!(after.status, 200, "body={}", after.text());
     let after_json = after.json();
     assert_eq!(
@@ -2242,14 +2190,13 @@ fn companion_records_spirit_quest_from_achievement_and_closes_live_spirit_gap() 
         "live_spirit_gap should be omitted once Spirit is non-negative: {after_json:?}"
     );
 
-    let unclaim = http_request(
+    let unclaim = http_post(
         srv.addr,
-        "POST",
         &format!("/api/characters/{slug}/quests"),
-        Some(&json!({
+        &json!({
             "quest_id": "QuestFlagRewardPassiveSpiritDraught1Used",
             "claimed": false
-        })),
+        }),
     );
     assert_eq!(unclaim.status, 200, "body={}", unclaim.text());
     handle_client_log_event(&state, ach_event);
@@ -2272,26 +2219,7 @@ fn companion_places_logged_attribute_picks_and_resyncs_after_refunds() {
     let srv = TestUiServer::start(paths.clone());
     let state = Arc::clone(&srv.state);
     let slug = "attr-ranger";
-    create_character(
-        &paths,
-        CreateCharacterOptions {
-            slug: slug.to_string(),
-            class: Some("Ranger".to_string()),
-            current_level: Some(15),
-            current_milestone: Some("act1".to_string()),
-            activate: true,
-            ..Default::default()
-        },
-    )
-    .expect("create ranger profile");
-
-    let init = http_request(
-        srv.addr,
-        "POST",
-        &format!("/api/characters/{slug}/live/init"),
-        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
-    );
-    assert_eq!(init.status, 200, "body={}", init.text());
+    create_ranger_with_fresh_live(&paths, srv.addr, slug, 15, "act1");
 
     handle_client_log_event(
         &state,
@@ -2353,12 +2281,7 @@ fn companion_places_logged_attribute_picks_and_resyncs_after_refunds() {
         vec![1140, 15507, 48401, 10909]
     );
 
-    let ov1 = http_request(
-        srv.addr,
-        "GET",
-        &format!("/api/characters/{slug}/overview"),
-        None,
-    );
+    let ov1 = http_get(srv.addr, &format!("/api/characters/{slug}/overview"));
     assert_eq!(ov1.status, 200, "body={}", ov1.text());
     let ov1_json = ov1.json();
     let unconf1 = ov1_json["unconfirmed_attributes"]
@@ -2377,11 +2300,10 @@ fn companion_places_logged_attribute_picks_and_resyncs_after_refunds() {
         ]
     );
 
-    let confirm = http_request(
+    let confirm = http_post(
         srv.addr,
-        "POST",
         &format!("/api/characters/{slug}/live/attributes"),
-        Some(&json!({ "choices": [{ "node_id": 1140, "attribute": "str" }] })),
+        &json!({ "choices": [{ "node_id": 1140, "attribute": "str" }] }),
     );
     assert_eq!(confirm.status, 200, "body={}", confirm.text());
     let live_after_confirm = BuildSpec::from_file(&live_path).expect("load live.toml confirm");
@@ -2402,13 +2324,7 @@ fn companion_places_logged_attribute_picks_and_resyncs_after_refunds() {
     let live_after_retake = BuildSpec::from_file(&live_path).expect("load live.toml retake");
     assert_eq!(live_after_retake.tree.nodes.len(), expected_nodes.len());
     assert_eq!(live_after_retake.tree.attributes.str, vec![1140]);
-    let ov_retake = http_request(
-        srv.addr,
-        "GET",
-        &format!("/api/characters/{slug}/overview"),
-        None,
-    )
-    .json();
+    let ov_retake = http_get(srv.addr, &format!("/api/characters/{slug}/overview")).json();
     let unconf3 = ov_retake["unconfirmed_attributes"]
         .as_array()
         .expect("unconfirmed_attributes after retake");
@@ -2422,13 +2338,7 @@ fn companion_places_logged_attribute_picks_and_resyncs_after_refunds() {
     feed("2026/12/19 20:31:00", "dexterity15");
     let live_after_over = BuildSpec::from_file(&live_path).expect("load live.toml over budget");
     assert!(!live_after_over.tree.nodes.contains(&16460));
-    let ov_over = http_request(
-        srv.addr,
-        "GET",
-        &format!("/api/characters/{slug}/overview"),
-        None,
-    )
-    .json();
+    let ov_over = http_get(srv.addr, &format!("/api/characters/{slug}/overview")).json();
     assert_eq!(
         ov_over["live_tree_out_of_sync"]["passives"][0]["node_id"],
         json!(16460)
@@ -2438,11 +2348,10 @@ fn companion_places_logged_attribute_picks_and_resyncs_after_refunds() {
         json!("over_budget")
     );
 
-    let fix = http_request(
+    let fix = http_post(
         srv.addr,
-        "POST",
         &format!("/api/characters/{slug}/live/tree"),
-        Some(&json!({ "toggle_node": { "node_id": 42781, "allocated": false } })),
+        &json!({ "toggle_node": { "node_id": 42781, "allocated": false } }),
     );
     assert_eq!(fix.status, 200, "body={}", fix.text());
     let live_after_fix = BuildSpec::from_file(&live_path).expect("load live.toml after fix");
@@ -2470,25 +2379,7 @@ fn companion_restart_keeps_ascendancy_taken_since_the_last_level_up() {
     let (_tempdir, paths) = create_temp_workspace();
     let srv = TestUiServer::start(paths.clone());
     let slug = "fresh-pathfinder";
-    create_character(
-        &paths,
-        CreateCharacterOptions {
-            slug: slug.to_string(),
-            class: Some("Ranger".to_string()),
-            current_level: Some(24),
-            current_milestone: Some("act2".to_string()),
-            activate: true,
-            ..Default::default()
-        },
-    )
-    .expect("create ranger profile");
-    let init = http_request(
-        srv.addr,
-        "POST",
-        &format!("/api/characters/{slug}/live/init"),
-        Some(&json!({ "mode": "fresh", "milestone": "act2" })),
-    );
-    assert_eq!(init.status, 200, "body={}", init.text());
+    create_ranger_with_fresh_live(&paths, srv.addr, slug, 24, "act2");
 
     let mut events = vec![ClientLogEvent::LevelUp {
         timestamp: "2026/12/23 16:55:12".to_string(),
@@ -2529,11 +2420,9 @@ fn companion_restart_keeps_ascendancy_taken_since_the_last_level_up() {
         );
         let live = BuildSpec::from_file(&live_path).expect("reload live.toml");
         assert_eq!(live.character.ascendancy, "Ranger3");
-        let overview = http_request(
+        let overview = http_get(
             srv.addr,
-            "GET",
             &format!("/api/characters/{slug}/overview?milestone=act2"),
-            None,
         );
         assert_eq!(overview.status, 200, "body={}", overview.text());
     }
@@ -2546,26 +2435,7 @@ fn live_tree_resync_keeps_socketed_jewels() {
     let (_tempdir, paths) = create_temp_workspace();
     let srv = TestUiServer::start(paths.clone());
     let slug = "jewel-ranger";
-    create_character(
-        &paths,
-        CreateCharacterOptions {
-            slug: slug.to_string(),
-            class: Some("Ranger".to_string()),
-            current_level: Some(15),
-            current_milestone: Some("act1".to_string()),
-            activate: true,
-            ..Default::default()
-        },
-    )
-    .expect("create ranger profile");
-
-    let init = http_request(
-        srv.addr,
-        "POST",
-        &format!("/api/characters/{slug}/live/init"),
-        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
-    );
-    assert_eq!(init.status, 200, "body={}", init.text());
+    create_ranger_with_fresh_live(&paths, srv.addr, slug, 15, "act1");
 
     let socket_id = 60735u32;
     let live_path = character_dir(&paths, slug).unwrap().join("live.toml");
@@ -2587,11 +2457,10 @@ fn live_tree_resync_keeps_socketed_jewels() {
             .join("tests/fixtures/real_gameplay/items/02_rare_body_armour_with_runes.txt"),
     )
     .expect("read body armour fixture");
-    let equip_armour = http_request(
+    let equip_armour = http_post(
         srv.addr,
-        "POST",
         &format!("/api/characters/{slug}/live/equip"),
-        Some(&json!({ "raw_text": es_armour, "slot": "Body Armour", "milestone": "act1" })),
+        &json!({ "raw_text": es_armour, "slot": "Body Armour", "milestone": "act1" }),
     );
     assert_eq!(equip_armour.status, 200, "body={}", equip_armour.text());
     let es_before = equip_armour.json()["overview"]["eval"]["raw_outputs"]["EnergyShield"]
@@ -2604,15 +2473,14 @@ fn live_tree_resync_keeps_socketed_jewels() {
             .join("tests/fixtures/real_gameplay/items/07_rare_sapphire_jewel.txt"),
     )
     .expect("read sapphire jewel fixture");
-    let equip_jewel = http_request(
+    let equip_jewel = http_post(
         srv.addr,
-        "POST",
         &format!("/api/characters/{slug}/live/equip"),
-        Some(&json!({
+        &json!({
             "raw_text": jewel_raw,
             "slot": format!("Jewel {socket_id}"),
             "milestone": "act1"
-        })),
+        }),
     );
     assert_eq!(equip_jewel.status, 200, "body={}", equip_jewel.text());
     let es_with_jewel = equip_jewel.json()["overview"]["eval"]["raw_outputs"]["EnergyShield"]
@@ -2644,14 +2512,8 @@ fn live_tree_resync_keeps_socketed_jewels() {
     code_spec.items.retain(|it| it.key != live_jewel_key);
     code_spec.items.push(ItemSpec {
         key: "foreign_jewel_key".to_string(),
-        slot: None,
         raw: other_jewel_raw.to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: BTreeMap::new(),
+        ..Default::default()
     });
     code_spec
         .tree
@@ -2660,11 +2522,10 @@ fn live_tree_resync_keeps_socketed_jewels() {
     let code_xml = buildspec_to_xml(&code_spec, &ms_ctx).expect("render resync xml with jewel");
     let code_with_jewel = encode_share_code(&code_xml).expect("encode resync share code");
 
-    let resync = http_request(
+    let resync = http_post(
         srv.addr,
-        "POST",
         &format!("/api/characters/{slug}/live/tree-resync"),
-        Some(&json!({ "code": code_with_jewel, "milestone": "act1" })),
+        &json!({ "code": code_with_jewel, "milestone": "act1" }),
     );
     assert_eq!(resync.status, 200, "body={}", resync.text());
     let resync_json = resync.json();
@@ -2689,11 +2550,10 @@ fn live_tree_resync_keeps_socketed_jewels() {
         buildspec_to_xml(&refund_spec, &ms_ctx).expect("render resync xml without socket");
     let code_without_socket = encode_share_code(&refund_xml).expect("encode refund share code");
 
-    let resync_refund = http_request(
+    let resync_refund = http_post(
         srv.addr,
-        "POST",
         &format!("/api/characters/{slug}/live/tree-resync"),
-        Some(&json!({ "code": code_without_socket, "milestone": "act1" })),
+        &json!({ "code": code_without_socket, "milestone": "act1" }),
     );
     assert_eq!(resync_refund.status, 200, "body={}", resync_refund.text());
     let refund_json = resync_refund.json();
@@ -3504,16 +3364,12 @@ fn overview_tree_progression_orders_levels_quests_ws_ascendancy_and_live_sync() 
         CreateCharacterOptions {
             slug: "shadow-prog".to_string(),
             display_name: Some("Shadow Prog".to_string()),
-            class: None,
-            ascendancy: None,
-            league: None,
             current_level: Some(92),
             current_milestone: Some("endgame".to_string()),
             guardrail_profile: Some("balanced".to_string()),
             from: Some(fixture.display().to_string()),
-            tags: vec![],
-            notes: None,
             activate: true,
+            ..Default::default()
         },
     )
     .expect("create character");
@@ -3632,12 +3488,7 @@ fn ui_e2e_quest_tracker_and_filter_export_routes() {
     let srv = TestUiServer::start_with_timeouts(paths.clone(), 90, 60);
     let addr = srv.addr;
 
-    let ov_before = http_request(
-        addr,
-        "GET",
-        "/api/characters/shadow-s4/overview?milestone=act1",
-        None,
-    );
+    let ov_before = http_get(addr, "/api/characters/shadow-s4/overview?milestone=act1");
     assert_eq!(ov_before.status, 200, "body={}", ov_before.text());
     let before_json = ov_before.json();
     let total_quests = before_json["quest_tracker"]["total_count"]
@@ -3648,44 +3499,30 @@ fn ui_e2e_quest_tracker_and_filter_export_routes() {
         .as_f64()
         .expect("cold_res before");
 
-    let unclaim_resp = http_request(
+    let unclaim_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-s4/quests",
-        Some(&json!({
+        &json!({
             "quest_id": "QuestFlagRewardPassiveCroneDropUsed",
             "claimed": false
-        })),
+        }),
     );
     assert_eq!(unclaim_resp.status, 200, "body={}", unclaim_resp.text());
-    let ov_unclaimed = http_request(
-        addr,
-        "GET",
-        "/api/characters/shadow-s4/overview?milestone=act1",
-        None,
-    )
-    .json();
+    let ov_unclaimed = http_get(addr, "/api/characters/shadow-s4/overview?milestone=act1").json();
     let cold_unclaimed = ov_unclaimed["eval"]["headline"]["cold_res"]
         .as_f64()
         .expect("cold_res unclaimed");
 
-    let claim_resp = http_request(
+    let claim_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-s4/quests",
-        Some(&json!({
+        &json!({
             "quest_id": "QuestFlagRewardPassiveCroneDropUsed",
             "claimed": true
-        })),
+        }),
     );
     assert_eq!(claim_resp.status, 200, "body={}", claim_resp.text());
-    let ov_claimed = http_request(
-        addr,
-        "GET",
-        "/api/characters/shadow-s4/overview?milestone=act1",
-        None,
-    )
-    .json();
+    let ov_claimed = http_get(addr, "/api/characters/shadow-s4/overview?milestone=act1").json();
     let cold_claimed = ov_claimed["eval"]["headline"]["cold_res"]
         .as_f64()
         .expect("cold_res claimed");
@@ -3694,11 +3531,10 @@ fn ui_e2e_quest_tracker_and_filter_export_routes() {
         "expected Beira +10% Cold Resist via real PoB2 (before={cold_before}, unclaimed={cold_unclaimed}, claimed={cold_claimed})"
     );
 
-    let filter_resp = http_request(
+    let filter_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-s4/export-filter",
-        Some(&json!({ "install": false, "milestone": "act1", "strictness": "relaxed" })),
+        &json!({ "install": false, "milestone": "act1", "strictness": "relaxed" }),
     );
     assert_eq!(filter_resp.status, 200, "body={}", filter_resp.text());
     let filter_json = filter_resp.json();
@@ -3730,16 +3566,13 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         CreateCharacterOptions {
             slug: "live-e2e".to_string(),
             display_name: Some("Live E2E".to_string()),
-            class: None,
-            ascendancy: None,
             league: Some("Standard".to_string()),
             current_level: Some(9),
             current_milestone: Some("act1".to_string()),
             guardrail_profile: Some("balanced".to_string()),
             from: Some(spec_fixture.display().to_string()),
-            tags: Vec::new(),
-            notes: None,
             activate: true,
+            ..Default::default()
         },
     )
     .expect("create character");
@@ -3755,11 +3588,10 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     let ring_raw_1 = "Item Class: Rings\nRarity: Magic\nSapphire Ring\n--------\nRequirements:\nLevel: 8\n--------\n+22% to Cold Resistance (implicit)\n--------\n+18 to maximum Life\n";
     let ring_raw_2 = "Item Class: Rings\nRarity: Magic\nRuby Ring\n--------\nRequirements:\nLevel: 8\n--------\n+22% to Fire Resistance (implicit)\n--------\n+16 to maximum Life\n";
 
-    let pre_eval = http_request(
+    let pre_eval = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/item-eval",
-        Some(&json!({ "raw_text": ring_raw_1 })),
+        &json!({ "raw_text": ring_raw_1 }),
     );
     assert_eq!(pre_eval.status, 200, "body={}", pre_eval.text());
     let pre_json = pre_eval.json();
@@ -3772,21 +3604,19 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     assert_eq!(first_live.character.level, 9);
     assert!(first_live.items.is_empty());
 
-    let init_planned = http_request(
+    let init_planned = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/live/init",
-        Some(&json!({ "mode": "from_planned", "milestone": "act1" })),
+        &json!({ "mode": "from_planned", "milestone": "act1" }),
     );
     assert_eq!(init_planned.status, 200, "body={}", init_planned.text());
     let init_planned_json = init_planned.json();
     assert_eq!(init_planned_json["spec"]["character"]["level"], 9);
 
-    let init_fresh = http_request(
+    let init_fresh = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/live/init",
-        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
+        &json!({ "mode": "fresh", "milestone": "act1" }),
     );
     assert_eq!(init_fresh.status, 200, "body={}", init_fresh.text());
     let init_fresh_json = init_fresh.json();
@@ -3796,12 +3626,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         Some(0)
     );
 
-    let live_ov = http_request(
-        addr,
-        "GET",
-        "/api/characters/live-e2e/overview?milestone=act1",
-        None,
-    );
+    let live_ov = http_get(addr, "/api/characters/live-e2e/overview?milestone=act1");
     assert_eq!(live_ov.status, 200, "body={}", live_ov.text());
     assert_eq!(
         live_ov.json()["spec"]["character"]["level"],
@@ -3809,29 +3634,26 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         "live.toml must never inherit spec.act1.toml level 16"
     );
 
-    let eq1 = http_request(
+    let eq1 = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/live/equip",
-        Some(&json!({ "raw_text": ring_raw_1, "milestone": "act1" })),
+        &json!({ "raw_text": ring_raw_1, "milestone": "act1" }),
     );
     assert_eq!(eq1.status, 200, "body={}", eq1.text());
     assert_eq!(eq1.json()["slot"], "Ring 1");
 
-    let eq2 = http_request(
+    let eq2 = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/live/equip",
-        Some(&json!({ "raw_text": ring_raw_2, "milestone": "act1" })),
+        &json!({ "raw_text": ring_raw_2, "milestone": "act1" }),
     );
     assert_eq!(eq2.status, 200, "body={}", eq2.text());
     assert_eq!(eq2.json()["slot"], "Ring 2");
 
-    let uneq = http_request(
+    let uneq = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/live/equip",
-        Some(&json!({ "slot": "Ring 2", "unequip": true, "milestone": "act1" })),
+        &json!({ "slot": "Ring 2", "unequip": true, "milestone": "act1" }),
     );
     assert_eq!(uneq.status, 200, "body={}", uneq.text());
     assert_eq!(
@@ -3842,16 +3664,15 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     );
 
     let edit_slot = |slot: &str, item: Option<&str>| {
-        let resp = http_request(
+        let resp = http_post(
             addr,
-            "POST",
             "/api/characters/live-e2e/live/equip",
-            Some(&json!({
+            &json!({
                 "slot": slot,
                 "raw_text": item.map(|i| format!("Rarity: Normal\n{i}\n--------\nItem Level: 10\n")),
                 "unequip": item.is_none(),
                 "milestone": "act1",
-            })),
+            }),
         );
         assert_eq!(resp.status, 200, "{slot} {item:?} body={}", resp.text());
         let spec = BuildSpec::from_file(&char_dir.join("live.toml")).expect("load live.toml");
@@ -3891,11 +3712,10 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         .steps
         .first()
         .expect("at least one progression step");
-    let legal_toggle = http_request(
+    let legal_toggle = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/live/tree",
-        Some(&json!({
+        &json!({
             "milestone": "act1",
             "toggle_node": {
                 "node_id": first_step.node_id,
@@ -3903,7 +3723,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
                 "pool": "set0",
                 "attribute": first_step.attribute_choice,
             }
-        })),
+        }),
     );
     assert_eq!(legal_toggle.status, 200, "body={}", legal_toggle.text());
     assert!(
@@ -3921,28 +3741,26 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         .expect("last step")
         .node_id;
     if far_node != first_step.node_id {
-        let illegal_toggle = http_request(
+        let illegal_toggle = http_post(
             addr,
-            "POST",
             "/api/characters/live-e2e/live/tree",
-            Some(&json!({
+            &json!({
                 "milestone": "act1",
                 "toggle_node": { "node_id": far_node, "allocated": true, "pool": "set0" }
-            })),
+            }),
         );
         assert_eq!(illegal_toggle.status, 422, "body={}", illegal_toggle.text());
     }
 
-    let add_skill = http_request(
+    let add_skill = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/live/skills",
-        Some(&json!({
+        &json!({
             "milestone": "act1",
             "action": "add_group",
             "gem_id": "Lightning Arrow",
             "level": 3,
-        })),
+        }),
     );
     assert_eq!(add_skill.status, 200, "body={}", add_skill.text());
     assert_eq!(
@@ -3950,17 +3768,16 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         Some(1)
     );
 
-    let bump_skill = http_request(
+    let bump_skill = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/live/skills",
-        Some(&json!({
+        &json!({
             "milestone": "act1",
             "action": "set_gem_level",
             "group_index": 1,
             "gem_index": 1,
             "level": 4,
-        })),
+        }),
     );
     assert_eq!(bump_skill.status, 200, "body={}", bump_skill.text());
     assert_eq!(
@@ -3968,11 +3785,10 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         4
     );
 
-    let live_sup = http_request(
+    let live_sup = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/supports",
-        Some(&json!({ "group_index": 1, "top": 3 })),
+        &json!({ "group_index": 1, "top": 3 }),
     );
     assert_eq!(live_sup.status, 200, "body={}", live_sup.text());
     assert!(
@@ -3981,12 +3797,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
             .is_some_and(|s| s.ends_with("live.toml"))
     );
 
-    let live_sens = http_request(
-        addr,
-        "POST",
-        "/api/characters/live-e2e/sensitivity",
-        Some(&json!({})),
-    );
+    let live_sens = http_post(addr, "/api/characters/live-e2e/sensitivity", &json!({}));
     assert_eq!(live_sens.status, 200, "body={}", live_sens.text());
     assert!(
         live_sens.json()["input"]
@@ -3994,11 +3805,10 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
             .is_some_and(|s| s.ends_with("live.toml"))
     );
 
-    let post_eval = http_request(
+    let post_eval = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/item-eval",
-        Some(&json!({ "raw_text": ring_raw_2 })),
+        &json!({ "raw_text": ring_raw_2 }),
     );
     assert_eq!(post_eval.status, 200, "body={}", post_eval.text());
     assert_eq!(post_eval.json()["report"]["baseline_source"], "live");
@@ -4140,20 +3950,14 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         );
     };
     level_up_unascended(19);
-    let reset = http_request(
+    let reset = http_post(
         addr,
-        "POST",
         "/api/characters/live-e2e/live/init",
-        Some(&json!({ "mode": "from_planned", "milestone": "act2" })),
+        &json!({ "mode": "from_planned", "milestone": "act2" }),
     );
     assert_eq!(reset.status, 200, "body={}", reset.text());
     level_up_unascended(20);
-    let unascended = http_request(
-        addr,
-        "GET",
-        "/api/characters/live-e2e/overview?milestone=act2",
-        None,
-    );
+    let unascended = http_get(addr, "/api/characters/live-e2e/overview?milestone=act2");
     assert_eq!(
         unascended.status,
         200,
@@ -4252,7 +4056,7 @@ Breach Precursor Tablet
         "expected precursor_tablet SSE event, got {insight_kinds:?}"
     );
 
-    let comp_status = http_request(addr, "GET", "/api/companion", None);
+    let comp_status = http_get(addr, "/api/companion");
     assert_eq!(comp_status.status, 200, "body={}", comp_status.text());
     let comp_json = comp_status.json();
     assert!(
@@ -4260,11 +4064,10 @@ Breach Precursor Tablet
         "Waystone/Tablet clipboard events must never pollute last_error: {comp_json}"
     );
 
-    let ws_resp = http_request(
+    let ws_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-clip/clipboard-inspect",
-        Some(&json!({ "raw_text": waystone_raw })),
+        &json!({ "raw_text": waystone_raw }),
     );
     assert_eq!(ws_resp.status, 200, "body={}", ws_resp.text());
     let ws_json = ws_resp.json();
@@ -4272,11 +4075,10 @@ Breach Precursor Tablet
     assert_eq!(ws_json["insight"]["kind"], "waystone");
     assert_eq!(ws_json["insight"]["severity"], "danger");
 
-    let tab_resp = http_request(
+    let tab_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-clip/clipboard-inspect",
-        Some(&json!({ "raw_text": tablet_raw })),
+        &json!({ "raw_text": tablet_raw }),
     );
     assert_eq!(tab_resp.status, 200, "body={}", tab_resp.text());
     let tab_json = tab_resp.json();
@@ -4284,32 +4086,29 @@ Breach Precursor Tablet
     assert_eq!(tab_json["insight"]["kind"], "precursor_tablet");
 
     let gem_raw = "Item Class: Skill Gems\nRarity: Gem\nFireball\n--------\nLevel: 20\nQuality: +20% (augmented)\n";
-    let gem_resp = http_request(
+    let gem_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-clip/clipboard-inspect",
-        Some(&json!({ "raw_text": gem_raw })),
+        &json!({ "raw_text": gem_raw }),
     );
     assert_eq!(gem_resp.status, 200, "body={}", gem_resp.text());
     assert_eq!(gem_resp.json()["insight"]["kind"], "gem");
 
     let uncut_raw =
         "Item Class: Uncut Support Gems\nRarity: Currency\nUncut Support Gem\n--------\nTier: 2\n";
-    let uncut_resp = http_request(
+    let uncut_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-clip/clipboard-inspect",
-        Some(&json!({ "raw_text": uncut_raw })),
+        &json!({ "raw_text": uncut_raw }),
     );
     assert_eq!(uncut_resp.status, 200, "body={}", uncut_resp.text());
     assert_eq!(uncut_resp.json()["insight"]["kind"], "uncut_gem");
 
     let rune_raw = "Item Class: Socketable\nRarity: Currency\nDesert Rune\n--------\nRequires: Level 15\n--------\nWand: Gain 14% of Damage as Extra Fire Damage\nArmour: +14% to Fire Resistance\n";
-    let rune_resp = http_request(
+    let rune_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-clip/clipboard-inspect",
-        Some(&json!({ "raw_text": rune_raw })),
+        &json!({ "raw_text": rune_raw }),
     );
     assert_eq!(rune_resp.status, 200, "body={}", rune_resp.text());
     let rune_json = rune_resp.json();
@@ -4322,20 +4121,18 @@ Breach Precursor Tablet
     );
 
     let helm_raw = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
-    let gear_resp = http_request(
+    let gear_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-clip/clipboard-inspect",
-        Some(&json!({ "raw_text": helm_raw })),
+        &json!({ "raw_text": helm_raw }),
     );
     assert_eq!(gear_resp.status, 200, "body={}", gear_resp.text());
     assert_eq!(gear_resp.json()["result_kind"], "item");
 
-    let noise_resp = http_request(
+    let noise_resp = http_post(
         addr,
-        "POST",
         "/api/characters/shadow-clip/clipboard-inspect",
-        Some(&json!({ "raw_text": "hello world not an item" })),
+        &json!({ "raw_text": "hello world not an item" }),
     );
     assert_eq!(noise_resp.status, 400, "body={}", noise_resp.text());
 
@@ -4417,10 +4214,9 @@ Recurve Bow
         dex_val: 45.0,
         int_val: 29.0,
         spirit_total: 30.0,
-        spirit_unreserved: 0.0,
         evasion: 180.0,
-        armour: 0.0,
         energy_shield: 45.0,
+        ..Default::default()
     };
     let view = poe2lab::ui::skill_roadmap::build_skill_roadmap_sync(
         dir.path(),
@@ -4926,11 +4722,10 @@ fn live_flasks_and_charms_stay_off_until_the_player_claims_uptime() {
     let srv = TestUiServer::start(paths.clone());
     let addr = srv.addr;
 
-    let init = http_request(
+    let init = http_post(
         addr,
-        "POST",
         "/api/characters/uptime-e2e/live/init",
-        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
+        &json!({ "mode": "fresh", "milestone": "act1" }),
     );
     assert_eq!(init.status, 200, "body={}", init.text());
 
@@ -4939,12 +4734,7 @@ fn live_flasks_and_charms_stay_off_until_the_player_claims_uptime() {
         json!({ "raw_text": MANA_FLASK, "slot": "Flask 2", "milestone": "act1" }),
         json!({ "raw_text": CHARM, "slot": "Charm 1", "milestone": "act1" }),
     ] {
-        let eq = http_request(
-            addr,
-            "POST",
-            "/api/characters/uptime-e2e/live/equip",
-            Some(&body),
-        );
+        let eq = http_post(addr, "/api/characters/uptime-e2e/live/equip", &body);
         assert_eq!(eq.status, 200, "body={}", eq.text());
     }
 
@@ -4970,12 +4760,7 @@ fn live_flasks_and_charms_stay_off_until_the_player_claims_uptime() {
         spec_after_equip.uptime_claims
     );
 
-    let ov_off = http_request(
-        addr,
-        "GET",
-        "/api/characters/uptime-e2e/overview?milestone=act1",
-        None,
-    );
+    let ov_off = http_get(addr, "/api/characters/uptime-e2e/overview?milestone=act1");
     assert_eq!(ov_off.status, 200, "body={}", ov_off.text());
     let ov_off_json = ov_off.json();
     assert!(
@@ -4993,11 +4778,10 @@ fn live_flasks_and_charms_stay_off_until_the_player_claims_uptime() {
         .as_f64()
         .expect("total_ehp off");
 
-    let eval_resp = http_request(
+    let eval_resp = http_post(
         addr,
-        "POST",
         "/api/characters/uptime-e2e/item-eval",
-        Some(&json!({ "raw_text": CHARM })),
+        &json!({ "raw_text": CHARM }),
     );
     assert_eq!(eval_resp.status, 200, "body={}", eval_resp.text());
     let eval_json = eval_resp.json();
@@ -5011,11 +4795,10 @@ fn live_flasks_and_charms_stay_off_until_the_player_claims_uptime() {
     );
 
     let live_before_reject = fs::read_to_string(&live_path).expect("read live.toml before reject");
-    let reject = http_request(
+    let reject = http_post(
         addr,
-        "POST",
         "/api/characters/uptime-e2e/live/uptime",
-        Some(&json!({ "slot": "Charm 1", "uptime": 0.5, "milestone": "act1" })),
+        &json!({ "slot": "Charm 1", "uptime": 0.5, "milestone": "act1" }),
     );
     assert_eq!(reject.status, 400, "body={}", reject.text());
     assert_eq!(
@@ -5024,23 +4807,19 @@ fn live_flasks_and_charms_stay_off_until_the_player_claims_uptime() {
         "rejected uptime must leave live.toml unchanged"
     );
 
-    let claim = http_request(
+    let claim = http_post(
         addr,
-        "POST",
         "/api/characters/uptime-e2e/live/uptime",
-        Some(&json!({ "slot": "Charm 1", "uptime": 0.8, "milestone": "act1" })),
+        &json!({ "slot": "Charm 1", "uptime": 0.8, "milestone": "act1" }),
     );
     assert_eq!(claim.status, 200, "body={}", claim.text());
     let claim_json = claim.json();
-    let expected_claim = vec![UptimeClaim {
-        var: "Charm 1".to_string(),
-        value: ConfigValue::Bool(true),
-        source: ClaimSource {
-            kind: "charm".to_string(),
-            id: "live_charm_1".to_string(),
-        },
-        uptime: 0.8,
-    }];
+    let expected_claim = vec![common::uptime_claim(
+        "Charm 1",
+        "charm",
+        "live_charm_1",
+        0.8,
+    )];
     let spec_claimed = BuildSpec::from_file(&live_path).expect("load live.toml after claim");
     assert!(slot_active(&spec_claimed, "Charm 1"));
     assert_eq!(spec_claimed.uptime_claims, expected_claim);
@@ -5064,40 +4843,36 @@ fn live_flasks_and_charms_stay_off_until_the_player_claims_uptime() {
         "claimed charm must have no pass 2 error findings"
     );
 
-    let recopy = http_request(
+    let recopy = http_post(
         addr,
-        "POST",
         "/api/characters/uptime-e2e/live/equip",
-        Some(&json!({ "raw_text": CHARM, "slot": "Charm 1", "milestone": "act1" })),
+        &json!({ "raw_text": CHARM, "slot": "Charm 1", "milestone": "act1" }),
     );
     assert_eq!(recopy.status, 200, "body={}", recopy.text());
     let spec_recopy = BuildSpec::from_file(&live_path).expect("load live.toml after recopy");
     assert!(slot_active(&spec_recopy, "Charm 1"));
     assert_eq!(spec_recopy.uptime_claims, expected_claim);
 
-    let replace = http_request(
+    let replace = http_post(
         addr,
-        "POST",
         "/api/characters/uptime-e2e/live/equip",
-        Some(&json!({ "raw_text": NORMAL_CHARM, "slot": "Charm 1", "milestone": "act1" })),
+        &json!({ "raw_text": NORMAL_CHARM, "slot": "Charm 1", "milestone": "act1" }),
     );
     assert_eq!(replace.status, 200, "body={}", replace.text());
     let spec_replaced = BuildSpec::from_file(&live_path).expect("load live.toml after replace");
     assert!(!slot_active(&spec_replaced, "Charm 1"));
     assert!(spec_replaced.uptime_claims.is_empty());
 
-    let re_claim = http_request(
+    let re_claim = http_post(
         addr,
-        "POST",
         "/api/characters/uptime-e2e/live/uptime",
-        Some(&json!({ "slot": "Charm 1", "uptime": 0.9, "milestone": "act1" })),
+        &json!({ "slot": "Charm 1", "uptime": 0.9, "milestone": "act1" }),
     );
     assert_eq!(re_claim.status, 200, "body={}", re_claim.text());
-    let unequip = http_request(
+    let unequip = http_post(
         addr,
-        "POST",
         "/api/characters/uptime-e2e/live/equip",
-        Some(&json!({ "slot": "Charm 1", "unequip": true, "milestone": "act1" })),
+        &json!({ "slot": "Charm 1", "unequip": true, "milestone": "act1" }),
     );
     assert_eq!(unequip.status, 200, "body={}", unequip.text());
     let spec_unequipped = BuildSpec::from_file(&live_path).expect("load live.toml after unequip");

@@ -1934,12 +1934,8 @@ fn item_eval_active_charm_in_spec_does_not_double_toggle() {
         key: "active-ruby-charm".to_string(),
         slot: Some("Charm 1".to_string()),
         active: true,
-        build_enabler: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        mod_ranges: Default::default(),
         raw: "Rarity: NORMAL\nRuby Charm\nLevelReq: 5\nImplicits: 1\nUsed when you take Fire damage from a Hit\n".to_string(),
+        ..Default::default()
     });
     let dir = tempdir().expect("tempdir");
     let tmp_spec = dir.path().join("shadow_active_ruby.toml");
