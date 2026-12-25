@@ -9,8 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub use super::client_log_discover::{
-    CLIENT_TXT_ENV, DEFAULT_STEAM_VDF_PATH, discover_client_txt, discover_client_txt_with,
-    parse_steam_library_folders_vdf,
+    discover_client_txt, discover_client_txt_with, parse_steam_library_folders_vdf,
 };
 use super::client_log_parse::is_valid_scene_name;
 pub use super::client_log_parse::{infer_milestone_from_area, parse_client_log_line};

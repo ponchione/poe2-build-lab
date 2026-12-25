@@ -9,14 +9,11 @@ use crate::pob::PobSupervisor;
 
 use super::gem_clipboard_parse::probe_alternative_support;
 pub use super::gem_clipboard_parse::{
-    GemKind, ParsedCutGem, ParsedUncutGem, SupportProbeResult, parse_cut_gem_text,
-    parse_uncut_gem_text,
+    GemKind, ParsedCutGem, SupportProbeResult, parse_cut_gem_text,
 };
 pub use super::gem_db::{DbGemRecord, lookup_gem_in_db};
 use super::gem_db::{resolve_gem_cached, resolve_group_active_and_label};
-pub use super::uncut_gem_eval::{
-    UncutGemClipboardReport, UncutGemRecommendation, evaluate_uncut_gem_clipboard,
-};
+pub use super::uncut_gem_eval::{UncutGemClipboardReport, evaluate_uncut_gem_clipboard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

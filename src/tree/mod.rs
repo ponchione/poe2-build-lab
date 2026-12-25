@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{InputFormat, load_buildspec_input};
 use crate::config::{UpstreamPins, WorkspacePaths};
 
-pub use graph::{AscendancyTreeInfo, ClassTreeInfo, PassiveGraph, PassiveNode, VariantRequirement};
+pub use graph::{AscendancyTreeInfo, ClassTreeInfo, PassiveGraph, PassiveNode};
 pub use legality::{
     EngineTreeGrants, PointBudgetSummary, TreeValidationReport, TreeViolation, ViolationCode,
     validate_tree, validate_tree_inferred,

@@ -12,8 +12,7 @@ use super::waystone_modmap::ModMapCatalog;
 use super::waystone_parse::{ParsedWaystone, parse_waystone_text};
 use super::waystone_rules::analyze_waystone_mod;
 
-pub use super::waystone_modmap::ModMapEntry;
-pub use super::waystone_parse::{ParsedWaystoneMod, normalize_waystone_mod_line};
+pub use super::waystone_parse::normalize_waystone_mod_line;
 
 pub const WAYSTONE_DEFENSE_OUTPUT_KEYS: &[&str] = &[
     "Life",

@@ -22,7 +22,6 @@ use super::supports_meta::{
     apply_group_stat_set_override, extract_string_array, resolve_skill_entity_json,
 };
 
-pub use super::supports_meta::is_conditional_support_text;
 pub use crate::db::does_type_expression_match;
 
 /// Primary DPS metric used to rank candidate support gems (§6.10).

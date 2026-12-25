@@ -63,11 +63,11 @@ pub use display_config::{
 };
 pub use gem_clipboard::{
     GemAdviceStatus, GemKind, evaluate_cut_gem_clipboard, evaluate_uncut_gem_clipboard,
-    lookup_gem_in_db, parse_cut_gem_text,
+    parse_cut_gem_text,
 };
 pub use hud_overlay::{
-    DEFAULT_HUD_DURATION_MS, DEFAULT_HUD_OPACITY, HudChime, HudCorner, HudDispatchOptions,
-    HudOverlayBridge, HudToastKind, HudToastMessage, HudTone, default_hud_test_toast,
+    DEFAULT_HUD_OPACITY, HudChime, HudCorner, HudDispatchOptions, HudOverlayBridge, HudToastKind,
+    HudToastMessage, HudTone, default_hud_test_toast,
 };
 pub use item_deltas::{
     AttributeDeltas, DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas,

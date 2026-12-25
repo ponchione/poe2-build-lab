@@ -16,11 +16,11 @@ use crate::copilot::{
 use crate::eval::UpstreamPins;
 
 use super::companion_hud::CompanionHudManager;
-pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionRequest};
+pub use super::companion_routes::UpdateCompanionRequest;
 use super::companion_types::CompanionInner;
 pub use super::companion_types::{
-    BuildAutoInstallEvent, CompanionSseEvent, CompanionStatus, CompanionZone, PendingPassive,
-    PendingShareCode, PendingTreeResync,
+    BuildAutoInstallEvent, CompanionSseEvent, CompanionStatus, CompanionZone, PendingShareCode,
+    PendingTreeResync,
 };
 use super::hot_reload::generate_boot_id;
 use super::lock_unpoisoned;

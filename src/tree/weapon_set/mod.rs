@@ -17,6 +17,6 @@ pub use branches::enumerate_set0_leaf_branches;
 pub use optimize::optimize_weapon_set_split;
 pub(crate) use types::RemovableBranch;
 pub use types::{
-    LeafBranchCandidate, WeaponSetMoveKind, WeaponSetSplitMove, WeaponSetSplitOptions,
-    WeaponSetSplitReport, WeaponSetSplitResources, WsExpansionBundle,
+    WeaponSetMoveKind, WeaponSetSplitOptions, WeaponSetSplitReport, WeaponSetSplitResources,
+    WsExpansionBundle,
 };

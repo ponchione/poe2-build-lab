@@ -12,7 +12,7 @@ use super::item_eval::slot_weapon_set;
 use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession, primary_weapon_set_and_group};
 use super::item_text::{display_name_from_header, split_block};
 pub use super::rune_db::{
-    DbRuneRecord, ParsedSocketable, RuneSlotMod, apply_rune_to_item_raw, lookup_rune_in_db,
+    DbRuneRecord, ParsedSocketable, apply_rune_to_item_raw, lookup_rune_in_db,
 };
 use super::rune_db::{match_rune_slot_mod, resolve_item_augment_info};
 

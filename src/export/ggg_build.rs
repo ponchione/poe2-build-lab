@@ -10,7 +10,7 @@ use crate::tree::PassiveGraph;
 
 pub use super::ggg_item_text::format_item_additional_text;
 use super::ggg_item_text::{format_parsed_item_additional_text, parse_item_text};
-pub use crate::db::{ExportIndex, GemDbRecord, InventorySlotMapping, PassiveDbRecord};
+pub use crate::db::{ExportIndex, GemDbRecord};
 
 /// Top-level GGG PoE 2 `.build` v1 JSON document (§2.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
