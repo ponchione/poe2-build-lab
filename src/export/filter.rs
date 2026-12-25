@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, load_buildspec_input};
 use crate::character::store::write_file_atomic;
+use crate::character::validate::non_empty_trimmed;
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::guardrails::MilestonesFile;
@@ -18,7 +19,7 @@ use super::filter_loot::append_loot;
 use super::filter_style::{FilterLegendEntry, RuleSet, UNKNOWN};
 use super::filter_syntax::validate_filter_syntax;
 use super::ggg_item_text::parse_item_text;
-use super::install::{normalize_install_path, resolve_build_planner_dir};
+use super::install::{install_path_from_env, normalize_install_path, resolve_build_planner_dir};
 use super::staging::sanitize_filename_component;
 
 pub const FILTER_DIR_ENV: &str = "POE2LAB_FILTER_DIR";
@@ -246,12 +247,8 @@ pub fn resolve_poe2_filter_dir(
         let (norm, _) = normalize_install_path(&dir.to_string_lossy());
         return Ok(norm);
     }
-    if let Ok(env_val) = std::env::var(FILTER_DIR_ENV) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            let (norm, _) = normalize_install_path(trimmed);
-            return Ok(norm);
-        }
+    if let Some((dir, _)) = install_path_from_env(FILTER_DIR_ENV) {
+        return Ok(dir);
     }
     let bp = resolve_build_planner_dir(paths, None)?;
     let parent = bp
@@ -334,25 +331,13 @@ pub fn run_filter_export(
     let db = IndexDb::open_readonly(&db_path)?;
     let loaded = load_buildspec_input(spec_input, opts.milestone.as_deref(), Some(paths))?;
     let milestones = MilestonesFile::load_from_workspace(paths)?;
-    let milestone = opts
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let m = loaded.spec.meta.milestone.trim();
-            (!m.is_empty()).then_some(m)
-        })
+    let milestone = non_empty_trimmed(opts.milestone.as_deref())
+        .or(non_empty_trimmed(Some(&loaded.spec.meta.milestone)))
         .unwrap_or(&milestones.default_milestone)
         .to_string();
     let level = opts.level_override.unwrap_or(loaded.spec.character.level);
-    let slug = slug_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let s = loaded.spec.meta.slug.trim();
-            (!s.is_empty()).then_some(s)
-        })
+    let slug = non_empty_trimmed(slug_override)
+        .or(non_empty_trimmed(Some(&loaded.spec.meta.slug)))
         .unwrap_or("unnamed-build");
     run_filter_export_with_db(paths, &loaded.spec, &db, slug, level, &milestone, opts)
 }

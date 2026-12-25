@@ -1,12 +1,12 @@
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::Args;
 
-use super::{SpecTargetArgs, StrictWsPoolArgs, WorkerTimeoutArgs60, emit_status, short_rev};
-use crate::character::resolve_spec_target;
+use super::{
+    SpecTargetArgs, StrictWsPoolArgs, WorkerTimeoutArgs60, emit_status, legal_label, print_upstream,
+};
 use crate::config::WorkspacePaths;
 use crate::copilot::MetricDelta;
 use crate::guardrails::FindingSeverity;
@@ -106,14 +106,6 @@ pub struct CommonTreeOptArgs {
     pub timeouts: WorkerTimeoutArgs60,
 }
 
-fn ascendancy_mode(enumerate: bool) -> AscendancyMode {
-    if enumerate {
-        AscendancyMode::Enumerate
-    } else {
-        AscendancyMode::FromSpec
-    }
-}
-
 #[derive(Debug, Args)]
 pub struct SolveTreeArgs {
     #[command(flatten)]
@@ -184,11 +176,7 @@ pub fn run_solve_tree_cli(
     json_output: bool,
 ) -> Result<ExitCode> {
     let c = args.common;
-    let target = resolve_spec_target(
-        paths,
-        c.target.spec.as_deref(),
-        c.target.char_slug.as_deref(),
-    )?;
+    let target = c.target.resolve(paths)?;
     let (boot_timeout, request_timeout) = c.timeouts.durations();
     let opts = SolveTreeOptions {
         profile: c.profile.or(target.default_profile),
@@ -196,8 +184,8 @@ pub fn run_solve_tree_cli(
         seed: c.seed,
         exploration_noise: c.exploration_noise,
         extra_required: c.extra_required,
-        blocked_nodes: c.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode: ascendancy_mode(c.enumerate_ascendancy),
+        blocked_nodes: c.blocked_nodes.into_iter().collect(),
+        ascendancy_mode: AscendancyMode::from_enumerate_flag(c.enumerate_ascendancy),
         include_unverified_ascendancy: c.include_unverified_ascendancy,
         backbone_only: args.backbone_only,
         max_bundle_cost: c.max_bundle_cost,
@@ -230,11 +218,7 @@ pub fn run_optimize_cli(
     json_output: bool,
 ) -> Result<ExitCode> {
     let c = args.common;
-    let target = resolve_spec_target(
-        paths,
-        c.target.spec.as_deref(),
-        c.target.char_slug.as_deref(),
-    )?;
+    let target = c.target.resolve(paths)?;
     let (boot_timeout, request_timeout) = c.timeouts.durations();
     let strict_ws_pool = c.strict_ws.enabled();
     let opts = OptimizeOptions {
@@ -243,8 +227,8 @@ pub fn run_optimize_cli(
         seed: c.seed,
         exploration_noise: c.exploration_noise,
         extra_required: c.extra_required,
-        blocked_nodes: c.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode: ascendancy_mode(c.enumerate_ascendancy),
+        blocked_nodes: c.blocked_nodes.into_iter().collect(),
+        ascendancy_mode: AscendancyMode::from_enumerate_flag(c.enumerate_ascendancy),
         include_unverified_ascendancy: c.include_unverified_ascendancy,
         max_bundle_cost: c.max_bundle_cost,
         max_candidates_per_step: c.max_candidates,
@@ -294,11 +278,7 @@ fn print_solve_tree_pretty(r: &SolveTreeReport) {
         r.profile, r.milestone, r.seed
     );
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
-    println!(
-        "  upstream:   pob2={} skilltree={}",
-        short_rev(&r.upstream.pob2_rev),
-        short_rev(&r.upstream.skilltree_rev)
-    );
+    print_upstream(&r.upstream);
     if let Some(reason) = &r.aborted_reason {
         println!("  ABORTED:    {reason}");
         return;
@@ -353,11 +333,7 @@ fn print_solve_tree_pretty(r: &SolveTreeReport) {
         );
     }
     let b = &r.tree_legality.budget;
-    let legal = if r.tree_legality.legal {
-        "LEGAL"
-    } else {
-        "ILLEGAL"
-    };
+    let legal = legal_label(r.tree_legality.legal);
     println!(
         "  tree:       {legal} (total={}/{}, set0={}, ws1={}, ws2={}, ws3={}, asc={}/{})",
         b.total_points_used,
@@ -396,11 +372,7 @@ fn print_optimize_pretty(r: &OptimizeReport) {
         r.profile, r.milestone, r.seed
     );
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
-    println!(
-        "  upstream:   pob2={} skilltree={}",
-        short_rev(&r.upstream.pob2_rev),
-        short_rev(&r.upstream.skilltree_rev)
-    );
+    print_upstream(&r.upstream);
     if let Some(reason) = &r.aborted_reason {
         println!("  ABORTED:    {reason}");
         return;
@@ -486,11 +458,7 @@ fn print_optimize_pretty(r: &OptimizeReport) {
         );
         let pf = |ok: bool| if ok { "PASS" } else { "FAIL" };
         let b = &r.tree_legality.budget;
-        let legal = if r.tree_legality.legal {
-            "LEGAL"
-        } else {
-            "ILLEGAL"
-        };
+        let legal = legal_label(r.tree_legality.legal);
         println!(
             "  audit:      full={} (target={}, starter={}) | tree={legal} (total={}/{}, asc={}/{})",
             pf(obj.passed_full_audit),

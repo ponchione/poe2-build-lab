@@ -13,18 +13,14 @@ pub(super) fn tool_def(
 ) -> ToolDefinition {
     let map: JsonMap<String, JsonValue> =
         props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-    let mut schema = JsonMap::from_iter([
-        ("type".into(), json!("object")),
-        ("properties".into(), JsonValue::Object(map)),
-        ("additionalProperties".into(), json!(false)),
-    ]);
+    let mut schema = json!({ "type": "object", "properties": map, "additionalProperties": false });
     if !required.is_empty() {
-        schema.insert("required".into(), json!(required));
+        schema["required"] = json!(required);
     }
     ToolDefinition {
         name: name.into(),
         description: description.into(),
-        input_schema: JsonValue::Object(schema),
+        input_schema: schema,
     }
 }
 
@@ -55,27 +51,19 @@ pub(super) fn p_u32s(k: &'static str, d: &str) -> Prop {
         json!({ "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": d }),
     )
 }
-pub(super) fn p_enum(k: &'static str, vals: &[&str], def: Option<&str>, d: &str) -> Prop {
-    let mut m = JsonMap::from_iter([
-        ("type".into(), json!("string")),
-        ("enum".into(), json!(vals)),
-        ("description".into(), json!(d)),
-    ]);
+fn with_default(mut schema: JsonValue, def: Option<impl Into<JsonValue>>) -> JsonValue {
     if let Some(v) = def {
-        m.insert("default".into(), json!(v));
+        schema["default"] = v.into();
     }
-    (k, JsonValue::Object(m))
+    schema
+}
+pub(super) fn p_enum(k: &'static str, vals: &[&str], def: Option<&str>, d: &str) -> Prop {
+    let schema = json!({ "type": "string", "enum": vals, "description": d });
+    (k, with_default(schema, def))
 }
 pub(super) fn p_int(k: &'static str, min: u64, def: Option<u64>, d: &str) -> Prop {
-    let mut m = JsonMap::from_iter([
-        ("type".into(), json!("integer")),
-        ("minimum".into(), json!(min)),
-        ("description".into(), json!(d)),
-    ]);
-    if let Some(v) = def {
-        m.insert("default".into(), json!(v));
-    }
-    (k, JsonValue::Object(m))
+    let schema = json!({ "type": "integer", "minimum": min, "description": d });
+    (k, with_default(schema, def))
 }
 pub(super) fn p_ws() -> Prop {
     (

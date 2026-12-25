@@ -5,7 +5,6 @@ use anyhow::Result;
 use clap::Args;
 
 use super::{BuildTargetArgs, WorkerTimeoutArgs, emit};
-use crate::character::resolve_live_spec_target;
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     WaystoneEvalReport, evaluate_waystone_with_supervisor, read_item_from_clipboard,
@@ -36,11 +35,7 @@ pub struct WaystoneEvalArgs {
 }
 
 pub fn run(paths: &WorkspacePaths, args: WaystoneEvalArgs, json_output: bool) -> Result<ExitCode> {
-    let target = resolve_live_spec_target(
-        paths,
-        args.target.build.as_deref(),
-        args.target.char_slug.as_deref(),
-    )?;
+    let target = args.target.resolve_live(paths)?;
     let (boot_timeout, request_timeout) = args.timeouts.durations();
     let milestone = args.milestone.or(target.default_milestone);
     let raw_text = if args.clipboard {
@@ -60,8 +55,7 @@ pub fn run(paths: &WorkspacePaths, args: WaystoneEvalArgs, json_output: bool) ->
         &raw_text,
     );
     let _ = sup.shutdown();
-    emit(&report?, json_output, print_waystone_pretty)?;
-    Ok(ExitCode::SUCCESS)
+    emit(&report?, json_output, print_waystone_pretty)
 }
 
 fn print_waystone_pretty(r: &WaystoneEvalReport) {

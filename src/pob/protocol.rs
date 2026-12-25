@@ -225,46 +225,35 @@ impl AppliedStateReport {
                 parts.push(format!("{label}: {}", items.join("; ")));
             }
         }
-        let mut push_dbg = |label: &str, items: &dyn std::fmt::Debug, empty: bool| {
-            if !empty {
-                parts.push(format!("{label}={items:?}"));
-            }
-        };
-        push_dbg(
-            "dropped_passives",
-            &self.dropped_passives,
-            self.dropped_passives.is_empty(),
-        );
-        push_dbg(
+        push_list(&mut parts, "dropped_passives", &self.dropped_passives);
+        push_list(
+            &mut parts,
             "weapon_set_mismatches",
             &self.weapon_set_mismatches,
-            self.weapon_set_mismatches.is_empty(),
         );
-        push_dbg(
+        push_list(
+            &mut parts,
             "illegal_weapon_set_nodes",
             &self.illegal_weapon_set_nodes,
-            self.illegal_weapon_set_nodes.is_empty(),
         );
-        push_dbg(
+        push_list(
+            &mut parts,
             "unassigned_attribute_nodes",
             &self.unassigned_attribute_nodes,
-            self.unassigned_attribute_nodes.is_empty(),
         );
-        push_dbg(
-            "unresolved_gems",
-            &self.unresolved_gems,
-            self.unresolved_gems.is_empty(),
-        );
-        push_dbg(
-            "unequipped_items",
-            &self.unequipped_items,
-            self.unequipped_items.is_empty(),
-        );
+        push_list(&mut parts, "unresolved_gems", &self.unresolved_gems);
+        push_list(&mut parts, "unequipped_items", &self.unequipped_items);
         if parts.is_empty() {
             "none".to_string()
         } else {
             parts.join(", ")
         }
+    }
+}
+
+fn push_list<T: std::fmt::Debug>(parts: &mut Vec<String>, label: &str, items: &[T]) {
+    if !items.is_empty() {
+        parts.push(format!("{label}={items:?}"));
     }
 }
 

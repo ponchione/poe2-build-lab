@@ -5,9 +5,9 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Args;
 
-use super::{SpecTargetArgs, StrictWsPoolArgs, emit, short_rev};
+use super::{SpecTargetArgs, StrictWsPoolArgs, emit, legal_label, print_upstream};
 use crate::buildspec::load_buildspec_input;
-use crate::character::{CharacterProfile, character_dir, live_spec_path, resolve_spec_target};
+use crate::character::{CharacterProfile, character_dir, live_spec_path};
 use crate::config::WorkspacePaths;
 use crate::export::{
     ExportOptions, ExportReport, FilterExportOptions, FilterExportReport, FilterStrictness,
@@ -68,15 +68,11 @@ pub struct ExportArgs {
 }
 
 pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Result<ExitCode> {
-    let target = resolve_spec_target(
-        paths,
-        args.target.spec.as_deref(),
-        args.target.char_slug.as_deref(),
-    )?;
+    let target = args.target.resolve(paths)?;
     let default_out = target
         .slug
         .as_deref()
-        .map(|slug| Ok::<_, anyhow::Error>(character_dir(paths, slug)?.join("export")))
+        .map(|slug| character_dir(paths, slug).map(|dir| dir.join("export")))
         .transpose()?;
     if args.filter {
         let live = target.character.as_ref();
@@ -104,8 +100,7 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
             strictness: args.strictness,
         };
         let report = run_filter_export(paths, &target.input, target.slug.as_deref(), &fopts)?;
-        emit(&report, json_output, print_filter_pretty)?;
-        return Ok(ExitCode::SUCCESS);
+        return emit(&report, json_output, print_filter_pretty);
     }
     let opts = ExportOptions {
         out_dir: args.out.or(default_out),
@@ -124,8 +119,7 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
     };
 
     let report = run_export_with_legality(paths, &target.input, &opts, args.allow_illegal)?;
-    emit(&report, json_output, print_export_pretty)?;
-    Ok(ExitCode::SUCCESS)
+    emit(&report, json_output, print_export_pretty)
 }
 
 /// What to look for in each slot, measured on the character's live gear as the Gear tab does.
@@ -155,11 +149,7 @@ fn print_export_pretty(r: &ExportReport) {
         r.slug, r.target_milestone, r.staging_mode
     );
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
-    println!(
-        "  upstream:   pob2={} skilltree={}",
-        short_rev(&r.upstream.pob2_rev),
-        short_rev(&r.upstream.skilltree_rev)
-    );
+    print_upstream(&r.upstream);
     println!("  out_dir:    {}", r.out_dir);
     println!(
         "  share_code: {} ({} chars)",
@@ -173,7 +163,7 @@ fn print_export_pretty(r: &ExportReport) {
             file.filename,
             file.milestone,
             file.level,
-            if file.tree_legal { "LEGAL" } else { "ILLEGAL" },
+            legal_label(file.tree_legal),
             file.passives_count,
             file.skills_count,
             file.inventory_slots_count,

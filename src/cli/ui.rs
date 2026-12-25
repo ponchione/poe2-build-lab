@@ -59,7 +59,7 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
         let state = AppState::initialize(paths.clone(), boot_timeout, request_timeout)?;
         let report = export_standalone_html(&state, &export_path, args.char_slug.as_deref())?;
         shutdown_state(state);
-        emit(&report, json_output, |r| {
+        return emit(&report, json_output, |r| {
             println!(
                 "Exported offline UI snapshot: {} ({} bytes, {} character(s), active={})",
                 r.output_path,
@@ -67,8 +67,7 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
                 r.characters_embedded,
                 r.active_slug.as_deref().unwrap_or("none")
             );
-        })?;
-        return Ok(ExitCode::SUCCESS);
+        });
     }
 
     if let Some(slug) = args

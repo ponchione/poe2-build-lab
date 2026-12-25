@@ -57,8 +57,7 @@ pub fn run(paths: &WorkspacePaths, args: WatchArgs, json_output: bool) -> Result
 
     if let Some(dir) = args.from_dir.as_deref() {
         let report = run_watch_dir(paths, dir, &opts, boot_timeout, request_timeout)?;
-        emit(&report, json_output, print_watch_dir_pretty)?;
-        return Ok(ExitCode::SUCCESS);
+        return emit(&report, json_output, print_watch_dir_pretty);
     }
 
     if args.once {

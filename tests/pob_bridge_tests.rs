@@ -712,9 +712,9 @@ fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
     let mut worker =
         poe2lab::pob::PobWorker::spawn(&paths, Duration::from_secs(30)).expect("spawn raw worker");
     let unknown_err = worker
-        .call(
+        .call_typed::<_, serde_json::Value>(
             "does_not_exist",
-            serde_json::json!({}),
+            &serde_json::json!({}),
             Duration::from_secs(5),
         )
         .expect_err("unknown method must return error");
@@ -727,10 +727,11 @@ fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
         .expect("raw load");
     assert_eq!(loaded_raw.state_id, loaded.state_id);
     let stale_err = worker
-        .eval(
+        .eval_with_options(
             loaded_raw.state_id + 99,
             None,
             None,
+            &Default::default(),
             Duration::from_secs(10),
         )
         .expect_err("stale state_id must fail");

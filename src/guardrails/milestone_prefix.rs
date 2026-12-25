@@ -65,7 +65,7 @@ pub(crate) fn build_derived_prefix_spec_with_options(
 
     milestone
         .to_milestone_context()
-        .strip_milestone_owned_config(&mut derived.config);
+        .strip_milestone_env_config(&mut derived.config);
 
     let Some(class_info) = graph.class(&derived.character.class) else {
         bail!(

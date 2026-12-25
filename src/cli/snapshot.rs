@@ -94,11 +94,11 @@ pub fn run(paths: &WorkspacePaths, args: SnapshotArgs, json_output: bool) -> Res
                 boot_timeout,
                 request_timeout,
             )?;
-            emit(&report, json_output, print_save_pretty)?;
+            emit(&report, json_output, print_save_pretty)
         }
         SnapshotSubcommand::List(list_args) => {
             let report = list_snapshots(paths, list_args.char_slug.as_deref())?;
-            emit(&report, json_output, print_list_pretty)?;
+            emit(&report, json_output, print_list_pretty)
         }
         SnapshotSubcommand::Diff(diff_args) => {
             let (boot_timeout, request_timeout) = diff_args.timeouts.durations();
@@ -113,11 +113,9 @@ pub fn run(paths: &WorkspacePaths, args: SnapshotArgs, json_output: bool) -> Res
                 boot_timeout,
                 request_timeout,
             )?;
-            emit(&report, json_output, print_diff_pretty)?;
+            emit(&report, json_output, print_diff_pretty)
         }
     }
-
-    Ok(ExitCode::SUCCESS)
 }
 
 fn print_save_pretty(r: &SaveSnapshotReport) {

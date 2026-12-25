@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -44,7 +43,7 @@ use super::schema::{
 use super::validation::{
     DispatchRes, exec_json, invalid_arg, parse_tool_args, resolve_mcp_target, validate_enum_opt,
     validate_exploration_noise, validate_non_empty, validate_positive, validate_positive_opt,
-    validate_slug, validate_slug_opt, validate_weapon_set_opt,
+    validate_slug, validate_slug_opt, validate_target_args, validate_weapon_set_opt,
 };
 
 /// Canonical ordered list of all 20 MCP tools exposed by `poe2lab mcp` (M6.2 + F12 + M8).
@@ -144,6 +143,15 @@ macro_rules! define_solver_args {
             request_timeout_secs: Option<u64>,
             $( $(#[$meta])* $field: $ty, )*
         }
+
+        impl $name {
+            fn validate_common(&self) -> DispatchRes<()> {
+                validate_enum_opt(self.profile.as_deref(), "profile", PROFILES)?;
+                validate_enum_opt(self.benchmark_jewel.as_deref(), "benchmark_jewel", JEWELS)?;
+                validate_exploration_noise(self.exploration_noise)?;
+                validate_positive_opt(self.request_timeout_secs, "request_timeout_secs")
+            }
+        }
     };
 }
 
@@ -158,13 +166,10 @@ struct DoctorToolArgs {
 #[serde(deny_unknown_fields)]
 struct QueryToolArgs {
     text: String,
-    #[serde(default)]
     kind: Option<String>,
-    #[serde(default)]
     scope: Option<String>,
     #[serde(default = "def_usize::<20>")]
     limit: usize,
-    #[serde(default)]
     db: Option<PathBuf>,
     #[serde(default)]
     detail: ReportDetail,
@@ -175,13 +180,10 @@ struct QueryToolArgs {
 struct NodeToolArgs {
     #[serde(deserialize_with = "deserialize_string_or_u64")]
     id_or_name: String,
-    #[serde(default)]
     class: Option<String>,
-    #[serde(default)]
     spec: Option<String>,
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
-    #[serde(default)]
     db: Option<PathBuf>,
 }
 
@@ -228,30 +230,22 @@ struct ItemEvalToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeathLogToolArgs {
-    #[serde(default)]
     build: Option<String>,
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
     damage_type: String,
     kind: String,
     source: String,
     #[serde(default)]
     area_mods: Vec<String>,
-    #[serde(default)]
     notes: Option<String>,
-    #[serde(default)]
     profile: Option<String>,
-    #[serde(default)]
     milestone: Option<String>,
-    #[serde(default)]
     slug: Option<String>,
-    #[serde(default)]
     audit_file: Option<PathBuf>,
-    #[serde(default)]
     log_file: Option<PathBuf>,
     #[serde(default)]
     no_eval: bool,
-    #[serde(default)]
     request_timeout_secs: Option<u64>,
 }
 
@@ -334,10 +328,6 @@ struct SnapshotDiffToolArgs {
 pub(crate) fn cached_tool_definitions() -> &'static [ToolDefinition] {
     static TOOL_DEFS: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     TOOL_DEFS.get_or_init(build_tool_definitions).as_slice()
-}
-
-pub fn list_tool_definitions() -> Vec<ToolDefinition> {
-    cached_tool_definitions().to_vec()
 }
 
 fn build_tool_definitions() -> Vec<ToolDefinition> {
@@ -725,26 +715,6 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-fn validate_solver_common(
-    profile: Option<&str>,
-    jewel: Option<&str>,
-    noise: f64,
-    timeout: Option<u64>,
-) -> DispatchRes<()> {
-    validate_enum_opt(profile, "profile", PROFILES)?;
-    validate_enum_opt(jewel, "benchmark_jewel", JEWELS)?;
-    validate_exploration_noise(noise)?;
-    validate_positive_opt(timeout, "request_timeout_secs")
-}
-
-fn ascendancy_mode(enumerate: bool) -> AscendancyMode {
-    if enumerate {
-        AscendancyMode::Enumerate
-    } else {
-        AscendancyMode::FromSpec
-    }
-}
-
 pub fn dispatch_tool(
     ctx: &mut ToolExecutionContext<'_>,
     name: &str,
@@ -773,7 +743,6 @@ pub fn dispatch_tool(
             let a: QueryToolArgs = parse_tool_args(name, args_value)?;
             validate_non_empty(&a.text, "text")?;
             validate_positive(a.limit as u64, "limit")?;
-            let detail = a.detail;
             exec_json(
                 ctx.ensure_db(a.db.as_deref())
                     .and_then(|db| {
@@ -786,19 +755,13 @@ pub fn dispatch_tool(
                             },
                         )
                     })
-                    .map(|r| detail.apply(r, QueryResponse::headline)),
+                    .map(|r| a.detail.apply(r, QueryResponse::headline)),
             )
         }
         "node" => {
             let a: NodeToolArgs = parse_tool_args(name, args_value)?;
             validate_non_empty(&a.id_or_name, "id_or_name")?;
-            if a.spec.is_some() && a.char_slug.is_some() {
-                return Err(invalid_arg("cannot specify both 'spec' and 'char'"));
-            }
-            if let Some(ref spec) = a.spec {
-                validate_non_empty(spec, "spec")?;
-            }
-            validate_slug_opt(a.char_slug.as_deref())?;
+            validate_target_args(a.spec.as_deref(), a.char_slug.as_deref(), "spec")?;
             exec_json(
                 ctx.ensure_db(a.db.as_deref())
                     .and_then(|db| db.inspect_node(&a.id_or_name, a.class.as_deref()))
@@ -815,13 +778,7 @@ pub fn dispatch_tool(
         "eval" => super::eval_audit::dispatch_eval(ctx, args_value),
         "check_tree" => {
             let a: CheckTreeToolArgs = parse_tool_args(name, args_value)?;
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.spec.as_deref(),
-                a.char_slug.as_deref(),
-                "spec",
-                false,
-            )?;
+            let target = resolve_mcp_target(ctx.paths, &a.spec, &a.char_slug, "spec", false)?;
             exec_json((|| {
                 let paths = ctx.paths;
                 let graph = ctx.ensure_graph()?;
@@ -833,20 +790,12 @@ pub fn dispatch_tool(
         "what_if" => super::what_if::dispatch(ctx, args_value),
         "export" => {
             let a: ExportToolArgs = parse_tool_args(name, args_value)?;
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.spec.as_deref(),
-                a.char_slug.as_deref(),
-                "spec",
-                false,
-            )?;
+            let target = resolve_mcp_target(ctx.paths, &a.spec, &a.char_slug, "spec", false)?;
             exec_json((|| {
                 let default_out = target
                     .slug
                     .as_deref()
-                    .map(|slug| {
-                        Ok::<_, anyhow::Error>(character_dir(ctx.paths, slug)?.join("export"))
-                    })
+                    .map(|slug| character_dir(ctx.paths, slug).map(|dir| dir.join("export")))
                     .transpose()?;
                 let opts = ExportOptions {
                     out_dir: a.out.or(default_out),
@@ -884,13 +833,7 @@ pub fn dispatch_tool(
                     "'item' cannot be '-' under MCP stdio transport; pass raw item text via 'item_text' instead",
                 ));
             }
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.build.as_deref(),
-                a.char_slug.as_deref(),
-                "build",
-                true,
-            )?;
+            let target = resolve_mcp_target(ctx.paths, &a.build, &a.char_slug, "build", true)?;
             exec_json(execute_item_eval(ctx, target, a))
         }
         "death_log" => {
@@ -902,13 +845,7 @@ pub fn dispatch_tool(
                 .map_err(|e| invalid_arg(e.to_string()))?;
             let kind =
                 DeathDamageKind::from_str(&a.kind).map_err(|e| invalid_arg(e.to_string()))?;
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.build.as_deref(),
-                a.char_slug.as_deref(),
-                "build",
-                true,
-            )?;
+            let target = resolve_mcp_target(ctx.paths, &a.build, &a.char_slug, "build", true)?;
             let opts = DeathLogOptions {
                 build_input: target.input,
                 damage_type,
@@ -927,39 +864,15 @@ pub fn dispatch_tool(
         }
         "solve_tree" => {
             let a: SolveTreeToolArgs = parse_tool_args(name, args_value)?;
-            validate_solver_common(
-                a.profile.as_deref(),
-                a.benchmark_jewel.as_deref(),
-                a.exploration_noise,
-                a.request_timeout_secs,
-            )?;
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.spec.as_deref(),
-                a.char_slug.as_deref(),
-                "spec",
-                false,
-            )?;
-            let detail = a.detail;
-            exec_json(execute_solve_tree(ctx, target, a, detail))
+            a.validate_common()?;
+            let target = resolve_mcp_target(ctx.paths, &a.spec, &a.char_slug, "spec", false)?;
+            exec_json(execute_solve_tree(ctx, target, a))
         }
         "optimize" => {
             let a: OptimizeToolArgs = parse_tool_args(name, args_value)?;
-            validate_solver_common(
-                a.profile.as_deref(),
-                a.benchmark_jewel.as_deref(),
-                a.exploration_noise,
-                a.request_timeout_secs,
-            )?;
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.spec.as_deref(),
-                a.char_slug.as_deref(),
-                "spec",
-                false,
-            )?;
-            let detail = a.detail;
-            exec_json(execute_optimize(ctx, target, a, detail))
+            a.validate_common()?;
+            let target = resolve_mcp_target(ctx.paths, &a.spec, &a.char_slug, "spec", false)?;
+            exec_json(execute_optimize(ctx, target, a))
         }
         "supports" => {
             let a: SupportsToolArgs = parse_tool_args(name, args_value)?;
@@ -971,13 +884,7 @@ pub fn dispatch_tool(
             validate_positive_opt(a.replace_gem.map(|v| v as u64), "replace_gem")?;
             validate_weapon_set_opt(a.weapon_set)?;
             validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.spec.as_deref(),
-                a.char_slug.as_deref(),
-                "spec",
-                false,
-            )?;
+            let target = resolve_mcp_target(ctx.paths, &a.spec, &a.char_slug, "spec", false)?;
             let detail = a.detail;
             exec_json(
                 execute_supports(ctx, target, a)
@@ -989,13 +896,7 @@ pub fn dispatch_tool(
             validate_weapon_set_opt(a.weapon_set)?;
             validate_positive_opt(a.group.map(|v| v as u64), "group")?;
             validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.spec.as_deref(),
-                a.char_slug.as_deref(),
-                "spec",
-                false,
-            )?;
+            let target = resolve_mcp_target(ctx.paths, &a.spec, &a.char_slug, "spec", false)?;
             let detail = a.detail;
             exec_json(
                 execute_sensitivity(ctx, target, a)
@@ -1005,7 +906,6 @@ pub fn dispatch_tool(
         "synergy" => {
             let a: SynergyToolArgs = parse_tool_args(name, args_value)?;
             validate_positive(a.limit as u64, "limit")?;
-            let detail = a.detail;
             exec_json(
                 ctx.ensure_db(a.db.as_deref())
                     .and_then(|db| {
@@ -1018,7 +918,7 @@ pub fn dispatch_tool(
                             },
                         )
                     })
-                    .map(|r| detail.apply(r, SynergyReport::headline)),
+                    .map(|r| a.detail.apply(r, SynergyReport::headline)),
             )
         }
         "radar" => {
@@ -1124,7 +1024,6 @@ fn execute_solve_tree(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
     a: SolveTreeToolArgs,
-    detail: ReportDetail,
 ) -> Result<Detailed<SolveTreeReport, SolveTreeHeadlineReport>> {
     let ms = a.milestone.or(target.default_milestone);
     let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
@@ -1134,8 +1033,8 @@ fn execute_solve_tree(
         seed: a.seed,
         exploration_noise: a.exploration_noise,
         extra_required: a.extra_required,
-        blocked_nodes: a.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode: ascendancy_mode(a.enumerate_ascendancy),
+        blocked_nodes: a.blocked_nodes.into_iter().collect(),
+        ascendancy_mode: AscendancyMode::from_enumerate_flag(a.enumerate_ascendancy),
         include_unverified_ascendancy: a.include_unverified_ascendancy,
         backbone_only: a.backbone_only,
         max_bundle_cost: a.max_bundle_cost,
@@ -1154,7 +1053,7 @@ fn execute_solve_tree(
     ctx.with_audit_resources(a.request_timeout_secs, |sup, res, _| {
         let graph = res.graph;
         solve_tree_with_supervisor(sup, res, loaded.source, loaded.format, &loaded.spec, &opts)
-            .map(|r| detail.apply(r, |r| r.headline(graph)))
+            .map(|r| a.detail.apply(r, |r| r.headline(graph)))
     })
 }
 
@@ -1162,7 +1061,6 @@ fn execute_optimize(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
     a: OptimizeToolArgs,
-    detail: ReportDetail,
 ) -> Result<Detailed<OptimizeReport, OptimizeHeadlineReport>> {
     let ms = a.milestone.or(target.default_milestone);
     let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
@@ -1172,8 +1070,8 @@ fn execute_optimize(
         seed: a.seed,
         exploration_noise: a.exploration_noise,
         extra_required: a.extra_required,
-        blocked_nodes: a.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode: ascendancy_mode(a.enumerate_ascendancy),
+        blocked_nodes: a.blocked_nodes.into_iter().collect(),
+        ascendancy_mode: AscendancyMode::from_enumerate_flag(a.enumerate_ascendancy),
         include_unverified_ascendancy: a.include_unverified_ascendancy,
         max_bundle_cost: a.max_bundle_cost,
         max_candidates_per_step: a.max_candidates,
@@ -1203,7 +1101,7 @@ fn execute_optimize(
     ctx.with_audit_resources(a.request_timeout_secs, |sup, res, _| {
         let graph = res.graph;
         optimize_spec_with_supervisor(sup, res, loaded.source, loaded.format, &loaded.spec, &opts)
-            .map(|r| detail.apply(r, |r| r.headline(graph)))
+            .map(|r| a.detail.apply(r, |r| r.headline(graph)))
     })
 }
 
@@ -1223,7 +1121,7 @@ mod tests {
         assert_eq!(first.len(), TOOL_NAMES.len());
         let names: Vec<&str> = first.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, TOOL_NAMES);
-        assert_eq!(list_tool_definitions().len(), TOOL_NAMES.len());
+        assert_eq!(cached_tool_definitions().len(), TOOL_NAMES.len());
 
         let paths = WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
             .expect("workspace paths");
@@ -1283,12 +1181,13 @@ mod tests {
             crate::character::write_live_spec_atomic(&temp_paths, &profile.slug, &live_spec)
                 .expect("write live");
 
-        let planned = resolve_mcp_target(&temp_paths, None, Some(&profile.slug), "spec", false)
+        let char_slug = Some(profile.slug.clone());
+        let planned = resolve_mcp_target(&temp_paths, &None, &char_slug, "spec", false)
             .expect("planned target");
         assert!(planned.input.ends_with("spec.toml"));
 
-        let live = resolve_mcp_target(&temp_paths, None, Some(&profile.slug), "build", true)
-            .expect("live target");
+        let live =
+            resolve_mcp_target(&temp_paths, &None, &char_slug, "build", true).expect("live target");
         assert_eq!(PathBuf::from(&live.input), live_path);
     }
 }

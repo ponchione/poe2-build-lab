@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::BuildSpecError;
 use super::milestones::default_milestone;
-use super::visitors::{nested_u32_map_serde, u32_map_opt_serde, u32_map_serde};
+use super::visitors::{deserialize_opt_u32_map, nested_u32_map_serde, u32_map_serde};
 
 /// Canonical PoB2 / GGG PoE 2 v1.0 class metadata, sourced from
 /// `vendor/PathOfBuilding-PoE2/src/TreeData/1_0/tree.lua`.
@@ -514,7 +514,7 @@ pub enum ConfigValue {
 /// Partial override spec for milestone variant files (`spec.<milestone>.toml` / `.json`).
 /// Any `Some(...)` field replaces the corresponding field in the base `BuildSpec`, while `None`
 /// retains the base value.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct BuildSpecOverride {
     pub meta: Option<MetaOverride>,
@@ -533,7 +533,7 @@ pub struct BuildSpecOverride {
     pub uptime_claims: Option<Vec<UptimeClaim>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize)]
 pub struct MetaOverride {
     pub slug: Option<String>,
     pub milestone: Option<String>,
@@ -543,7 +543,7 @@ pub struct MetaOverride {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize)]
 pub struct CharacterOverride {
     pub class: Option<String>,
     pub ascendancy: Option<String>,
@@ -552,20 +552,20 @@ pub struct CharacterOverride {
     pub weapon_set: Option<u8>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize)]
 pub struct TreeOverride {
     pub nodes: Option<Vec<u32>>,
     pub weapon_set_1: Option<Vec<u32>>,
     pub weapon_set_2: Option<Vec<u32>>,
     pub weapon_set_3: Option<Vec<u32>>,
     pub attributes: Option<AttributeOverrides>,
-    #[serde(default, with = "u32_map_opt_serde")]
+    #[serde(default, deserialize_with = "deserialize_opt_u32_map")]
     pub variants: Option<BTreeMap<u32, u32>>,
-    #[serde(default, with = "u32_map_opt_serde")]
+    #[serde(default, deserialize_with = "deserialize_opt_u32_map")]
     pub jewels: Option<BTreeMap<u32, String>>,
     pub required: Option<Vec<u32>>,
     pub allocation_order: Option<Vec<u32>>,
-    #[serde(default, with = "u32_map_opt_serde")]
+    #[serde(default, deserialize_with = "deserialize_opt_u32_map")]
     pub mastery_effects: Option<BTreeMap<u32, u32>>,
 }
 
@@ -580,10 +580,6 @@ impl BuildSpec {
 
     pub fn to_toml_string(&self) -> Result<String, BuildSpecError> {
         toml::to_string_pretty(self).map_err(|e| BuildSpecError::TomlSerialize(e.to_string()))
-    }
-
-    pub fn to_json_string(&self) -> Result<String, BuildSpecError> {
-        serde_json::to_string_pretty(self).map_err(|e| BuildSpecError::JsonSerialize(e.to_string()))
     }
 
     /// Load a `BuildSpec` from a `.toml` or `.json` file.
@@ -704,7 +700,7 @@ impl BuildSpecOverride {
     }
 }
 
-fn load_toml_or_json<T: DeserializeOwned>(path: &Path) -> Result<T, BuildSpecError> {
+pub(super) fn load_toml_or_json<T: DeserializeOwned>(path: &Path) -> Result<T, BuildSpecError> {
     let text = fs::read_to_string(path).map_err(|source| BuildSpecError::Io {
         path: path.to_path_buf(),
         source,

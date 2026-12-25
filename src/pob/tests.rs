@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::config::WorkspacePaths;
@@ -79,7 +80,8 @@ fn ensure_loaded_xml_caching_and_invalidation_semantics() {
     let paths = workspace_paths();
     let (base_spec, ctx, base_xml) = load_shadow_xml(&paths);
 
-    let mut sup = PobSupervisor::spawn_background_with_defaults(paths);
+    let mut sup =
+        PobSupervisor::spawn_background(paths, Duration::from_secs(30), Duration::from_secs(30));
     let boot = sup.ensure_ready().expect("background boot ready");
     assert_eq!(boot.hello.event, "hello");
 

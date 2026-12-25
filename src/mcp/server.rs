@@ -13,8 +13,8 @@ use super::context::{McpSessionCache, ToolExecutionContext};
 use super::protocol::{
     CallToolParams, CallToolResult, DEFAULT_PROTOCOL_VERSION, ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND, ImplementationInfo, InitializeParams, InitializeResult, JSONRPC_VERSION,
-    JsonRpcMessage, JsonRpcResponse, JsonRpcResponseRef, ListToolsResult, ListToolsResultRef,
-    ServerCapabilities, ToolDefinition, ToolsCapability, empty_object, negotiate_protocol_version,
+    JsonRpcMessage, JsonRpcResponse, JsonRpcSuccessRef, ListToolsResult, ServerCapabilities,
+    ToolDefinition, ToolsCapability, negotiate_protocol_version,
 };
 use super::tools::{ToolDispatchError, cached_tool_definitions, dispatch_tool};
 
@@ -75,39 +75,18 @@ impl OutboundResponse {
         ) -> serde_json::Result<()> {
             serde_json::to_writer(
                 buf,
-                &JsonRpcResponseRef {
+                &JsonRpcSuccessRef {
                     jsonrpc: JSONRPC_VERSION,
                     id,
-                    result: Some(result),
-                    error: None,
+                    result,
                 },
             )
         }
         match self {
             Self::Json(resp) => serde_json::to_writer(buf, resp),
             Self::Initialize { id, result } => write_ok(buf, id, result),
-            Self::ListTools { id, tools } => write_ok(buf, id, ListToolsResultRef { tools }),
+            Self::ListTools { id, tools } => write_ok(buf, id, ListToolsResult { tools }),
             Self::CallTool { id, result } => write_ok(buf, id, result),
-        }
-    }
-
-    fn into_json_rpc_response(self) -> JsonRpcResponse {
-        fn ok_resp<T: Serialize>(id: JsonValue, result: T) -> JsonRpcResponse {
-            JsonRpcResponse::success(
-                id,
-                serde_json::to_value(result).expect("MCP response serializes cleanly"),
-            )
-        }
-        match self {
-            Self::Json(resp) => resp,
-            Self::Initialize { id, result } => ok_resp(id, result),
-            Self::ListTools { id, tools } => ok_resp(
-                id,
-                ListToolsResult {
-                    tools: tools.to_vec(),
-                },
-            ),
-            Self::CallTool { id, result } => ok_resp(id, result),
         }
     }
 }
@@ -123,35 +102,39 @@ pub struct McpServer {
 
 impl McpServer {
     pub fn new(paths: WorkspacePaths, config: McpServerConfig) -> Result<Self> {
-        let supervisor = if config.eager_worker {
-            Some(
-                PobSupervisor::new(
-                    paths.clone(),
-                    config.boot_timeout,
-                    config.default_request_timeout,
-                )
-                .context("failed to eagerly boot persistent PoB2 worker supervisor")?,
+        let mut cache = McpSessionCache::default();
+        if config.eager_worker {
+            let sup = PobSupervisor::new(
+                paths.clone(),
+                config.boot_timeout,
+                config.default_request_timeout,
             )
-        } else {
-            None
-        };
+            .context("failed to eagerly boot persistent PoB2 worker supervisor")?;
+            cache.supervisor = Some(sup);
+        }
 
         Ok(Self {
             paths,
             config,
-            cache: McpSessionCache::with_supervisor(supervisor),
+            cache,
             protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
         })
     }
 
     /// PID of the currently running persistent PoB2 LuaJIT worker, if booted.
     pub fn worker_pid(&self) -> Option<u32> {
-        self.cache.worker_pid()
+        self.cache
+            .supervisor
+            .as_ref()
+            .and_then(PobSupervisor::worker_pid)
     }
 
     /// Number of poison-and-restart recoveries performed by the persistent PoB2 supervisor.
     pub fn worker_restart_count(&self) -> u64 {
-        self.cache.worker_restart_count()
+        self.cache
+            .supervisor
+            .as_ref()
+            .map_or(0, PobSupervisor::restart_count)
     }
 
     /// Runs the newline-delimited JSON-RPC 2.0 MCP loop over process `stdin`/`stdout` until EOF,
@@ -207,8 +190,12 @@ impl McpServer {
     /// Processes a single JSON-RPC 2.0 line, returning `Some(response)` for requests/errors and
     /// `None` for notifications.
     pub fn handle_line(&mut self, line: &str) -> Option<JsonRpcResponse> {
-        self.handle_line_outbound(line)
-            .map(OutboundResponse::into_json_rpc_response)
+        let response = self.handle_line_outbound(line)?;
+        let mut buf = Vec::new();
+        response
+            .write_to_buf(&mut buf)
+            .expect("MCP response serializes cleanly");
+        Some(serde_json::from_slice(&buf).expect("MCP response parses as JSON-RPC"))
     }
 
     fn handle_line_outbound(&mut self, line: &str) -> Option<OutboundResponse> {
@@ -248,7 +235,7 @@ impl McpServer {
         let response = match method {
             "initialize" => self.handle_initialize(id, msg.params),
             "notifications/initialized" | "initialized" | "ping" => {
-                OutboundResponse::Json(JsonRpcResponse::success(id, empty_object()))
+                OutboundResponse::Json(JsonRpcResponse::success(id, json!({})))
             }
             "tools/list" => self.handle_tools_list(id, msg.params),
             "tools/call" => self.handle_tools_call(id, msg.params),
@@ -264,7 +251,9 @@ impl McpServer {
 
     /// Cleanly shuts down the persistent [`PobSupervisor`] if one was booted during the session.
     pub fn shutdown_worker(&mut self) {
-        if let Err(err) = self.cache.shutdown_worker() {
+        if let Some(sup) = self.cache.supervisor.take()
+            && let Err(err) = sup.shutdown()
+        {
             warn!(error = %err, "failed to cleanly shut down persistent PoB2 worker");
         }
     }

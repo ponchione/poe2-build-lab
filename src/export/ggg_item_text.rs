@@ -230,59 +230,39 @@ fn is_item_header_metadata_line(line: &str) -> bool {
     if line == "--------" || PREFIXES.iter().any(|p| line.starts_with(p)) {
         return true;
     }
-    if let Some(rest) = line.strip_prefix("Requires ")
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-    {
-        return true;
-    }
-    if let Some(rest) = line.strip_prefix("Lasts ")
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && rest.contains(" Second")
-    {
-        return true;
-    }
-    if let Some(rest) = line.strip_prefix("Recovers ")
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && rest.contains(" over ")
-        && rest.contains(" Second")
-    {
-        return true;
-    }
-    if let Some(rest) = line.strip_prefix("Consumes ")
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && rest.contains(" of ")
-        && rest.ends_with(" Charges on use")
-    {
-        return true;
-    }
-    if let Some(rest) = line.strip_prefix("Currently has ")
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && rest.ends_with(" Charges")
-    {
-        return true;
-    }
-    matches!(
-        line,
-        "Corrupted"
-            | "Twice Corrupted"
-            | "Mirrored"
-            | "Unidentified"
-            | "Sanctified"
-            | "Desecrated Prefix"
-            | "Desecrated Suffix"
-            | "Synthesised Item"
-            | "Split"
-            | "Foil Unique"
-            | "Scourged"
-            | "Shaper Item"
-            | "Elder Item"
-            | "Warlord Item"
-            | "Hunter Item"
-            | "Crusader Item"
-            | "Redeemer Item"
-            | "Searing Exarch Item"
-            | "Eater of Worlds Item"
-    )
+    let amount_after = |prefix| {
+        line.strip_prefix(prefix)
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    amount_after("Requires ").is_some()
+        || amount_after("Lasts ").is_some_and(|rest| rest.contains(" Second"))
+        || amount_after("Recovers ")
+            .is_some_and(|rest| rest.contains(" over ") && rest.contains(" Second"))
+        || amount_after("Consumes ")
+            .is_some_and(|rest| rest.contains(" of ") && rest.ends_with(" Charges on use"))
+        || amount_after("Currently has ").is_some_and(|rest| rest.ends_with(" Charges"))
+        || matches!(
+            line,
+            "Corrupted"
+                | "Twice Corrupted"
+                | "Mirrored"
+                | "Unidentified"
+                | "Sanctified"
+                | "Desecrated Prefix"
+                | "Desecrated Suffix"
+                | "Synthesised Item"
+                | "Split"
+                | "Foil Unique"
+                | "Scourged"
+                | "Shaper Item"
+                | "Elder Item"
+                | "Warlord Item"
+                | "Hunter Item"
+                | "Crusader Item"
+                | "Redeemer Item"
+                | "Searing Exarch Item"
+                | "Eater of Worlds Item"
+        )
 }
 
 pub(crate) fn parse_item_text(raw: &str) -> ParsedItemText {
@@ -325,9 +305,8 @@ pub(crate) fn parse_item_text(raw: &str) -> ParsedItemText {
                 }
                 continue;
             }
-            if name_lines.len() < 2
-                && !(rarity == "NORMAL" && name_lines.len() == 1)
-                && !(rarity == "MAGIC" && name_lines.len() == 1)
+            if name_lines.is_empty()
+                || (name_lines.len() == 1 && !matches!(rarity.as_str(), "NORMAL" | "MAGIC"))
             {
                 name_lines.push(line.to_string());
                 continue;
@@ -340,29 +319,23 @@ pub(crate) fn parse_item_text(raw: &str) -> ParsedItemText {
         }
 
         match clean_pob_mod_line(line) {
-            CleanedModLine::SkipHeader => continue,
+            CleanedModLine::SkipHeader => {}
             CleanedModLine::DisabledMod => {
                 remaining_implicits = remaining_implicits.saturating_sub(1);
-                continue;
             }
             CleanedModLine::Active { is_italic, text } => {
-                if remaining_implicits > 0 {
-                    remaining_implicits -= 1;
-                    implicits.push(text);
-                } else if is_italic {
+                if remaining_implicits > 0 || is_italic {
                     implicits.push(text);
                 } else {
                     explicits.push(text);
                 }
+                remaining_implicits = remaining_implicits.saturating_sub(1);
             }
         }
     }
 
-    let (title, base_name) = match name_lines.len() {
-        0 => (None, None),
-        1 => (None, Some(name_lines[0].clone())),
-        _ => (Some(name_lines[0].clone()), Some(name_lines[1].clone())),
-    };
+    let base_name = name_lines.pop();
+    let title = name_lines.pop();
 
     ParsedItemText {
         rarity,
@@ -407,16 +380,9 @@ pub(crate) fn format_parsed_item_additional_text(
     };
     parts.push(format!("{color_tag}{{<b>{{{header_name}}}}}"));
 
-    if let Some(note) = item
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let sanitized = sanitize_note_preserving_markup(note);
-        if !sanitized.is_empty() {
-            parts.push(format!("<i>{{{sanitized}}}"));
-        }
+    let note = sanitize_note_preserving_markup(item.note.as_deref().unwrap_or_default().trim());
+    if !note.is_empty() {
+        parts.push(format!("<i>{{{note}}}"));
     }
 
     for rune in slot_runes {

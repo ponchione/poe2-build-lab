@@ -3,8 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::ggg_build::{
-    Build, BuildPassive, BuildPassiveEntry, BuildSkill, BuildSkillEntry,
-    sanitize_note_preserving_markup,
+    Build, BuildPassiveEntry, BuildSkillEntry, sanitize_note_preserving_markup,
 };
 
 /// Concise live gameplay guidance injected into `.build` notes on companion hot-reload.
@@ -34,6 +33,11 @@ fn append_note(existing: Option<String>, addition: &str) -> Option<String> {
     }
 }
 
+fn first_names(entries: &[(String, String)], separator: &str) -> String {
+    let names: Vec<&str> = entries.iter().take(5).map(|(_, n)| n.as_str()).collect();
+    names.join(separator)
+}
+
 /// Inject concise live next-node, unlocked-gem, and survivability-gap notes into a GGG `.build`.
 pub fn apply_live_notes_to_build(build: &mut Build, notes: &LiveBuildNotes) {
     let mut summary_lines = Vec::new();
@@ -43,35 +47,20 @@ pub fn apply_live_notes_to_build(build: &mut Build, notes: &LiveBuildNotes) {
         notes.current_milestone.trim()
     ));
     if !notes.next_passives.is_empty() {
-        let names: Vec<&str> = notes
-            .next_passives
-            .iter()
-            .take(5)
-            .map(|(_, name)| name.as_str())
-            .collect();
-        summary_lines.push(format!("<b>{{Next Passives:}} {}", names.join(" -> ")));
+        let names = first_names(&notes.next_passives, " -> ");
+        summary_lines.push(format!("<b>{{Next Passives:}} {names}"));
     }
     if !notes.unlocked_gems.is_empty() {
-        let gems: Vec<&str> = notes
-            .unlocked_gems
-            .iter()
-            .take(5)
-            .map(|(_, name)| name.as_str())
-            .collect();
+        let gems = first_names(&notes.unlocked_gems, ", ");
         summary_lines.push(format!(
-            "<b>{{Unlocked Gems (Lv {}):}} {}",
-            notes.current_level,
-            gems.join(", ")
+            "<b>{{Unlocked Gems (Lv {}):}} {gems}",
+            notes.current_level
         ));
     }
-    if !notes.survivability_gaps.is_empty() {
-        let gaps: Vec<&str> = notes
-            .survivability_gaps
-            .iter()
-            .take(4)
-            .map(String::as_str)
-            .collect();
-        summary_lines.push(format!("<b>{{Survivability Gaps:}} {}", gaps.join(" | ")));
+    let gaps = &notes.survivability_gaps;
+    if !gaps.is_empty() {
+        let shown = gaps[..gaps.len().min(4)].join(" | ");
+        summary_lines.push(format!("<b>{{Survivability Gaps:}} {shown}"));
     }
     let summary = summary_lines.join("\n");
     build.description = append_note(build.description.take(), &summary);
@@ -86,23 +75,11 @@ pub fn apply_live_notes_to_build(build: &mut Build, notes: &LiveBuildNotes) {
             .map(|(idx, (id, _))| (id.as_str(), idx + 1))
             .collect();
         for entry in passives.iter_mut() {
-            let Some(&rank) = rank_by_id.get(entry.id()) else {
-                continue;
-            };
-            let badge = format!("<b>{{NEXT PASSIVE #{rank}}} (Lv {})", notes.current_level);
-            match entry {
-                BuildPassiveEntry::Id(id) => {
-                    let owned_id = id.clone();
-                    *entry = BuildPassiveEntry::Object(BuildPassive {
-                        id: owned_id,
-                        level_interval: None,
-                        weapon_set: Some(0),
-                        additional_text: append_note(None, &badge),
-                    });
-                }
-                BuildPassiveEntry::Object(obj) => {
-                    obj.additional_text = append_note(obj.additional_text.take(), &badge);
-                }
+            if let BuildPassiveEntry::Object(obj) = entry
+                && let Some(rank) = rank_by_id.get(obj.id.as_str())
+            {
+                let badge = format!("<b>{{NEXT PASSIVE #{rank}}} (Lv {})", notes.current_level);
+                obj.additional_text = append_note(obj.additional_text.take(), &badge);
             }
         }
     }
@@ -116,40 +93,20 @@ pub fn apply_live_notes_to_build(build: &mut Build, notes: &LiveBuildNotes) {
             .map(|(id, name)| (id.as_str(), name.as_str()))
             .collect();
         for entry in skills.iter_mut() {
-            let Some(&name) = unlocked_map.get(entry.id()) else {
-                continue;
-            };
-            let badge = format!("<b>{{UNLOCKED LV {}}} {name}", notes.current_level);
-            match entry {
-                BuildSkillEntry::Id(id) => {
-                    let owned_id = id.clone();
-                    *entry = BuildSkillEntry::Object(BuildSkill {
-                        id: owned_id,
-                        level_interval: None,
-                        additional_text: append_note(None, &badge),
-                        support_skills: None,
-                    });
-                }
-                BuildSkillEntry::Object(obj) => {
-                    obj.additional_text = append_note(obj.additional_text.take(), &badge);
-                }
+            if let BuildSkillEntry::Object(obj) = entry
+                && let Some(name) = unlocked_map.get(obj.id.as_str())
+            {
+                let badge = format!("<b>{{UNLOCKED LV {}}} {name}", notes.current_level);
+                obj.additional_text = append_note(obj.additional_text.take(), &badge);
             }
         }
     }
 
     if let Some(slots) = build.inventory_slots.as_mut()
-        && !notes.survivability_gaps.is_empty()
+        && !gaps.is_empty()
     {
-        let gap_line = format!(
-            "<b>{{Survivability Gap:}} {}",
-            notes
-                .survivability_gaps
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" | ")
-        );
+        let shown = gaps[..gaps.len().min(3)].join(" | ");
+        let gap_line = format!("<b>{{Survivability Gap:}} {shown}");
         for slot in slots.iter_mut() {
             if matches!(slot.inventory_id.as_str(), "BodyArmour" | "Helm" | "Boots") {
                 slot.additional_text = append_note(slot.additional_text.take(), &gap_line);

@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use super::context_stamp::{DbFileStamp, StampedValue, ensure_stamped};
+use super::context_stamp::{DbFileStamp, StampedValue, ensure_stamped, ensured};
 
+use crate::buildspec::{LoadedBuildSpec, load_buildspec_input};
 use crate::config::{UpstreamPins, WorkspacePaths};
 use crate::copilot::{
     DeathLogOptions, DeathLogReport, DeathLogResources, ItemEvalSession, finish_death_log,
@@ -15,8 +16,8 @@ use crate::db::{ExportIndex, IndexDb, default_db_path};
 use crate::export::ExportResources;
 use crate::guardrails::{
     AuditContext, AuditResources, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
-    StarterGearProfileFile, guardrails_profile_path, milestones_profile_path,
-    output_keys_fixture_path, starter_gear_profile_path,
+    StarterGearProfileFile, apply_requested_milestone_if_needed, guardrails_profile_path,
+    milestones_profile_path, output_keys_fixture_path, starter_gear_profile_path,
 };
 use crate::pob::PobSupervisor;
 use crate::tree::PassiveGraph;
@@ -41,51 +42,19 @@ pub struct McpSessionCache {
 }
 
 impl McpSessionCache {
-    pub fn with_supervisor(supervisor: Option<PobSupervisor>) -> Self {
-        Self {
-            supervisor,
-            ..Self::default()
-        }
-    }
-
-    pub fn worker_pid(&self) -> Option<u32> {
-        self.supervisor.as_ref().and_then(PobSupervisor::worker_pid)
-    }
-
-    pub fn worker_restart_count(&self) -> u64 {
-        self.supervisor
-            .as_ref()
-            .map_or(0, PobSupervisor::restart_count)
-    }
-
-    pub fn shutdown_worker(&mut self) -> Result<()> {
-        if let Some(sup) = self.supervisor.take() {
-            sup.shutdown()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn default_db(&self) -> &IndexDb {
-        &self.default_db.as_ref().expect("default db ensured").value
-    }
-
     pub(crate) fn export_resources_with_sup(
         &mut self,
     ) -> (&mut PobSupervisor, ExportResources<'_>) {
         (
             self.supervisor.as_mut().expect("supervisor ensured"),
             ExportResources {
-                db: &self.default_db.as_ref().expect("default db ensured").value,
+                db: ensured(&self.default_db),
                 index: self.export_index.as_ref().expect("export index ensured"),
                 graph: self.graph.as_deref().expect("graph ensured"),
-                keys: &self.keys.as_ref().expect("keys ensured").value,
-                milestones: &self.milestones.as_ref().expect("milestones ensured").value,
-                guardrails: &self.guardrails.as_ref().expect("guardrails ensured").value,
-                starter_profile: &self
-                    .starter_profiles
-                    .as_ref()
-                    .expect("starter profiles ensured")
-                    .value,
+                keys: ensured(&self.keys),
+                milestones: ensured(&self.milestones),
+                guardrails: ensured(&self.guardrails),
+                starter_profile: ensured(&self.starter_profiles),
             },
         )
     }
@@ -99,15 +68,11 @@ impl McpSessionCache {
             AuditResources {
                 paths,
                 graph: self.graph.as_deref().expect("graph ensured"),
-                db: &self.default_db.as_ref().expect("default db ensured").value,
-                keys: &self.keys.as_ref().expect("keys ensured").value,
-                milestones: &self.milestones.as_ref().expect("milestones ensured").value,
-                guardrails: &self.guardrails.as_ref().expect("guardrails ensured").value,
-                starter_profiles: &self
-                    .starter_profiles
-                    .as_ref()
-                    .expect("starter profiles ensured")
-                    .value,
+                db: ensured(&self.default_db),
+                keys: ensured(&self.keys),
+                milestones: ensured(&self.milestones),
+                guardrails: ensured(&self.guardrails),
+                starter_profiles: ensured(&self.starter_profiles),
             },
             AuditContext {
                 upstream: self.upstream.as_ref().map(|u| &u.value),
@@ -180,13 +145,12 @@ impl<'a> ToolExecutionContext<'a> {
 
     pub(crate) fn ensure_default_db(&mut self) -> Result<&IndexDb> {
         let db_path = default_db_path(self.paths);
-        let (changed, _) = ensure_stamped(&mut self.cache.default_db, &db_path, || {
-            IndexDb::open_readonly(&db_path)
-        })?;
+        let (changed, db) =
+            ensure_stamped(&mut self.cache.default_db, &db_path, IndexDb::open_readonly)?;
         if changed {
             self.cache.export_index = None;
         }
-        Ok(self.cache.default_db())
+        Ok(db)
     }
 
     pub(crate) fn ensure_db(&mut self, db_override: Option<&Path>) -> Result<&IndexDb> {
@@ -194,58 +158,81 @@ impl<'a> ToolExecutionContext<'a> {
         let Some(override_path) = db_override.filter(|p| *p != default_path.as_path()) else {
             return self.ensure_default_db();
         };
-        Ok(
-            ensure_stamped(&mut self.cache.override_db, override_path, || {
-                IndexDb::open_readonly(override_path)
-            })?
-            .1,
-        )
+        let (_, db) = ensure_stamped(
+            &mut self.cache.override_db,
+            override_path,
+            IndexDb::open_readonly,
+        )?;
+        Ok(db)
     }
 
     pub(crate) fn ensure_keys(&mut self) -> Result<()> {
         let p = output_keys_fixture_path(self.paths);
-        if ensure_stamped(&mut self.cache.keys, &p, || {
-            OutputKeyRegistry::load_from_path(&p)
-        })?
-        .0
-        {
+        let (changed, _) =
+            ensure_stamped(&mut self.cache.keys, &p, OutputKeyRegistry::load_from_path)?;
+        if changed {
             self.cache.item_session_seeded = false;
         }
         Ok(())
     }
 
-    pub(crate) fn ensure_milestones(&mut self) -> Result<&MilestonesFile> {
+    pub(crate) fn ensure_milestones(&mut self) -> Result<()> {
         let p = milestones_profile_path(self.paths);
-        Ok(ensure_stamped(&mut self.cache.milestones, &p, || {
-            MilestonesFile::load_from_path(&p)
-        })?
-        .1)
+        ensure_stamped(
+            &mut self.cache.milestones,
+            &p,
+            MilestonesFile::load_from_path,
+        )?;
+        Ok(())
     }
 
     pub(crate) fn ensure_guardrails(&mut self) -> Result<()> {
         let p = guardrails_profile_path(self.paths);
-        ensure_stamped(&mut self.cache.guardrails, &p, || {
-            GuardrailsFile::load_from_path(&p)
-        })?;
+        ensure_stamped(
+            &mut self.cache.guardrails,
+            &p,
+            GuardrailsFile::load_from_path,
+        )?;
         Ok(())
     }
 
-    pub(crate) fn ensure_starter_profiles(&mut self) -> Result<()> {
+    fn ensure_profile_files(&mut self) -> Result<()> {
+        self.ensure_milestones()?;
+        self.ensure_guardrails()?;
         let p = starter_gear_profile_path(self.paths);
-        ensure_stamped(&mut self.cache.starter_profiles, &p, || {
-            StarterGearProfileFile::load_from_path(&p)
-        })?;
+        ensure_stamped(
+            &mut self.cache.starter_profiles,
+            &p,
+            StarterGearProfileFile::load_from_path,
+        )?;
         Ok(())
+    }
+
+    /// Loads a build input and applies `milestone` to it from the session's milestone profiles.
+    pub(crate) fn load_spec_at_milestone(
+        &mut self,
+        input: &str,
+        milestone: Option<&str>,
+    ) -> Result<LoadedBuildSpec> {
+        let mut loaded = load_buildspec_input(input, milestone, Some(self.paths))?;
+        self.ensure_milestones()?;
+        apply_requested_milestone_if_needed(
+            &mut loaded.spec,
+            loaded.format,
+            Some(Path::new(&loaded.source)),
+            ensured(&self.cache.milestones),
+            milestone,
+        )?;
+        Ok(loaded)
     }
 
     pub(crate) fn ensure_upstream(&mut self) -> Result<()> {
         let p = self.paths.vendor_lock();
         let paths = self.paths;
-        if ensure_stamped(&mut self.cache.upstream, &p, || {
+        let (changed, _) = ensure_stamped(&mut self.cache.upstream, &p, |_| {
             Ok(UpstreamPins::from_lock(&paths.load_vendor_lock()?))
-        })?
-        .0
-        {
+        })?;
+        if changed {
             self.cache.item_session_seeded = false;
         }
         Ok(())
@@ -256,14 +243,10 @@ impl<'a> ToolExecutionContext<'a> {
         self.ensure_keys()?;
         if !self.cache.item_session_seeded {
             let cache = &mut *self.cache;
-            let upstream = cache
-                .upstream
-                .as_ref()
-                .expect("upstream ensured")
-                .value
-                .clone();
-            let keys = cache.keys.as_ref().expect("keys ensured").value.clone();
-            cache.item_session.set_shared_metadata(upstream, keys);
+            cache.item_session.set_shared_metadata(
+                ensured(&cache.upstream).clone(),
+                ensured(&cache.keys).clone(),
+            );
             cache.item_session_seeded = true;
         }
         self.ensure_supervisor()?;
@@ -275,12 +258,7 @@ impl<'a> ToolExecutionContext<'a> {
         self.ensure_default_db()?;
         self.ensure_keys()?;
         self.ensure_upstream()?;
-        let _ = self.ensure_milestones()?;
-        self.ensure_guardrails()?;
-        self.ensure_starter_profiles()?;
-        self.ensure_keys()?;
-        self.ensure_supervisor()?;
-        Ok(())
+        self.ensure_profile_files()
     }
 
     pub(crate) fn with_audit_resources<T>(
@@ -326,12 +304,10 @@ impl<'a> ToolExecutionContext<'a> {
             self.ensure_graph()?;
             self.ensure_default_db()?;
             if self.cache.export_index.is_none() {
-                self.cache.export_index = Some(ExportIndex::load(self.cache.default_db())?);
+                self.cache.export_index = Some(ExportIndex::load(ensured(&self.cache.default_db))?);
             }
         }
-        let _ = self.ensure_milestones()?;
-        self.ensure_guardrails()?;
-        self.ensure_starter_profiles()?;
+        self.ensure_profile_files()?;
         self.ensure_keys()?;
         self.ensure_supervisor()?;
         Ok(())

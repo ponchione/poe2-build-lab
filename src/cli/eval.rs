@@ -49,11 +49,10 @@ pub fn run(paths: &WorkspacePaths, args: EvalArgs, json_output: bool) -> Result<
     };
     let report = evaluate_input(paths, &target.input, &opts, boot_timeout, request_timeout)?;
     if json_output && args.detail == ReportDetail::Headline {
-        emit(&report.headline(&[]), true, |_| {})?;
+        emit(&report.headline(&[]), true, |_| {})
     } else {
-        emit(&report, json_output, print_eval_pretty)?;
+        emit(&report, json_output, print_eval_pretty)
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn print_eval_pretty(r: &EvalReport) {
@@ -126,9 +125,7 @@ fn print_eval_pretty(r: &EvalReport) {
         r.coverage.gems.len(),
         r.coverage.total_gems,
     );
-    if !r.warnings.is_empty() {
-        for warn in &r.warnings {
-            println!("  warning:    {warn}");
-        }
+    for warn in &r.warnings {
+        println!("  warning:    {warn}");
     }
 }

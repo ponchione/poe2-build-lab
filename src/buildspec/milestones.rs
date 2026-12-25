@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::WorkspacePaths;
 
 use super::BuildSpecError;
-use super::schema::{ConfigValue, TreeSpec};
+use super::schema::{ConfigValue, TreeSpec, load_toml_or_json};
 
 /// Permanent campaign quest passive nodes (`QuestFlagRewardPassive*`, `isFreeAllocate = true`)
 /// from PoB2 `TreeData/1_0/tree.json`, paired with the campaign act in which each reward is earned.
@@ -164,16 +164,11 @@ impl MilestoneContext {
         Ok((effective, ctx))
     }
 
-    /// Strip milestone environment config keys (`resistancePenalty`, `enemyIsBoss`).
+    /// Strip milestone-owned config keys (`resistancePenalty`, `enemyIsBoss`) so overriding
+    /// a milestone on an XML or share-code build applies cleanly without leaking baseline keys.
     pub fn strip_milestone_env_config(&self, config: &mut BTreeMap<String, ConfigValue>) {
         config.remove("resistancePenalty");
         config.remove("enemyIsBoss");
-    }
-
-    /// Strip milestone-owned config keys (`resistancePenalty`, `enemyIsBoss`) so overriding
-    /// a milestone on an XML or share-code build applies cleanly without leaking baseline keys.
-    pub fn strip_milestone_owned_config(&self, config: &mut BTreeMap<String, ConfigValue>) {
-        self.strip_milestone_env_config(config);
     }
 
     /// Strip permanent campaign quest passive nodes earned in acts later than `self.act`
@@ -204,39 +199,14 @@ struct WorkspaceMilestonesToml {
     milestones: BTreeMap<String, MilestoneContext>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MilestonesStamp {
-    len: u64,
-    mtime_secs: u64,
-    mtime_nanos: u32,
-}
+type MilestonesStamp = (u64, Option<SystemTime>);
 
 fn milestones_file_stamp(path: &Path) -> Option<MilestonesStamp> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-    Some(MilestonesStamp {
-        len: meta.len(),
-        mtime_secs,
-        mtime_nanos,
-    })
+    let meta = fs::metadata(path).ok().filter(|m| m.is_file())?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 impl WorkspaceMilestonesToml {
-    fn load(path: &Path) -> Result<Self, BuildSpecError> {
-        let text = fs::read_to_string(path).map_err(|source| BuildSpecError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        toml::from_str(&text).map_err(|e| BuildSpecError::TomlParse(e.to_string()))
-    }
-
     fn load_for_workspace(
         paths: Option<&WorkspacePaths>,
     ) -> Result<Option<Arc<Self>>, BuildSpecError> {
@@ -256,7 +226,7 @@ impl WorkspaceMilestonesToml {
         {
             return Ok(Some(Arc::clone(parsed)));
         }
-        let parsed = Arc::new(Self::load(&profile_path)?);
+        let parsed = Arc::new(load_toml_or_json::<Self>(&profile_path)?);
         if let Ok(mut guard) = cache.lock() {
             guard.insert(profile_path, (stamp, Arc::clone(&parsed)));
         }

@@ -61,7 +61,7 @@ pub(crate) fn stage_audit_working_spec(
             derive_milestone_variant(spec, p.is_file().then_some(p), &stage_ctx, req_pos)?;
         target
             .milestone_ctx
-            .strip_milestone_owned_config(&mut staged.spec.config);
+            .strip_milestone_env_config(&mut staged.spec.config);
         Ok((staged.spec, staged.skills_derived))
     } else {
         let mut cloned = spec.clone();
@@ -69,7 +69,7 @@ pub(crate) fn stage_audit_working_spec(
         if opts.milestone.is_some() {
             target
                 .milestone_ctx
-                .strip_milestone_owned_config(&mut cloned.config);
+                .strip_milestone_env_config(&mut cloned.config);
         }
         Ok((cloned, false))
     }

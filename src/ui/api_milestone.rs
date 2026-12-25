@@ -100,13 +100,13 @@ pub(crate) fn resolve_ui_milestone_spec(
                 req_pos.unwrap_or(0),
             )
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-            milestone_context.strip_milestone_owned_config(&mut staged.spec.config);
+            milestone_context.strip_milestone_env_config(&mut staged.spec.config);
             (staged.spec, staged.skills_derived)
         } else {
             let mut target_spec = base_spec;
             target_spec.meta.milestone = effective_milestone.to_string();
             if !is_target_milestone {
-                milestone_context.strip_milestone_owned_config(&mut target_spec.config);
+                milestone_context.strip_milestone_env_config(&mut target_spec.config);
             }
             (target_spec, false)
         }

@@ -1,15 +1,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::buildspec::strip_prefix_ascii_ci;
+use crate::character::validate::non_empty_trimmed;
 pub use crate::config::pure_windows_to_wsl_path;
 use crate::config::{
-    WorkspacePaths, build_planner_candidates_from_roots, discover_wsl_build_planner_dir,
-    select_best_build_planner_candidate, windows_to_wsl_path,
+    WorkspacePaths, WslBuildPlannerCandidate, build_planner_candidates_from_roots,
+    discover_wsl_build_planner_dir, select_best_build_planner_candidate, windows_to_wsl_path,
 };
 
 /// Environment variable overriding the Windows `BuildPlanner` install path.
@@ -136,6 +137,12 @@ pub fn normalize_install_path(raw: &str) -> (PathBuf, Option<String>) {
     }
 }
 
+/// The normalized directory named by an environment variable, if it is set and not blank.
+pub(super) fn install_path_from_env(var: &str) -> Option<(PathBuf, Option<String>)> {
+    let value = std::env::var(var).ok()?;
+    non_empty_trimmed(Some(&value)).map(normalize_install_path)
+}
+
 /// Read an optional `build_planner_dir` override from `<workspace>/poe2lab.toml`.
 pub fn load_config_build_planner_dir(
     workspace_root: &Path,
@@ -156,11 +163,9 @@ pub fn load_config_build_planner_dir(
     let raw = parsed
         .export
         .and_then(|s| s.build_planner_dir)
-        .or(parsed.build_planner_dir)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .or(parsed.build_planner_dir);
 
-    Ok(raw.map(|r| normalize_install_path(&r)))
+    Ok(non_empty_trimmed(raw.as_deref()).map(normalize_install_path))
 }
 
 /// Resolve the target Windows `BuildPlanner` directory (§6.7, §8 Q12):
@@ -173,71 +178,56 @@ pub fn resolve_build_planner_dir(
     paths: &WorkspacePaths,
     explicit_dir: Option<&Path>,
 ) -> Result<ResolvedInstallDir, InstallError> {
-    if let Some(dir) = explicit_dir {
-        let (norm, win) = normalize_install_path(&dir.to_string_lossy());
-        return Ok(ResolvedInstallDir {
-            path: norm,
-            source: InstallPathSource::CliFlag,
-            windows_path: win,
-        });
-    }
+    let explicit = explicit_dir.map(|dir| normalize_install_path(&dir.to_string_lossy()));
+    let ((path, windows_path), source) = if let Some(target) = explicit {
+        (target, InstallPathSource::CliFlag)
+    } else if let Some(target) = install_path_from_env(BUILD_PLANNER_DIR_ENV) {
+        (target, InstallPathSource::EnvVar)
+    } else if let Some(target) = load_config_build_planner_dir(&paths.root)? {
+        (target, InstallPathSource::WorkspaceConfig)
+    } else {
+        return discover_build_planner_dir();
+    };
+    Ok(ResolvedInstallDir {
+        path,
+        source,
+        windows_path,
+    })
+}
 
-    if let Ok(env_val) = std::env::var(BUILD_PLANNER_DIR_ENV) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            let (norm, win) = normalize_install_path(trimmed);
-            return Ok(ResolvedInstallDir {
-                path: norm,
-                source: InstallPathSource::EnvVar,
-                windows_path: win,
-            });
-        }
-    }
-
-    if let Some((norm, win)) = load_config_build_planner_dir(&paths.root)? {
-        return Ok(ResolvedInstallDir {
-            path: norm,
-            source: InstallPathSource::WorkspaceConfig,
-            windows_path: win,
-        });
-    }
-
+fn discover_build_planner_dir() -> Result<ResolvedInstallDir, InstallError> {
     if let Some(resolved) = discover_wsl_build_planner_fast() {
         return Ok(resolved);
     }
 
     let discovery = discover_wsl_build_planner_dir();
-    if let Some(selected) = discovery.selected
-        && let Some(path) = selected.wsl_path
-    {
-        return Ok(ResolvedInstallDir {
-            path,
-            source: InstallPathSource::WslPowershell,
-            windows_path: Some(selected.windows_path),
-        });
+    let selected = discovery.selected.as_ref();
+    if let Some(resolved) = resolved_from(selected, InstallPathSource::WslPowershell) {
+        return Ok(resolved);
     }
 
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let trimmed = profile.trim();
-        if !trimmed.is_empty() {
-            let candidates = build_planner_candidates_from_roots(Some(trimmed), None);
-            if let Some(selected) = select_best_build_planner_candidate(&candidates)
-                && let Some(wsl) = selected.wsl_path.clone()
-            {
-                return Ok(ResolvedInstallDir {
-                    path: wsl,
-                    source: InstallPathSource::UserProfileEnv,
-                    windows_path: Some(selected.windows_path.clone()),
-                });
-            }
+    let profile = std::env::var("USERPROFILE").unwrap_or_default();
+    let candidates = build_planner_candidates_from_roots(Some(&profile), None);
+    let selected = select_best_build_planner_candidate(&candidates);
+    resolved_from(selected, InstallPathSource::UserProfileEnv).ok_or_else(|| {
+        InstallError::ResolutionFailed {
+            reason: discovery.error.unwrap_or_else(|| {
+                "powershell.exe did not return %USERPROFILE% / MyDocuments and no override is set"
+                    .to_string()
+            }),
         }
-    }
+    })
+}
 
-    Err(InstallError::ResolutionFailed {
-        reason: discovery.error.unwrap_or_else(|| {
-            "powershell.exe did not return %USERPROFILE% / MyDocuments and no override is set"
-                .to_string()
-        }),
+fn resolved_from(
+    candidate: Option<&WslBuildPlannerCandidate>,
+    source: InstallPathSource,
+) -> Option<ResolvedInstallDir> {
+    let candidate = candidate?;
+    Some(ResolvedInstallDir {
+        path: candidate.wsl_path.clone()?,
+        source,
+        windows_path: Some(candidate.windows_path.clone()),
     })
 }
 
@@ -320,21 +310,13 @@ fn discover_wsl_build_planner_fast() -> Option<ResolvedInstallDir> {
         (reg_out, cmd_out)
     });
 
-    let user_profile = cmd_out.and_then(|o| {
-        if !o.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        (!s.is_empty() && !s.contains('%')).then_some(s)
-    });
-
-    let documents = reg_out.and_then(|o| {
-        if !o.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&o.stdout);
-        parse_reg_personal_value(&stdout, user_profile.as_deref())
-    });
+    let stdout = |out: Option<Output>| {
+        out.filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let user_profile = stdout(cmd_out).filter(|s| !s.is_empty() && !s.contains('%'));
+    let documents =
+        stdout(reg_out).and_then(|text| parse_reg_personal_value(&text, user_profile.as_deref()));
 
     if user_profile.is_none() && documents.is_none() {
         return None;
@@ -342,13 +324,8 @@ fn discover_wsl_build_planner_fast() -> Option<ResolvedInstallDir> {
 
     let candidates =
         build_planner_candidates_from_roots(user_profile.as_deref(), documents.as_deref());
-    let selected = select_best_build_planner_candidate(&candidates)?;
-    let path = selected.wsl_path.clone()?;
-    Some(ResolvedInstallDir {
-        path,
-        source: InstallPathSource::WslPowershell,
-        windows_path: Some(selected.windows_path.clone()),
-    })
+    let selected = select_best_build_planner_candidate(&candidates);
+    resolved_from(selected, InstallPathSource::WslPowershell)
 }
 
 fn parse_reg_personal_value(stdout: &str, user_profile: Option<&str>) -> Option<String> {

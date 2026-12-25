@@ -26,20 +26,13 @@ impl DeltaNodeAdd {
     }
 
     pub fn global(node_id: u32) -> Self {
-        Self {
-            node_id,
-            alloc_mode: 0,
-            attribute: None,
-            variant_effect_id: None,
-        }
+        Self::new(node_id, 0)
     }
 
     pub fn with_attribute(node_id: u32, alloc_mode: u8, attribute: impl Into<String>) -> Self {
         Self {
-            node_id,
-            alloc_mode,
             attribute: Some(attribute.into()),
-            variant_effect_id: None,
+            ..Self::new(node_id, alloc_mode)
         }
     }
 }

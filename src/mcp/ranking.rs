@@ -11,6 +11,7 @@ use crate::optimizer::{
 use crate::pob::headline::ReportDetail;
 
 use super::context::ToolExecutionContext;
+use super::context_stamp::ensured;
 use super::tools::{def_true, def_usize};
 
 #[derive(Debug, Default, Deserialize)]
@@ -79,18 +80,15 @@ pub(super) fn execute_supports(
     ctx.ensure_supervisor()?;
     ctx.ensure_default_db()?;
     ctx.ensure_keys()?;
-    let _ = ctx.ensure_milestones()?;
+    ctx.ensure_milestones()?;
     ctx.run_with_timeout(a.request_timeout_secs, |paths, cache| {
         let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        let db = &cache.default_db.as_ref().expect("default db ensured").value;
-        let keys = &cache.keys.as_ref().expect("keys ensured").value;
-        let milestones = &cache.milestones.as_ref().expect("milestones ensured").value;
         supports_with_supervisor(
             paths,
             sup,
-            db,
-            keys,
-            milestones,
+            ensured(&cache.default_db),
+            ensured(&cache.keys),
+            ensured(&cache.milestones),
             ServiceInput {
                 source: loaded.source,
                 input_format: loaded.format,
@@ -119,16 +117,14 @@ pub(super) fn execute_sensitivity(
     };
     ctx.ensure_supervisor()?;
     ctx.ensure_keys()?;
-    let _ = ctx.ensure_milestones()?;
+    ctx.ensure_milestones()?;
     ctx.run_with_timeout(a.request_timeout_secs, |paths, cache| {
         let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        let keys = &cache.keys.as_ref().expect("keys ensured").value;
-        let milestones = &cache.milestones.as_ref().expect("milestones ensured").value;
         sensitivity_with_supervisor(
             paths,
             sup,
-            keys,
-            milestones,
+            ensured(&cache.keys),
+            ensured(&cache.milestones),
             ServiceInput {
                 source: loaded.source,
                 input_format: loaded.format,

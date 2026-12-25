@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -7,13 +5,11 @@ use serde_json::Value as JsonValue;
 use crate::buildspec::load_buildspec_input;
 use crate::character::ResolvedSpecTarget;
 use crate::eval::{EvalOptions, evaluate_loaded_with_supervisor};
-use crate::guardrails::{
-    AuditOptions, AuditReport, apply_requested_milestone_if_needed,
-    audit_spec_with_eval_and_context,
-};
+use crate::guardrails::{AuditOptions, AuditReport, audit_spec_with_eval_and_context};
 use crate::pob::headline::ReportDetail;
 
 use super::context::ToolExecutionContext;
+use super::context_stamp::ensured;
 use super::protocol::{CallToolResult, ToolDefinition};
 use super::schema::{
     p_build, p_char, p_detail, p_int, p_ms, p_prof, p_strs, p_sws, p_to, p_ws, tool_def,
@@ -108,13 +104,7 @@ pub(super) fn dispatch_eval(
     for key in &a.outputs {
         validate_non_empty(key, "outputs")?;
     }
-    let target = resolve_mcp_target(
-        ctx.paths,
-        a.input.as_deref(),
-        a.char_slug.as_deref(),
-        "input",
-        false,
-    )?;
+    let target = resolve_mcp_target(ctx.paths, &a.input, &a.char_slug, "input", false)?;
     let opts = EvalOptions {
         milestone: a.milestone.or(target.default_milestone),
         weapon_set: a.weapon_set,
@@ -129,8 +119,7 @@ pub(super) fn dispatch_eval(
             load_buildspec_input(&target.input, opts.milestone.as_deref(), Some(ctx.paths))?;
         ctx.run_with_timeout(a.request_timeout_secs, |_paths, cache| {
             let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-            let upstream = &cache.upstream.as_ref().expect("upstream ensured").value;
-            evaluate_loaded_with_supervisor(sup, &loaded, upstream, &opts)
+            evaluate_loaded_with_supervisor(sup, &loaded, ensured(&cache.upstream), &opts)
         })
     })();
     exec_json(res.map(|report| detail.apply(report, |r| r.headline(&outputs))))
@@ -144,13 +133,7 @@ pub(super) fn dispatch_audit(
     validate_enum_opt(a.profile.as_deref(), "profile", PROFILES)?;
     validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
     let detail = a.detail;
-    let target = resolve_mcp_target(
-        ctx.paths,
-        a.spec.as_deref(),
-        a.char_slug.as_deref(),
-        "spec",
-        false,
-    )?;
+    let target = resolve_mcp_target(ctx.paths, &a.spec, &a.char_slug, "spec", false)?;
     exec_json(
         execute_audit(ctx, target, a).map(|report| detail.apply(report, AuditReport::headline)),
     )
@@ -162,15 +145,7 @@ fn execute_audit(
     a: AuditToolArgs,
 ) -> Result<AuditReport> {
     let ms = a.milestone.or(target.default_milestone);
-    let mut loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
-    let milestones = ctx.ensure_milestones()?;
-    apply_requested_milestone_if_needed(
-        &mut loaded.spec,
-        loaded.format,
-        Some(Path::new(&loaded.source)),
-        milestones,
-        ms.as_deref(),
-    )?;
+    let loaded = ctx.load_spec_at_milestone(&target.input, ms.as_deref())?;
     let opts = AuditOptions {
         profile: a.profile.or(target.default_profile),
         milestone: ms,

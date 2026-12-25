@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use serde_json::{Value as JsonValue, json};
 
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -69,9 +69,7 @@ impl JsonRpcMessage {
             ));
         };
 
-        let params = obj
-            .remove("params")
-            .unwrap_or_else(|| JsonValue::Object(JsonMap::new()));
+        let params = obj.remove("params").unwrap_or_else(|| json!({}));
 
         Ok(Self { id, method, params })
     }
@@ -130,17 +128,14 @@ pub struct JsonRpcError {
 }
 
 #[derive(Serialize)]
-pub(crate) struct JsonRpcResponseRef<'a, T: Serialize> {
+pub(crate) struct JsonRpcSuccessRef<'a, T: Serialize> {
     pub jsonrpc: &'static str,
     pub id: &'a JsonValue,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<T>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<&'a JsonRpcError>,
+    pub result: T,
 }
 
 #[derive(Serialize)]
-pub(crate) struct ListToolsResultRef<'a> {
+pub(crate) struct ListToolsResult<'a> {
     pub tools: &'a [ToolDefinition],
 }
 
@@ -188,11 +183,6 @@ pub struct ToolDefinition {
     pub input_schema: JsonValue,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ListToolsResult {
-    pub tools: Vec<ToolDefinition>,
-}
-
 /// MCP `tools/call` request parameters.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CallToolParams {
@@ -235,10 +225,9 @@ impl CallToolResult {
     pub fn from_serializable<T: Serialize>(report: &T) -> Result<Self, serde_json::Error> {
         let text = serde_json::to_string_pretty(report)?;
         let value = serde_json::to_value(report)?;
-        let structured_content = if value.is_object() { Some(value) } else { None };
         Ok(Self {
             content: vec![TextContent::text(text)],
-            structured_content,
+            structured_content: value.is_object().then_some(value),
             is_error: false,
         })
     }
@@ -255,14 +244,8 @@ impl CallToolResult {
 /// Negotiate MCP protocol version per spec: echo the client's version when supported,
 /// otherwise advertise our default/latest supported protocol version.
 pub fn negotiate_protocol_version(requested: Option<&str>) -> String {
-    if let Some(req) = requested
-        && SUPPORTED_PROTOCOL_VERSIONS.contains(&req)
-    {
-        return req.to_string();
-    }
-    DEFAULT_PROTOCOL_VERSION.to_string()
-}
-
-pub fn empty_object() -> JsonValue {
-    json!({})
+    requested
+        .filter(|req| SUPPORTED_PROTOCOL_VERSIONS.contains(req))
+        .unwrap_or(DEFAULT_PROTOCOL_VERSION)
+        .to_string()
 }

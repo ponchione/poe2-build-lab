@@ -50,18 +50,20 @@ pub(crate) struct StampedValue<T> {
 pub(crate) fn ensure_stamped<'a, T>(
     slot: &'a mut Option<StampedValue<T>>,
     path: &Path,
-    loader: impl FnOnce() -> Result<T>,
+    loader: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<(bool, &'a T)> {
     let stamp = DbFileStamp::read(path)?;
     let changed = !slot.as_ref().is_some_and(|c| c.stamp == stamp);
     if changed {
         *slot = Some(StampedValue {
             stamp,
-            value: loader()?,
+            value: loader(path)?,
         });
     }
-    Ok((
-        changed,
-        &slot.as_ref().expect("stamped value ensured").value,
-    ))
+    Ok((changed, ensured(slot)))
+}
+
+/// The value a preceding `ensure_*` call loaded into `slot`.
+pub(crate) fn ensured<T>(slot: &Option<StampedValue<T>>) -> &T {
+    &slot.as_ref().expect("session resource ensured").value
 }

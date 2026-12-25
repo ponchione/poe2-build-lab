@@ -91,13 +91,8 @@ impl PobSupervisor {
         Self::from_parts(paths, boot_timeout, request_timeout, None, Some(handle))
     }
 
-    pub fn spawn_background_with_defaults(paths: WorkspacePaths) -> Self {
-        Self::spawn_background(paths, DEFAULT_BOOT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
-    }
-
     pub fn ensure_ready(&mut self) -> Result<&WorkerBootInfo, WorkerError> {
-        self.ensure_worker()?;
-        Ok(self.worker.as_ref().expect("worker ensured").boot_info())
+        Ok(self.ensure_worker()?.boot_info())
     }
 
     pub fn set_request_timeout(&mut self, timeout: Duration) {
@@ -185,13 +180,10 @@ impl PobSupervisor {
         include_coverage: bool,
     ) -> Result<Arc<LoadResult>, WorkerError> {
         self.cached_load = None;
-        self.ensure_worker()?;
         let timeout = self.request_timeout;
         let cov_opt = (!include_coverage).then_some(false);
         let load_res = self
-            .worker
-            .as_mut()
-            .expect("worker ensured")
+            .ensure_worker()?
             .load_with_options(xml, cov_opt, timeout);
 
         match load_res {
@@ -291,13 +283,8 @@ impl PobSupervisor {
     pub fn mutate(&mut self, op: MutateOp) -> Result<LoadResult, WorkerError> {
         let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
         self.cached_load = None;
-        self.ensure_worker()?;
         let timeout = self.request_timeout;
-        let res = self
-            .worker
-            .as_mut()
-            .expect("worker ensured")
-            .mutate(state_id, &op, timeout);
+        let res = self.ensure_worker()?.mutate(state_id, &op, timeout);
 
         match res {
             Ok(result) => {
@@ -341,13 +328,10 @@ impl PobSupervisor {
         &mut self,
         fault: DebugFaultKind,
     ) -> Result<serde_json::Value, WorkerError> {
-        self.ensure_worker()?;
         let timeout = self.request_timeout;
-        let res = self.worker.as_mut().expect("worker ensured").call_typed(
-            "_debug_fault",
-            &fault,
-            timeout,
-        );
+        let res = self
+            .ensure_worker()?
+            .call_typed("_debug_fault", &fault, timeout);
         self.handle_non_mutating_result("_debug_fault", res)
     }
 
@@ -360,28 +344,22 @@ impl PobSupervisor {
         if let Some(worker) = self.worker.take() {
             worker.shutdown()?;
         }
-        self.current_state_id = None;
-        self.cached_load = None;
-        self.committed_mutations.clear();
         Ok(())
     }
 
-    fn ensure_worker(&mut self) -> Result<(), WorkerError> {
-        if self.worker.is_some() {
-            return Ok(());
-        }
-        if let Some(handle) = self.pending_boot.take() {
-            let worker = handle.join().map_err(|_| {
-                WorkerError::Io(std::io::Error::other(
-                    "background worker boot thread panicked",
-                ))
-            })??;
+    fn ensure_worker(&mut self) -> Result<&mut PobWorker, WorkerError> {
+        if self.worker.is_none() {
+            let worker = match self.pending_boot.take() {
+                Some(handle) => handle.join().map_err(|_| {
+                    WorkerError::Io(std::io::Error::other(
+                        "background worker boot thread panicked",
+                    ))
+                })??,
+                None => PobWorker::spawn(&self.paths, self.boot_timeout)?,
+            };
             self.worker = Some(worker);
-            return Ok(());
         }
-        let worker = PobWorker::spawn(&self.paths, self.boot_timeout)?;
-        self.worker = Some(worker);
-        Ok(())
+        Ok(self.worker.as_mut().expect("worker ensured"))
     }
 
     fn run_loaded_op<T>(
@@ -390,13 +368,8 @@ impl PobSupervisor {
         f: impl FnOnce(&mut PobWorker, u64, Duration) -> Result<T, WorkerError>,
     ) -> Result<T, WorkerError> {
         let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
-        self.ensure_worker()?;
         let timeout = self.request_timeout;
-        let res = f(
-            self.worker.as_mut().expect("worker ensured"),
-            state_id,
-            timeout,
-        );
+        let res = f(self.ensure_worker()?, state_id, timeout);
         self.handle_non_mutating_result(op_name, res)
     }
 

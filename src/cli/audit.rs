@@ -3,8 +3,9 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 
-use super::{SpecTargetArgs, StrictWsPoolArgs, WorkerTimeoutArgs, emit_status, short_rev};
-use crate::character::resolve_spec_target;
+use super::{
+    SpecTargetArgs, StrictWsPoolArgs, WorkerTimeoutArgs, emit_status, legal_label, print_upstream,
+};
 use crate::config::WorkspacePaths;
 use crate::guardrails::{AuditOptions, AuditReport, FindingSeverity, run_audit};
 use crate::pob::headline::ReportDetail;
@@ -35,11 +36,7 @@ pub struct AuditArgs {
 }
 
 pub fn run(paths: &WorkspacePaths, args: AuditArgs, json_output: bool) -> Result<ExitCode> {
-    let target = resolve_spec_target(
-        paths,
-        args.target.spec.as_deref(),
-        args.target.char_slug.as_deref(),
-    )?;
+    let target = args.target.resolve(paths)?;
     let (boot_timeout, request_timeout) = args.timeouts.durations();
     let opts = AuditOptions {
         profile: args.profile.or(target.default_profile),
@@ -69,18 +66,10 @@ fn print_audit_pretty(r: &AuditReport) {
         r.profile, r.milestone
     );
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
-    println!(
-        "  upstream:   pob2={} skilltree={}",
-        short_rev(&r.upstream.pob2_rev),
-        short_rev(&r.upstream.skilltree_rev),
-    );
+    print_upstream(&r.upstream);
     println!(
         "  tree:       {} (points={}/{}, asc={}/{})",
-        if r.tree_legality.legal {
-            "LEGAL"
-        } else {
-            "ILLEGAL"
-        },
+        legal_label(r.tree_legality.legal),
         r.tree_legality.budget.total_points_used,
         r.tree_legality.budget.total_points_cap,
         r.tree_legality.budget.ascendancy_points_used,

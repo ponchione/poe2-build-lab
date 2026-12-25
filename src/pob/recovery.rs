@@ -45,35 +45,30 @@ pub(crate) fn tail_stderr_lines(raw: &str, max_lines: usize) -> Vec<String> {
     lines[start..].to_vec()
 }
 
+fn recent_stderr_lines(worker: Option<&PobWorker>, max_lines: usize) -> Vec<String> {
+    worker
+        .map(|w| tail_stderr_lines(&w.stderr_snapshot(), max_lines))
+        .unwrap_or_default()
+}
+
 pub(crate) fn build_worker_diagnostics(
     worker: Option<&PobWorker>,
     ready: bool,
     restart_count: u64,
     state_id: Option<u64>,
 ) -> WorkerDiagnostics {
-    match worker {
-        Some(w) => {
-            let pid = w.pid();
-            let boot = w.boot_info();
-            WorkerDiagnostics {
-                ready,
-                pid: Some(pid),
-                restart_count,
-                state_id,
-                boot_ms: Some(boot.boot_ms),
-                rss_mb: read_process_rss_mb(pid).or(boot.rss_mb),
-                recent_stderr_lines: tail_stderr_lines(&w.stderr_snapshot(), 12),
-            }
-        }
-        None => WorkerDiagnostics {
-            ready,
-            pid: None,
-            restart_count,
-            state_id,
-            boot_ms: None,
-            rss_mb: None,
-            recent_stderr_lines: Vec::new(),
-        },
+    let pid = worker.map(PobWorker::pid);
+    let boot = worker.map(PobWorker::boot_info);
+    WorkerDiagnostics {
+        ready,
+        pid,
+        restart_count,
+        state_id,
+        boot_ms: boot.map(|b| b.boot_ms),
+        rss_mb: pid
+            .and_then(read_process_rss_mb)
+            .or(boot.and_then(|b| b.rss_mb)),
+        recent_stderr_lines: recent_stderr_lines(worker, 12),
     }
 }
 
@@ -116,9 +111,7 @@ pub(crate) fn log_applied_state_mismatch(state_id: u64, mismatch: &str) {
 }
 
 pub(crate) fn log_worker_poison(worker: Option<&PobWorker>, restart_count: u64, reason: &str) {
-    let stderr_tail = worker
-        .map(|w| tail_stderr_lines(&w.stderr_snapshot(), 6))
-        .unwrap_or_default();
+    let stderr_tail = recent_stderr_lines(worker, 6);
     warn!(
         target: "poe2lab::pob",
         reason = %reason,
@@ -180,8 +173,8 @@ pub(crate) fn record_committed_mutation(log: &mut Vec<MutateOp>, op: MutateOp) {
                 node_id: prev_id, ..
             }),
             MutateOp::MoveNodeWeaponSet { node_id, .. },
-        ) => prev_id == node_id,
-        (
+        )
+        | (
             Some(MutateOp::SetAttributeChoice {
                 node_id: prev_id, ..
             }),
@@ -246,6 +239,7 @@ pub(crate) fn spawn_and_replay_replacement(
     restart_count: &mut u64,
     reason: String,
 ) -> (Option<PobWorker>, Option<u64>, WorkerError) {
+    let poisoned = |reason, recovered| WorkerError::Poisoned { reason, recovered };
     let mut new_worker = match PobWorker::spawn(paths, boot_timeout) {
         Ok(w) => w,
         Err(spawn_err) => {
@@ -255,14 +249,8 @@ pub(crate) fn spawn_and_replay_replacement(
                 error = %spawn_err,
                 "failed to spawn replacement PoB2 worker"
             );
-            return (
-                None,
-                None,
-                WorkerError::Poisoned {
-                    reason: format!("{reason}; worker restart failed: {spawn_err}"),
-                    recovered: false,
-                },
-            );
+            let reason = format!("{reason}; worker restart failed: {spawn_err}");
+            return (None, None, poisoned(reason, false));
         }
     };
     *restart_count += 1;
@@ -273,14 +261,7 @@ pub(crate) fn spawn_and_replay_replacement(
         "spawned replacement PoB2 worker"
     );
     let Some(base_xml) = last_base_xml else {
-        return (
-            Some(new_worker),
-            None,
-            WorkerError::Poisoned {
-                reason,
-                recovered: true,
-            },
-        );
+        return (Some(new_worker), None, poisoned(reason, true));
     };
     let reload_timeout = request_timeout.max(boot_timeout);
     match reload_and_replay(
@@ -300,10 +281,7 @@ pub(crate) fn spawn_and_replay_replacement(
             (
                 Some(new_worker),
                 Some(restored_state_id),
-                WorkerError::Poisoned {
-                    reason,
-                    recovered: true,
-                },
+                poisoned(reason, true),
             )
         }
         Err(reload_err) => {
@@ -313,16 +291,10 @@ pub(crate) fn spawn_and_replay_replacement(
                 error = %reload_err,
                 "PoB2 worker restarted but committed state reload failed"
             );
-            (
-                Some(new_worker),
-                None,
-                WorkerError::Poisoned {
-                    reason: format!(
-                        "{reason}; worker restarted but committed state reload failed: {reload_err}"
-                    ),
-                    recovered: false,
-                },
-            )
+            let reason = format!(
+                "{reason}; worker restarted but committed state reload failed: {reload_err}"
+            );
+            (Some(new_worker), None, poisoned(reason, false))
         }
     }
 }

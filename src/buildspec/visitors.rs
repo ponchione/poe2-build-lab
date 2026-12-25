@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::{self, Deserializer, Visitor};
+use serde::{Deserialize, Serialize};
 
 use super::schema::ConfigValue;
 
@@ -41,7 +43,7 @@ impl<'de> Visitor<'de> for ConfigValueVisitor {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for ConfigValue {
+impl<'de> Deserialize<'de> for ConfigValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(ConfigValueVisitor)
     }
@@ -52,32 +54,22 @@ impl<'de> serde::Deserialize<'de> for ConfigValue {
 pub(crate) mod u32_map_serde {
     use std::collections::BTreeMap;
     use std::fmt;
+    use std::marker::PhantomData;
 
-    use serde::de::{Deserializer, MapAccess, Visitor};
-    use serde::ser::{SerializeMap, Serializer};
-    use serde::{Deserialize, Serialize};
+    use serde::de::{Deserializer, Error, MapAccess, Visitor};
+    use serde::{Deserialize, Serialize, Serializer};
 
-    use crate::buildspec::xml_fmt::IntBuf;
-
-    pub fn serialize<S, V>(map: &BTreeMap<u32, V>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        V: Serialize,
-    {
-        let mut ser_map = serializer.serialize_map(Some(map.len()))?;
-        let mut ib = IntBuf::new();
-        for (&k, v) in map {
-            ser_map.serialize_entry(ib.fmt_u32(k), v)?;
-        }
-        ser_map.end()
+    pub fn serialize<S: Serializer, V: Serialize>(
+        map: &BTreeMap<u32, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(map.iter().map(|(k, v)| (k.to_string(), v)))
     }
 
-    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<BTreeMap<u32, V>, D::Error>
-    where
-        D: Deserializer<'de>,
-        V: Deserialize<'de>,
-    {
-        struct U32MapVisitor<V>(std::marker::PhantomData<V>);
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u32, V>, D::Error> {
+        struct U32MapVisitor<V>(PhantomData<V>);
 
         impl<'de, V: Deserialize<'de>> Visitor<'de> for U32MapVisitor<V> {
             type Value = BTreeMap<u32, V>;
@@ -86,14 +78,11 @@ pub(crate) mod u32_map_serde {
                 formatter.write_str("a map with unsigned integer keys")
             }
 
-            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
+            fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
                 let mut map = BTreeMap::new();
                 while let Some((k, v)) = access.next_entry::<String, V>()? {
                     let parsed = k.parse::<u32>().map_err(|_| {
-                        serde::de::Error::custom(format!("expected u32 map key, got `{k}`"))
+                        M::Error::custom(format!("expected u32 map key, got `{k}`"))
                     })?;
                     map.insert(parsed, v);
                 }
@@ -101,42 +90,21 @@ pub(crate) mod u32_map_serde {
             }
         }
 
-        deserializer.deserialize_map(U32MapVisitor(std::marker::PhantomData))
+        deserializer.deserialize_map(U32MapVisitor(PhantomData))
     }
 }
 
-/// Optional wrapper around `u32_map_serde` for `Option<BTreeMap<u32, V>>` in override structs.
-pub(crate) mod u32_map_opt_serde {
-    use std::collections::BTreeMap;
+/// A `BTreeMap<u32, V>` that goes through [`u32_map_serde`] when nested in another type.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+#[serde(bound(serialize = "V: Serialize", deserialize = "V: Deserialize<'de>"))]
+struct U32Map<V>(#[serde(with = "u32_map_serde")] BTreeMap<u32, V>);
 
-    use serde::de::Deserializer;
-    use serde::ser::Serializer;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Deserialize)]
-    #[serde(transparent)]
-    #[serde(bound(deserialize = "V: Deserialize<'de>"))]
-    struct Wrapper<V>(#[serde(with = "super::u32_map_serde")] BTreeMap<u32, V>);
-
-    pub fn serialize<S, V>(opt: &Option<BTreeMap<u32, V>>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        V: Serialize,
-    {
-        match opt {
-            Some(map) => super::u32_map_serde::serialize(map, serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<Option<BTreeMap<u32, V>>, D::Error>
-    where
-        D: Deserializer<'de>,
-        V: Deserialize<'de>,
-    {
-        let opt = Option::<Wrapper<V>>::deserialize(deserializer)?;
-        Ok(opt.map(|w| w.0))
-    }
+/// [`u32_map_serde`] for the optional maps in override structs.
+pub(crate) fn deserialize_opt_u32_map<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<u32, V>>, D::Error> {
+    Ok(Option::<U32Map<V>>::deserialize(deserializer)?.map(|map| map.0))
 }
 
 /// Serde adapter for `BTreeMap<String, BTreeMap<u32, u32>>` using decimal string inner keys
@@ -144,45 +112,18 @@ pub(crate) mod u32_map_opt_serde {
 pub(crate) mod nested_u32_map_serde {
     use std::collections::BTreeMap;
 
-    use serde::de::Deserializer;
-    use serde::ser::{SerializeMap, Serializer};
-    use serde::{Deserialize, Serialize};
+    use serde::{Deserialize, Deserializer, Serializer};
 
-    #[derive(Deserialize)]
-    #[serde(transparent)]
-    struct InnerMap(#[serde(with = "super::u32_map_serde")] BTreeMap<u32, u32>);
+    use super::U32Map;
 
-    struct InnerMapRef<'a>(&'a BTreeMap<u32, u32>);
+    type Nested = BTreeMap<String, BTreeMap<u32, u32>>;
 
-    impl Serialize for InnerMapRef<'_> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            super::u32_map_serde::serialize(self.0, serializer)
-        }
+    pub fn serialize<S: Serializer>(map: &Nested, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(map.iter().map(|(k, inner)| (k, U32Map(inner.clone()))))
     }
 
-    pub fn serialize<S>(
-        map: &BTreeMap<String, BTreeMap<u32, u32>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut ser_map = serializer.serialize_map(Some(map.len()))?;
-        for (k, inner) in map {
-            ser_map.serialize_entry(k, &InnerMapRef(inner))?;
-        }
-        ser_map.end()
-    }
-
-    pub fn deserialize<'de, D>(
-        deserializer: D,
-    ) -> Result<BTreeMap<String, BTreeMap<u32, u32>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(BTreeMap::<String, InnerMap>::deserialize(deserializer)?
-            .into_iter()
-            .map(|(k, v)| (k, v.0))
-            .collect())
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Nested, D::Error> {
+        let map = BTreeMap::<String, U32Map<u32>>::deserialize(deserializer)?;
+        Ok(map.into_iter().map(|(k, inner)| (k, inner.0)).collect())
     }
 }

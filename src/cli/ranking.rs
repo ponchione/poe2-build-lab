@@ -5,7 +5,6 @@ use clap::Args;
 
 use super::optimize::fmt_delta_pct;
 use super::{SpecTargetArgs, WorkerTimeoutArgs60, emit, short_rev};
-use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::optimizer::{
     SensitivityOptions, SensitivityServiceReport, SensitivitySortBy, SupportRankMetric,
@@ -116,11 +115,7 @@ pub fn run_supports_cli(
     args: SupportsArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(
-        paths,
-        args.target.spec.as_deref(),
-        args.target.char_slug.as_deref(),
-    )?;
+    let target = args.target.resolve(paths)?;
     let (boot_timeout, request_timeout) = args.timeouts.durations();
     let opts = SupportRankOptions {
         milestone: args.milestone.or(target.default_milestone),
@@ -141,11 +136,10 @@ pub fn run_supports_cli(
 
     let report = run_supports_service(paths, &target.input, &opts, boot_timeout, request_timeout)?;
     if json_output && args.detail == ReportDetail::Headline {
-        emit(&report.headline(), true, |_| {})?;
+        emit(&report.headline(), true, |_| {})
     } else {
-        emit(&report, json_output, print_supports_pretty)?;
+        emit(&report, json_output, print_supports_pretty)
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 pub fn run_sensitivity_cli(
@@ -153,11 +147,7 @@ pub fn run_sensitivity_cli(
     args: SensitivityArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(
-        paths,
-        args.target.spec.as_deref(),
-        args.target.char_slug.as_deref(),
-    )?;
+    let target = args.target.resolve(paths)?;
     let (boot_timeout, request_timeout) = args.timeouts.durations();
     let opts = SensitivityOptions {
         milestone: args.milestone.or(target.default_milestone),
@@ -172,11 +162,10 @@ pub fn run_sensitivity_cli(
     let report =
         run_sensitivity_service(paths, &target.input, &opts, boot_timeout, request_timeout)?;
     if json_output && args.detail == ReportDetail::Headline {
-        emit(&report.headline(), true, |_| {})?;
+        emit(&report.headline(), true, |_| {})
     } else {
-        emit(&report, json_output, print_sensitivity_pretty)?;
+        emit(&report, json_output, print_sensitivity_pretty)
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn print_supports_pretty(r: &SupportsServiceReport) {

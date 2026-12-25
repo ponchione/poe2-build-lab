@@ -3,8 +3,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 
-use super::{SpecTargetArgs, StrictWsPoolArgs, emit_status};
-use crate::character::resolve_spec_target;
+use super::{SpecTargetArgs, StrictWsPoolArgs, emit_status, legal_label};
 use crate::config::WorkspacePaths;
 use crate::tree::{CheckTreeCliReport, PassiveGraph, check_tree};
 
@@ -27,11 +26,7 @@ pub fn run_check_tree(
     args: CheckTreeArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(
-        paths,
-        args.target.spec.as_deref(),
-        args.target.char_slug.as_deref(),
-    )?;
+    let target = args.target.resolve(paths)?;
     let milestone = args.milestone.or(target.default_milestone);
     let graph = PassiveGraph::load_from_workspace(paths)?;
     let cli_report = check_tree(
@@ -51,7 +46,7 @@ pub fn run_check_tree(
 
 fn print_check_tree_pretty(cli: &CheckTreeCliReport) {
     let r = &cli.report;
-    let badge = if r.legal { "LEGAL" } else { "ILLEGAL" };
+    let badge = legal_label(r.legal);
     let asc = if r.ascendancy.is_empty() {
         "Unascended"
     } else {

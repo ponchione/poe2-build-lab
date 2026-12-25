@@ -20,6 +20,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{buildspec_to_xml, encode_share_code, load_buildspec_input};
+use crate::character::validate::non_empty_trimmed;
 use crate::config::WorkspacePaths;
 use crate::db::IndexDb;
 use crate::eval::{InputFormat, UpstreamPins};
@@ -165,23 +166,17 @@ pub fn run_export_with_resources(
     let slug = resolve_slug(&spec, base_spec_path.as_deref());
     let safe_slug = sanitize_filename_component(&slug);
 
-    let target_milestone = if spec.meta.milestone.trim().is_empty() {
-        resources.milestones.default_milestone.clone()
-    } else {
-        spec.meta.milestone.trim().to_string()
-    };
+    let target_milestone = non_empty_trimmed(Some(&spec.meta.milestone))
+        .unwrap_or(&resources.milestones.default_milestone)
+        .to_string();
     let target_milestone_profile = resources.milestones.get(&target_milestone)?;
 
-    let profile_name = if spec.meta.profile.trim().is_empty() {
-        resources.guardrails.default_profile.as_str()
-    } else {
-        spec.meta.profile.trim()
-    };
-    let guardrail_profile = resources.guardrails.get(profile_name).or_else(|_| {
-        resources
-            .guardrails
-            .get(&resources.guardrails.default_profile)
-    })?;
+    let guardrails = resources.guardrails;
+    let default_profile = guardrails.default_profile.as_str();
+    let profile_name = non_empty_trimmed(Some(&spec.meta.profile)).unwrap_or(default_profile);
+    let guardrail_profile = guardrails
+        .get(profile_name)
+        .or_else(|_| guardrails.get(default_profile))?;
 
     let target_ctx = target_milestone_profile.to_milestone_context();
     let (_, target_tree_validation) =
@@ -298,15 +293,6 @@ pub fn run_export_with_resources(
         fs::write(&file_path, format!("{}\n", artifact.serialized.json))
             .with_context(|| format!("failed to write {}", file_path.display()))?;
 
-        let b = &artifact.serialized.build;
-        let passives_count = b.passives.as_ref().map_or(0, Vec::len);
-        let skills_count = b.skills.as_ref().map_or(0, Vec::len);
-        let inventory_slots_count = b.inventory_slots.as_ref().map_or(0, Vec::len);
-        let warnings_count = artifact.serialized.warnings.len();
-
-        all_warnings.extend(artifact.serialized.warnings);
-        written_build_paths.push(file_path.clone());
-
         let spirit_disabled = match opts.staging_mode {
             StagingMode::PerMilestone => spirit_disabled_per_stage
                 .get(artifact_idx)
@@ -323,6 +309,7 @@ pub fn run_export_with_resources(
             }
         };
 
+        let build = &artifact.serialized.build;
         staged_files.push(ExportedBuildFile {
             filename: artifact.filename,
             path: file_path.display().to_string(),
@@ -331,12 +318,14 @@ pub fn run_export_with_resources(
             source: artifact.source,
             tree_legal: artifact.tree_validation.legal,
             tree_violations: artifact.tree_validation.violations,
-            passives_count,
-            skills_count,
-            inventory_slots_count,
-            warnings_count,
+            passives_count: build.passives.as_ref().map_or(0, Vec::len),
+            skills_count: build.skills.as_ref().map_or(0, Vec::len),
+            inventory_slots_count: build.inventory_slots.as_ref().map_or(0, Vec::len),
+            warnings_count: artifact.serialized.warnings.len(),
             spirit_disabled,
         });
+        all_warnings.extend(artifact.serialized.warnings);
+        written_build_paths.push(file_path);
     }
 
     let install_report = if opts.install {

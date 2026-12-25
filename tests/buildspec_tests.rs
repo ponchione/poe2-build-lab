@@ -236,7 +236,7 @@ fn parses_shadow_toml_and_duelist_json_specs() {
     assert_eq!(shadow.answers.len(), 1);
     assert_eq!(shadow.uptime_claims.len(), 2);
 
-    let shadow_json = shadow.to_json_string().expect("serialize shadow JSON");
+    let shadow_json = serde_json::to_string_pretty(&shadow).expect("serialize shadow JSON");
     let shadow_from_json = BuildSpec::from_json_str(&shadow_json).expect("parse shadow JSON");
     assert_eq!(shadow, shadow_from_json);
 
@@ -852,7 +852,7 @@ fn c2_skill_id_only_granted_skill_round_trips_without_emitting_gem_id() {
     let from_toml = BuildSpec::from_toml_str(&toml_s).expect("parse TOML");
     assert_eq!(from_toml, parsed);
 
-    let json_s = parsed.to_json_string().expect("serialize JSON");
+    let json_s = serde_json::to_string_pretty(&parsed).expect("serialize JSON");
     let from_json = BuildSpec::from_json_str(&json_s).expect("parse JSON");
     assert_eq!(from_json, parsed);
 
@@ -1013,7 +1013,7 @@ fn h5_round_trips_custom_modifier_blocks_stat_set_corrupted_enable_global_and_mi
     let from_toml = BuildSpec::from_toml_str(&toml_s).expect("parse rich TOML");
     assert_eq!(from_toml, parsed);
 
-    let json_s = parsed.to_json_string().expect("serialize rich JSON");
+    let json_s = serde_json::to_string_pretty(&parsed).expect("serialize rich JSON");
     let from_json = BuildSpec::from_json_str(&json_s).expect("parse rich JSON");
     assert_eq!(from_json, parsed);
 

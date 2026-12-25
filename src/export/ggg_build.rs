@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, GemSpec, ItemSpec, lookup_ascendancy, lookup_class};
+use crate::character::validate::non_empty_trimmed;
 use crate::guardrails::types::parse_charm_slot_index;
 use crate::tree::PassiveGraph;
 
@@ -308,10 +309,6 @@ pub struct SerializeBuildOptions {
     pub link: Option<String>,
     /// Optional milestone label attached to emitted warnings.
     pub milestone_label: Option<String>,
-    /// Optional uniform `level_interval` applied to entries (None for per-milestone files).
-    pub level_interval: Option<[u8; 2]>,
-    /// Whether to include implied class & ascendancy start nodes (default `true`, matching PoB2).
-    pub include_start_nodes: bool,
 }
 
 impl SerializeBuildOptions {
@@ -320,8 +317,6 @@ impl SerializeBuildOptions {
             name: Some(name),
             link: None,
             milestone_label,
-            level_interval: None,
-            include_start_nodes: true,
         }
     }
 }
@@ -334,9 +329,7 @@ pub struct SerializedGggBuild {
 }
 
 fn trim_non_empty(opt: Option<&str>) -> Option<String> {
-    opt.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    non_empty_trimmed(opt).map(ToOwned::to_owned)
 }
 
 struct WarningSink<'a> {
@@ -344,14 +337,7 @@ struct WarningSink<'a> {
     milestone: Option<&'a str>,
 }
 
-impl<'a> WarningSink<'a> {
-    fn new(milestone: Option<&'a str>) -> Self {
-        Self {
-            out: Vec::new(),
-            milestone,
-        }
-    }
-
+impl WarningSink<'_> {
     fn push(
         &mut self,
         code: ExportWarningCode,
@@ -378,7 +364,10 @@ pub fn build_ggg_build(
     index: &ExportIndex,
     opts: &SerializeBuildOptions,
 ) -> Result<(Build, Vec<ExportWarning>)> {
-    let mut warnings = WarningSink::new(opts.milestone_label.as_deref());
+    let mut warnings = WarningSink {
+        out: Vec::new(),
+        milestone: opts.milestone_label.as_deref(),
+    };
 
     let name = trim_non_empty(opts.name.as_deref())
         .or_else(|| trim_non_empty(Some(spec.meta.slug.as_str())))
@@ -411,11 +400,10 @@ pub fn build_ggg_build(
         index,
         ascendancy.as_deref(),
         &items_by_key,
-        opts,
         &mut warnings,
     );
-    let skills = build_skills(spec, index, opts, &mut warnings);
-    let inventory_slots = build_inventory_slots(spec, index, opts, &mut warnings);
+    let skills = build_skills(spec, index, &mut warnings);
+    let inventory_slots = build_inventory_slots(spec, index, &mut warnings);
 
     let build = Build {
         name,
@@ -456,7 +444,6 @@ fn build_passives(
     index: &ExportIndex,
     valid_ascendancy: Option<&str>,
     items_by_key: &HashMap<&str, &ItemSpec>,
-    opts: &SerializeBuildOptions,
     warnings: &mut WarningSink<'_>,
 ) -> Vec<BuildPassiveEntry> {
     let mut attr_choice_by_node: HashMap<u32, &'static str> = HashMap::new();
@@ -472,25 +459,17 @@ fn build_passives(
 
     let mut alloc_ws: BTreeMap<u32, u8> = BTreeMap::new();
 
-    if opts.include_start_nodes {
-        let class_start = graph
-            .class(&spec.character.class)
-            .map(|c| c.start_node_id)
-            .or_else(|| lookup_class(&spec.character.class).map(|c| c.start_node_id));
-        if let Some(start_id) = class_start {
-            alloc_ws.insert(start_id, 0);
-        }
-
-        if let Some(asc_id) = valid_ascendancy {
-            let asc_start = graph
-                .ascendancy(asc_id)
-                .map(|a| a.start_node_id)
-                .or_else(|| lookup_ascendancy(asc_id).map(|a| a.start_node_id));
-            if let Some(start_id) = asc_start {
-                alloc_ws.insert(start_id, 0);
-            }
-        }
-    }
+    let class_start = graph
+        .class(&spec.character.class)
+        .map(|c| c.start_node_id)
+        .or_else(|| lookup_class(&spec.character.class).map(|c| c.start_node_id));
+    let asc_start = valid_ascendancy.and_then(|asc_id| {
+        graph
+            .ascendancy(asc_id)
+            .map(|a| a.start_node_id)
+            .or_else(|| lookup_ascendancy(asc_id).map(|a| a.start_node_id))
+    });
+    alloc_ws.extend(class_start.into_iter().chain(asc_start).map(|id| (id, 0)));
 
     for (ws, list) in [
         (0u8, &spec.tree.nodes),
@@ -604,7 +583,7 @@ fn build_passives(
 
         out.push(BuildPassive {
             id: rec.string_id.clone(),
-            level_interval: opts.level_interval,
+            level_interval: None,
             weapon_set: Some(ws),
             additional_text: (!note_parts.is_empty()).then(|| note_parts.join("\n")),
         });
@@ -620,7 +599,6 @@ fn build_passives(
 fn build_skills(
     spec: &BuildSpec,
     index: &ExportIndex,
-    opts: &SerializeBuildOptions,
     warnings: &mut WarningSink<'_>,
 ) -> Vec<BuildSkillEntry> {
     let mut out = Vec::new();
@@ -634,28 +612,16 @@ fn build_skills(
 
         let mut active_candidates: Vec<Option<(&GemSpec, &GemDbRecord)>> = Vec::new();
         let mut support_candidates: Vec<(&GemSpec, &GemDbRecord)> = Vec::new();
-        let mut unknown_active_present = false;
 
         for gem in &group.gems {
             if !gem.enabled {
                 continue;
             }
-            let resolved_rec = if !gem.id.trim().is_empty() {
-                index.resolve_gem(gem.id.trim())
-            } else {
-                gem.skill_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|sid| index.resolve_gem(sid))
-            };
+            let gem_id = non_empty_trimmed(Some(&gem.id));
+            let skill_id = non_empty_trimmed(gem.skill_id.as_deref());
+            let resolved_rec = gem_id.or(skill_id).and_then(|id| index.resolve_gem(id));
             let Some(rec) = resolved_rec else {
-                if gem.id.trim().is_empty()
-                    && gem
-                        .skill_id
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-                {
+                if gem_id.is_none() && skill_id.is_some() {
                     continue;
                 }
                 warnings.push(
@@ -670,7 +636,6 @@ fn build_skills(
                 );
                 if !looks_like_support_gem_spec(gem) {
                     active_candidates.push(None);
-                    unknown_active_present = true;
                 }
                 continue;
             };
@@ -707,19 +672,17 @@ fn build_skills(
         };
 
         let Some((primary_gem, primary_rec)) = selected_slot else {
-            if unknown_active_present {
-                for (_, sibling_rec) in active_candidates.iter().flatten() {
-                    warnings.push(
-                        ExportWarningCode::UnknownGemId,
-                        Some(sibling_rec.id.clone()),
-                        Some(sibling_rec.name.clone()),
-                        true,
-                        format!(
-                            "sibling active gem `{}` ('{}') in skill group '{group_label}' was dropped because primary active gem slot (main_active_skill={}) is unknown",
-                            sibling_rec.id, sibling_rec.name, group.main_active_skill
-                        ),
-                    );
-                }
+            for (_, sibling_rec) in active_candidates.iter().flatten() {
+                warnings.push(
+                    ExportWarningCode::UnknownGemId,
+                    Some(sibling_rec.id.clone()),
+                    Some(sibling_rec.name.clone()),
+                    true,
+                    format!(
+                        "sibling active gem `{}` ('{}') in skill group '{group_label}' was dropped because primary active gem slot (main_active_skill={}) is unknown",
+                        sibling_rec.id, sibling_rec.name, group.main_active_skill
+                    ),
+                );
             }
             continue;
         };
@@ -760,22 +723,21 @@ fn build_skills(
         let supports: Vec<BuildSupportEntry> = support_candidates
             .into_iter()
             .map(|(sup_gem, sup_rec)| {
-                let sup_text = format_gem_additional_text(sup_gem, true);
-                if sup_text.is_some() || opts.level_interval.is_some() {
-                    BuildSupportEntry::Object(BuildSupport {
-                        id: sup_rec.id.clone(),
-                        level_interval: opts.level_interval,
-                        additional_text: sup_text,
-                    })
-                } else {
-                    BuildSupportEntry::Id(sup_rec.id.clone())
+                let id = sup_rec.id.clone();
+                match format_gem_additional_text(sup_gem, true) {
+                    None => BuildSupportEntry::Id(id),
+                    additional_text => BuildSupportEntry::Object(BuildSupport {
+                        id,
+                        level_interval: None,
+                        additional_text,
+                    }),
                 }
             })
             .collect();
 
         out.push(BuildSkillEntry::Object(BuildSkill {
             id: primary_rec.id.clone(),
-            level_interval: opts.level_interval,
+            level_interval: None,
             additional_text: format_gem_additional_text(primary_gem, false),
             support_skills: (!supports.is_empty()).then_some(supports),
         }));
@@ -787,16 +749,12 @@ fn build_skills(
 /// Mirror `BuildExportPoE2.lua:101-116` gem additional_text convention, preserving valid
 /// PoE 2 markup tags in user notes while stripping stray braces (`L4`).
 fn format_gem_additional_text(gem: &GemSpec, is_support: bool) -> Option<String> {
-    if let Some(note) = gem.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let sanitized = sanitize_note_preserving_markup(note);
-        if !sanitized.is_empty() {
-            return Some(sanitized);
-        }
+    let note = gem.note.as_deref().unwrap_or_default().trim();
+    let sanitized = sanitize_note_preserving_markup(note);
+    if !sanitized.is_empty() {
+        return Some(sanitized);
     }
-    if gem.level == 0 {
-        return None;
-    }
-    if is_support && gem.level == 1 && gem.quality == 0 {
+    if gem.level == 0 || (is_support && gem.level == 1 && gem.quality == 0) {
         return None;
     }
     if gem.quality > 0 {
@@ -809,7 +767,6 @@ fn format_gem_additional_text(gem: &GemSpec, is_support: bool) -> Option<String>
 fn build_inventory_slots(
     spec: &BuildSpec,
     index: &ExportIndex,
-    opts: &SerializeBuildOptions,
     warnings: &mut WarningSink<'_>,
 ) -> Vec<BuildInventorySlot> {
     let socketed_jewel_keys: HashSet<&str> =
@@ -821,12 +778,11 @@ fn build_inventory_slots(
         if trimmed_name.is_empty() {
             continue;
         }
-        if let Some(slot_prefix) = rune_slot_key.split(" Rune").next() {
-            runes_by_slot
-                .entry(slot_prefix.trim().to_ascii_lowercase())
-                .or_default()
-                .push(trimmed_name.to_string());
-        }
+        let slot = rune_slot_key.split(" Rune").next().unwrap_or(rune_slot_key);
+        runes_by_slot
+            .entry(slot.trim().to_ascii_lowercase())
+            .or_default()
+            .push(trimmed_name.to_string());
     }
 
     let mut socketed_item_jewels: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -853,12 +809,7 @@ fn build_inventory_slots(
         {
             continue;
         }
-        let Some(slot_name) = item
-            .slot
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(slot_name) = non_empty_trimmed(item.slot.as_deref()) else {
             continue;
         };
 
@@ -934,21 +885,18 @@ fn build_inventory_slots(
         let slot_lower = slot_name.to_ascii_lowercase();
         let slot_runes = runes_by_slot
             .get(&slot_lower)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .map_or(&[][..], Vec::as_slice);
         let mut additional_text = format_parsed_item_additional_text(item, &parsed, slot_runes);
-        if let Some(jewels) = socketed_item_jewels.get(&slot_lower) {
-            for j in jewels {
-                additional_text.push_str("\n<b>{Socketed Jewel:}\n");
-                additional_text.push_str(j);
-            }
+        for jewel in socketed_item_jewels.get(&slot_lower).into_iter().flatten() {
+            additional_text.push_str("\n<b>{Socketed Jewel:}\n");
+            additional_text.push_str(jewel);
         }
 
         out.push(BuildInventorySlot {
             inventory_id: mapping.inventory_id.clone(),
             slot_x: Some(mapping.slot_x),
             slot_y: None,
-            level_interval: opts.level_interval,
+            level_interval: None,
             unique_name,
             additional_text: Some(additional_text),
         });

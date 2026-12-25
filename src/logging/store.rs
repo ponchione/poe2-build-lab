@@ -59,7 +59,6 @@ pub struct LogDiagnosticsSummary {
 enum LogWriteMsg {
     Entry(LogEntry),
     Flush(mpsc::Sender<()>),
-    Shutdown,
 }
 
 struct AsyncLogWriter {
@@ -92,12 +91,6 @@ impl AsyncLogWriter {
                             }
                             let _ = ack.send(());
                         }
-                        LogWriteMsg::Shutdown => {
-                            if let Some(w) = writer.as_mut() {
-                                let _ = w.flush();
-                            }
-                            break;
-                        }
                     }
                 }
             })
@@ -126,15 +119,14 @@ impl AsyncLogWriter {
 
 impl Drop for AsyncLogWriter {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(LogWriteMsg::Shutdown);
-        }
+        drop(self.tx.take());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
+#[derive(Default)]
 struct LogStoreInner {
     next_seq: u64,
     total_events: u64,
@@ -191,12 +183,8 @@ impl LogStore {
             log_file,
             ring_capacity: ring_capacity.max(16),
             inner: Mutex::new(LogStoreInner {
-                next_seq: 0,
-                total_events: 0,
-                warn_count: 0,
-                error_count: 0,
-                client_error_count: 0,
                 ring: VecDeque::with_capacity(ring_capacity.clamp(16, 2048)),
+                ..LogStoreInner::default()
             }),
             writer,
         }
@@ -216,7 +204,7 @@ impl LogStore {
         target: &str,
         message: String,
         fields: BTreeMap<String, serde_json::Value>,
-    ) -> LogEntry {
+    ) {
         let level_upper = normalize_level(level);
         let ts = utc_now_iso8601_millis();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -248,10 +236,8 @@ impl LogStore {
         drop(guard);
 
         if let Some(writer) = self.writer.as_ref() {
-            writer.enqueue(entry.clone(), level_upper == "ERROR");
+            writer.enqueue(entry, level_upper == "ERROR");
         }
-
-        entry
     }
 
     pub fn query(

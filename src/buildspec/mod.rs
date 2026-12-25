@@ -149,7 +149,7 @@ pub fn load_buildspec_input(
     if is_xml_or_code {
         spec.meta.milestone = effective_milestone.clone();
         if milestone.is_some() {
-            milestone_context.strip_milestone_owned_config(&mut spec.config);
+            milestone_context.strip_milestone_env_config(&mut spec.config);
             milestone_context.strip_future_act_quest_passives(&mut spec.tree);
         }
     } else if is_live_file {
@@ -206,15 +206,6 @@ fn load_raw_buildspec(
                         .with_context(|| format!("failed to parse PoB2 XML from {source}"))?;
                     return Ok((source, InputFormat::Pob2Xml, spec, Some(raw)));
                 }
-                if raw_trimmed.starts_with('{') {
-                    let mut spec = BuildSpec::from_json_str(&raw)
-                        .with_context(|| format!("failed to parse JSON BuildSpec from {source}"))?;
-                    spec.apply_milestone_override_from_dir(path, milestone)
-                        .with_context(|| {
-                            format!("failed to apply milestone override for {source}")
-                        })?;
-                    return Ok((source, InputFormat::BuildSpecJson, spec, None));
-                }
                 if let Ok(decoded_xml) = decode_share_code(raw_trimmed)
                     && decoded_xml.trim_start().starts_with('<')
                 {
@@ -223,16 +214,20 @@ fn load_raw_buildspec(
                     })?;
                     return Ok((source, InputFormat::ShareCode, spec, Some(decoded_xml)));
                 }
-                if let Ok(mut spec) = BuildSpec::from_toml_str(&raw) {
-                    spec.apply_milestone_override_from_dir(path, milestone)
-                        .with_context(|| {
-                            format!("failed to apply milestone override for {source}")
-                        })?;
-                    return Ok((source, InputFormat::BuildSpecToml, spec, None));
-                }
-                bail!(
-                    "could not recognize {source} as a BuildSpec (.toml/.json), PoB2 XML, or PoB2 share code"
-                );
+                let (format, mut spec) = if raw_trimmed.starts_with('{') {
+                    let spec = BuildSpec::from_json_str(&raw)
+                        .with_context(|| format!("failed to parse JSON BuildSpec from {source}"))?;
+                    (InputFormat::BuildSpecJson, spec)
+                } else if let Ok(spec) = BuildSpec::from_toml_str(&raw) {
+                    (InputFormat::BuildSpecToml, spec)
+                } else {
+                    bail!(
+                        "could not recognize {source} as a BuildSpec (.toml/.json), PoB2 XML, or PoB2 share code"
+                    );
+                };
+                spec.apply_milestone_override_from_dir(path, milestone)
+                    .with_context(|| format!("failed to apply milestone override for {source}"))?;
+                Ok((source, format, spec, None))
             }
         };
     }
@@ -280,9 +275,6 @@ pub enum BuildSpecError {
 
     #[error("JSON parse error: {0}")]
     JsonParse(String),
-
-    #[error("JSON serialization error: {0}")]
-    JsonSerialize(String),
 
     #[error("unknown milestone `{milestone}` (expected act1..act6, early-maps, or endgame)")]
     UnknownMilestone { milestone: String },

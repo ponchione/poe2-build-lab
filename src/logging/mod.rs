@@ -4,11 +4,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Subscriber};
+use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -22,8 +21,6 @@ const DEFAULT_DAEMON_STDERR_FILTER: &str = "poe2lab=warn,error";
 const DEFAULT_CLI_STDERR_FILTER: &str = "error";
 
 static GLOBAL_STORE: OnceLock<Arc<LogStore>> = OnceLock::new();
-static SUBSCRIBER_INITIALIZED: AtomicBool = AtomicBool::new(false);
-static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Custom `tracing_subscriber::Layer` forwarding structured events into a [`LogStore`].
 pub struct JsonlRingLayer {
@@ -43,7 +40,7 @@ impl<S: Subscriber> Layer<S> for JsonlRingLayer {
         event.record(&mut visitor);
         let message = visitor.message.unwrap_or_else(|| meta.name().to_string());
         self.store.record(
-            level_to_str(meta.level()),
+            meta.level().as_str(),
             meta.target(),
             message,
             visitor.fields,
@@ -58,34 +55,36 @@ struct JsonFieldVisitor {
 }
 
 impl JsonFieldVisitor {
+    fn insert(&mut self, field: &Field, value: impl Into<serde_json::Value>) {
+        self.fields.insert(field.name().to_string(), value.into());
+    }
+
     fn record_text(&mut self, field: &Field, text: String) {
         if field.name() == "message" {
             self.message = Some(text);
         } else {
-            self.fields
-                .insert(field.name().to_string(), serde_json::Value::String(text));
+            self.insert(field, text);
         }
     }
 }
 
 impl Visit for JsonFieldVisitor {
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields.insert(field.name().to_string(), value.into());
+        self.insert(field, value);
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields.insert(field.name().to_string(), value.into());
+        self.insert(field, value);
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
         if let Some(num) = serde_json::Number::from_f64(value) {
-            self.fields
-                .insert(field.name().to_string(), serde_json::Value::Number(num));
+            self.insert(field, num);
         }
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields.insert(field.name().to_string(), value.into());
+        self.insert(field, value);
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
@@ -93,10 +92,7 @@ impl Visit for JsonFieldVisitor {
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.fields.insert(
-            field.name().to_string(),
-            serde_json::Value::String(value.to_string()),
-        );
+        self.insert(field, value.to_string());
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
@@ -148,7 +144,6 @@ pub fn init_logging(
         );
 
     if registry.try_init().is_ok() {
-        SUBSCRIBER_INITIALIZED.store(true, Ordering::Release);
         let _ = GLOBAL_STORE.set(Arc::clone(&store));
         install_panic_hook();
     }
@@ -157,7 +152,7 @@ pub fn init_logging(
 }
 
 pub fn is_subscriber_initialized() -> bool {
-    SUBSCRIBER_INITIALIZED.load(Ordering::Acquire)
+    GLOBAL_STORE.get().is_some()
 }
 
 pub fn global_store() -> Option<Arc<LogStore>> {
@@ -165,9 +160,6 @@ pub fn global_store() -> Option<Arc<LogStore>> {
 }
 
 fn install_panic_hook() {
-    if PANIC_HOOK_INSTALLED.swap(true, Ordering::AcqRel) {
-        return;
-    }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let location = info
@@ -232,16 +224,6 @@ fn discover_git_common_dir(anchor: &Path) -> Option<PathBuf> {
     let path_str = String::from_utf8(out.stdout).ok()?;
     let trimmed = path_str.trim();
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-}
-
-fn level_to_str(level: &Level) -> &'static str {
-    match *level {
-        Level::ERROR => "ERROR",
-        Level::WARN => "WARN",
-        Level::INFO => "INFO",
-        Level::DEBUG => "DEBUG",
-        Level::TRACE => "TRACE",
-    }
 }
 
 #[cfg(test)]

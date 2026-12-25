@@ -25,7 +25,8 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
-use crate::config::WorkspacePaths;
+use crate::character::{ResolvedSpecTarget, resolve_live_spec_target, resolve_spec_target};
+use crate::config::{UpstreamPins, WorkspacePaths};
 use crate::db::{ActFilter, IndexDb, default_db_path};
 use crate::doctor::{DoctorReport, run_doctor};
 use crate::guardrails::MilestonesFile;
@@ -51,38 +52,6 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Commands,
-}
-
-impl Commands {
-    pub fn command_name(&self) -> &'static str {
-        match self {
-            Self::Doctor { .. } => "doctor",
-            Self::Eval(_) => "eval",
-            Self::Regress(_) => "regress",
-            Self::Ingest(_) => "ingest",
-            Self::ExtractAssets(_) => "extract-assets",
-            Self::Query(_) => "query",
-            Self::Node(_) => "node",
-            Self::CheckTree(_) => "check-tree",
-            Self::Audit(_) => "audit",
-            Self::WhatIf(_) => "what-if",
-            Self::Export(_) => "export",
-            Self::ItemEval(_) => "item-eval",
-            Self::WaystoneEval(_) => "waystone-eval",
-            Self::DeathLog(_) => "death-log",
-            Self::SolveTree(_) => "solve-tree",
-            Self::Optimize(_) => "optimize",
-            Self::Supports(_) => "supports",
-            Self::Sensitivity(_) => "sensitivity",
-            Self::Synergy(_) => "synergy",
-            Self::Radar(_) => "radar",
-            Self::Char(_) => "char",
-            Self::Snapshot(_) => "snapshot",
-            Self::Watch(_) => "watch",
-            Self::Mcp(_) => "mcp",
-            Self::Ui(_) => "ui",
-        }
-    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -188,6 +157,12 @@ pub struct SpecTargetArgs {
     pub char_slug: Option<String>,
 }
 
+impl SpecTargetArgs {
+    pub(super) fn resolve(&self, paths: &WorkspacePaths) -> Result<ResolvedSpecTarget> {
+        resolve_spec_target(paths, self.spec.as_deref(), self.char_slug.as_deref())
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct BuildTargetArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
@@ -198,6 +173,12 @@ pub struct BuildTargetArgs {
     /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
     #[arg(long = "char")]
     pub char_slug: Option<String>,
+}
+
+impl BuildTargetArgs {
+    pub(super) fn resolve_live(&self, paths: &WorkspacePaths) -> Result<ResolvedSpecTarget> {
+        resolve_live_spec_target(paths, self.build.as_deref(), self.char_slug.as_deref())
+    }
 }
 
 #[derive(Debug, Args)]
@@ -257,17 +238,13 @@ impl WorkerTimeoutArgs60 {
     }
 }
 
+/// Prints `report` as JSON or through `pretty`, and returns the success exit code.
 pub(super) fn emit<T: Serialize>(
     report: &T,
     json_output: bool,
     pretty: impl FnOnce(&T),
-) -> Result<()> {
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(report)?);
-    } else {
-        pretty(report);
-    }
-    Ok(())
+) -> Result<ExitCode> {
+    emit_status(report, json_output, true, pretty)
 }
 
 pub(super) fn emit_status<T: Serialize>(
@@ -276,7 +253,11 @@ pub(super) fn emit_status<T: Serialize>(
     ok: bool,
     pretty: impl FnOnce(&T),
 ) -> Result<ExitCode> {
-    emit(report, json_output, pretty)?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        pretty(report);
+    }
     Ok(if ok {
         ExitCode::SUCCESS
     } else {
@@ -286,6 +267,18 @@ pub(super) fn emit_status<T: Serialize>(
 
 pub(super) fn short_rev(s: &str) -> &str {
     &s[..s.len().min(12)]
+}
+
+pub(super) fn legal_label(legal: bool) -> &'static str {
+    if legal { "LEGAL" } else { "ILLEGAL" }
+}
+
+pub(super) fn print_upstream(upstream: &UpstreamPins) {
+    println!(
+        "  upstream:   pob2={} skilltree={}",
+        short_rev(&upstream.pob2_rev),
+        short_rev(&upstream.skilltree_rev)
+    );
 }
 
 pub(super) fn resolve_act_filter(
@@ -327,28 +320,18 @@ fn print_doctor_pretty(r: &DoctorReport) {
         r.runtime.luautf8_exists,
         r.runtime.matches_lock
     );
-    println!(
-        "  pob2:       {} (rev={}, clean_before={:?}, clean_after={:?})",
-        if r.vendor_pob2.ok { "ok" } else { "FAIL" },
-        r.vendor_pob2
-            .actual_rev
-            .as_deref()
-            .map(short_rev)
-            .unwrap_or("missing"),
-        r.vendor_pob2.clean_before_boot,
-        r.vendor_pob2.clean_after_boot
-    );
-    println!(
-        "  skilltree:  {} (rev={}, clean_before={:?}, clean_after={:?})",
-        if r.vendor_skilltree.ok { "ok" } else { "FAIL" },
-        r.vendor_skilltree
-            .actual_rev
-            .as_deref()
-            .map(short_rev)
-            .unwrap_or("missing"),
-        r.vendor_skilltree.clean_before_boot,
-        r.vendor_skilltree.clean_after_boot
-    );
+    for (label, repo) in [
+        ("pob2:", &r.vendor_pob2),
+        ("skilltree:", &r.vendor_skilltree),
+    ] {
+        println!(
+            "  {label:<11} {} (rev={}, clean_before={:?}, clean_after={:?})",
+            if repo.ok { "ok" } else { "FAIL" },
+            repo.actual_rev.as_deref().map_or("missing", short_rev),
+            repo.clean_before_boot,
+            repo.clean_after_boot
+        );
+    }
     if let Some(boot) = &r.worker.boot_info {
         println!(
             "  worker:     ok (boot={}ms, rss={}MB, tree={}, pob2={}, luajit={})",

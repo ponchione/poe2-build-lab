@@ -51,9 +51,7 @@ pub fn resolve_milestones_to_stage(
     target_milestone: &str,
     explicit: Option<&[String]>,
 ) -> Result<Vec<String>> {
-    if let Some(list) = explicit
-        && !list.is_empty()
-    {
+    if let Some(list) = explicit.filter(|list| !list.is_empty()) {
         let mut out = Vec::with_capacity(list.len());
         for name in list {
             let trimmed = name.trim();
@@ -74,13 +72,11 @@ pub fn resolve_milestones_to_stage(
     milestones_file.get(target)?;
 
     if let Some(pos) = CANONICAL_MILESTONES.iter().position(|&m| m == target) {
-        let mut out = Vec::with_capacity(pos + 1);
-        for &m in &CANONICAL_MILESTONES[..=pos] {
-            if milestones_file.milestones.contains_key(m) {
-                out.push(m.to_string());
-            }
-        }
-        Ok(out)
+        Ok(CANONICAL_MILESTONES[..=pos]
+            .iter()
+            .filter(|m| milestones_file.milestones.contains_key(**m))
+            .map(|m| m.to_string())
+            .collect())
     } else {
         Ok(vec![target.to_string()])
     }
@@ -328,8 +324,7 @@ fn build_unified_skills(
                 .entry((sid, occ))
                 .or_insert_with(|| UnifiedSkillTimeline {
                     first_seen: (*stage_idx, group_pos),
-                    appearances: Vec::new(),
-                    supports: BTreeMap::new(),
+                    ..Default::default()
                 });
             if tl.appearances.last().is_none_or(|(s, _)| *s != *stage_idx) {
                 tl.appearances.push((*stage_idx, skill_text));
@@ -342,7 +337,7 @@ fn build_unified_skills(
                     let stl = tl.supports.entry((sup_id, sup_occ)).or_insert_with(|| {
                         UnifiedSupportTimeline {
                             first_seen: (*stage_idx, sup_pos),
-                            appearances: Vec::new(),
+                            ..Default::default()
                         }
                     });
                     if stl.appearances.last().is_none_or(|(s, _)| *s != *stage_idx) {

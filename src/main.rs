@@ -1,11 +1,13 @@
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
+use poe2lab::cli::Cli;
 use tracing::{error, info};
 
 fn main() -> ExitCode {
-    let cli = poe2lab::cli::Cli::parse();
-    let command = cli.command.command_name();
+    let matches = Cli::command().get_matches();
+    let command = matches.subcommand_name().unwrap_or_default();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let store =
         poe2lab::logging::init_logging(command, cli.root.as_deref(), cli.app_log_file.as_deref());
     info!(

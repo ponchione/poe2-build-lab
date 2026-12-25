@@ -122,10 +122,6 @@ impl PobWorker {
             }
         });
 
-        let kill_wait = |c: &mut Child| {
-            let _ = c.kill();
-            let _ = c.wait();
-        };
         let hello_line = match rx.recv_timeout(boot_timeout) {
             Ok(Ok(line)) => line,
             Ok(Err(e)) => {
@@ -134,16 +130,16 @@ impl PobWorker {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 kill_wait(&mut child);
-                let stderr = stderr_buf.lock().map(|s| s.clone()).unwrap_or_default();
                 return Err(WorkerError::BootTimeout {
                     timeout_ms: boot_timeout.as_millis() as u64,
-                    stderr,
+                    stderr: snapshot(&stderr_buf),
                 });
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = child.wait();
-                let stderr = stderr_buf.lock().map(|s| s.clone()).unwrap_or_default();
-                return Err(WorkerError::BootExited { stderr });
+                return Err(WorkerError::BootExited {
+                    stderr: snapshot(&stderr_buf),
+                });
             }
         };
 
@@ -192,10 +188,7 @@ impl PobWorker {
     }
 
     pub(crate) fn stderr_snapshot(&self) -> String {
-        self.stderr_buf
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        snapshot(&self.stderr_buf)
     }
 
     pub fn call_typed<P: Serialize, R: DeserializeOwned>(
@@ -253,26 +246,20 @@ impl PobWorker {
             }
         };
 
-        let resp: RpcResponseTyped<R> = match serde_json::from_str(&line) {
-            Ok(parsed) => {
-                if line.capacity() <= MAX_RECYCLED_CAPACITY {
-                    let _ = self.recycle_tx.send(line);
-                }
-                parsed
-            }
-            Err(source) => {
-                if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_ok() {
-                    if line.capacity() <= MAX_RECYCLED_CAPACITY {
-                        let _ = self.recycle_tx.send(line);
-                    }
-                    return Err(WorkerError::InvalidResponse {
-                        method: method.to_string(),
-                        source,
-                    });
-                }
+        let invalid_response = |source| WorkerError::InvalidResponse {
+            method: method.to_string(),
+            source,
+        };
+        let parsed = match serde_json::from_str::<RpcResponseTyped<R>>(&line) {
+            Err(source) if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_err() => {
                 return Err(WorkerError::InvalidFrame { line, source });
             }
+            parsed => parsed.map_err(invalid_response),
         };
+        if line.capacity() <= MAX_RECYCLED_CAPACITY {
+            let _ = self.recycle_tx.send(line);
+        }
+        let resp = parsed?;
 
         if resp.id != Some(id) {
             return Err(WorkerError::Protocol {
@@ -293,20 +280,8 @@ impl PobWorker {
 
         match resp.result {
             Some(val) => Ok(val),
-            None => serde_json::from_str("null").map_err(|source| WorkerError::InvalidResponse {
-                method: method.to_string(),
-                source,
-            }),
+            None => serde_json::from_str("null").map_err(invalid_response),
         }
-    }
-
-    pub fn call(
-        &mut self,
-        method: &str,
-        params: serde_json::Value,
-        timeout: Duration,
-    ) -> Result<serde_json::Value, WorkerError> {
-        self.call_typed(method, &params, timeout)
     }
 
     pub fn load(&mut self, xml: &str, timeout: Duration) -> Result<LoadResult, WorkerError> {
@@ -325,22 +300,6 @@ impl PobWorker {
                 xml,
                 include_coverage,
             },
-            timeout,
-        )
-    }
-
-    pub fn eval(
-        &mut self,
-        state_id: u64,
-        weapon_set: Option<u8>,
-        main_socket_group: Option<usize>,
-        timeout: Duration,
-    ) -> Result<EvalOutput, WorkerError> {
-        self.eval_with_options(
-            state_id,
-            weapon_set,
-            main_socket_group,
-            &EvalRequestOptions::default(),
             timeout,
         )
     }
@@ -425,8 +384,7 @@ impl PobWorker {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                kill_wait(&mut self.child);
                 return Ok(());
             }
             let sleep_ms = SHUTDOWN_BACKOFF_MS[backoff_idx.min(SHUTDOWN_BACKOFF_MS.len() - 1)];
@@ -440,8 +398,16 @@ impl Drop for PobWorker {
     fn drop(&mut self) {
         self.stdin.take();
         if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            kill_wait(&mut self.child);
         }
     }
+}
+
+fn kill_wait(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn snapshot(stderr_buf: &Mutex<String>) -> String {
+    stderr_buf.lock().map(|s| s.clone()).unwrap_or_default()
 }

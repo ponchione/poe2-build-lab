@@ -308,15 +308,11 @@ pub fn build_planner_candidates_from_roots(
 pub fn select_best_build_planner_candidate(
     candidates: &[WslBuildPlannerCandidate],
 ) -> Option<&WslBuildPlannerCandidate> {
-    candidates
-        .iter()
-        .find(|c| c.exists && c.wsl_path.is_some())
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|c| c.poe2_parent_exists && c.wsl_path.is_some())
-        })
-        .or_else(|| candidates.iter().find(|c| c.wsl_path.is_some()))
+    let reachable = || candidates.iter().filter(|c| c.wsl_path.is_some());
+    reachable()
+        .find(|c| c.exists)
+        .or_else(|| reachable().find(|c| c.poe2_parent_exists))
+        .or_else(|| reachable().next())
 }
 
 /// Probe Windows `%USERPROFILE%` and `MyDocuments` through `powershell.exe` to discover the

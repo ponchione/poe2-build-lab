@@ -94,11 +94,10 @@ pub fn run_synergy(
         act_filter.as_ref(),
     )?;
     if json_output && args.detail == ReportDetail::Headline {
-        emit(&report.headline(), true, |_| {})?;
+        emit(&report.headline(), true, |_| {})
     } else {
-        emit(&report, json_output, print_synergy_pretty)?;
+        emit(&report, json_output, print_synergy_pretty)
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 pub fn run_radar_cli(
@@ -121,8 +120,7 @@ pub fn run_radar_cli(
             db_path: args.db,
         },
     )?;
-    emit(&report, json_output, print_radar_pretty)?;
-    Ok(ExitCode::SUCCESS)
+    emit(&report, json_output, print_radar_pretty)
 }
 
 fn print_synergy_pretty(r: &SynergyReport) {
@@ -158,15 +156,9 @@ fn print_synergy_pretty(r: &SynergyReport) {
             } else {
                 "UNVERIFIED"
             };
-            let en_scope = if pair.enabler.scope.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", pair.enabler.scope)
-            };
-            let py_scope = if pair.payoff.scope.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", pair.payoff.scope)
+            let scope_tag = |scope: &str| match scope {
+                "" => String::new(),
+                scope => format!(" [{scope}]"),
             };
             println!(
                 "  {}. [{} | {} | score={:.2}] {} ({}){} -> {} ({}){}",
@@ -176,37 +168,25 @@ fn print_synergy_pretty(r: &SynergyReport) {
                 pair.score,
                 pair.enabler.name,
                 pair.enabler.category,
-                en_scope,
+                scope_tag(&pair.enabler.scope),
                 pair.payoff.name,
                 pair.payoff.category,
-                py_scope
+                scope_tag(&pair.payoff.scope)
             );
-            println!(
-                "       enabler: {}:{} | cov={} (f={}/p={}/n={})",
-                pair.enabler.kind,
-                pair.enabler.id,
-                pair.enabler.coverage_status.as_str(),
-                pair.enabler.coverage_counts.full,
-                pair.enabler.coverage_counts.partial,
-                pair.enabler.coverage_counts.none
-            );
-            if let Some(line) = pair.enabler.matched_lines.first() {
-                for sub in line.lines().take(2) {
-                    println!("         - {sub}");
-                }
-            }
-            println!(
-                "       payoff:  {}:{} | cov={} (f={}/p={}/n={})",
-                pair.payoff.kind,
-                pair.payoff.id,
-                pair.payoff.coverage_status.as_str(),
-                pair.payoff.coverage_counts.full,
-                pair.payoff.coverage_counts.partial,
-                pair.payoff.coverage_counts.none
-            );
-            if let Some(line) = pair.payoff.matched_lines.first() {
-                for sub in line.lines().take(2) {
-                    println!("         - {sub}");
+            for (role, entity) in [("enabler:", &pair.enabler), ("payoff:", &pair.payoff)] {
+                println!(
+                    "       {role:<8} {}:{} | cov={} (f={}/p={}/n={})",
+                    entity.kind,
+                    entity.id,
+                    entity.coverage_status.as_str(),
+                    entity.coverage_counts.full,
+                    entity.coverage_counts.partial,
+                    entity.coverage_counts.none
+                );
+                if let Some(line) = entity.matched_lines.first() {
+                    for sub in line.lines().take(2) {
+                        println!("         - {sub}");
+                    }
                 }
             }
             if !pair.shared_tags.is_empty() || !pair.shared_terms.is_empty() {
@@ -254,26 +234,17 @@ fn print_radar_pretty(r: &RadarReport) {
     }
 
     if r.local_matches.db_available {
-        if !r.local_matches.skill_matches.is_empty() {
-            println!("  local index skill/ascendancy matches:");
-            for m in &r.local_matches.skill_matches {
+        for (label, matches) in [
+            ("skill/ascendancy", &r.local_matches.skill_matches),
+            ("unique", &r.local_matches.unique_matches),
+        ] {
+            if !matches.is_empty() {
+                println!("  local index {label} matches:");
+            }
+            for m in matches {
                 println!(
                     "    - [{}] {} (id={}) | coverage={} (f={}/p={}/n={})",
                     m.kind,
-                    m.name,
-                    m.id,
-                    m.coverage_status.as_str(),
-                    m.coverage_counts.full,
-                    m.coverage_counts.partial,
-                    m.coverage_counts.none
-                );
-            }
-        }
-        if !r.local_matches.unique_matches.is_empty() {
-            println!("  local index unique matches:");
-            for m in &r.local_matches.unique_matches {
-                println!(
-                    "    - [unique] {} (id={}) | coverage={} (f={}/p={}/n={})",
                     m.name,
                     m.id,
                     m.coverage_status.as_str(),

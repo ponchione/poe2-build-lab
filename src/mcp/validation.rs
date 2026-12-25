@@ -36,11 +36,26 @@ pub(super) fn validate_slug_opt(slug: Option<&str>) -> DispatchRes<()> {
 
 pub(super) fn resolve_mcp_target(
     paths: &WorkspacePaths,
-    explicit: Option<&str>,
-    char_slug: Option<&str>,
+    explicit: &Option<String>,
+    char_slug: &Option<String>,
     explicit_field: &str,
     live: bool,
 ) -> DispatchRes<ResolvedSpecTarget> {
+    let (explicit, char_slug) = (explicit.as_deref(), char_slug.as_deref());
+    validate_target_args(explicit, char_slug, explicit_field)?;
+    if live {
+        resolve_live_spec_target(paths, explicit, char_slug)
+    } else {
+        resolve_spec_target(paths, explicit, char_slug)
+    }
+    .map_err(ToolDispatchError::ExecutionFailed)
+}
+
+pub(super) fn validate_target_args(
+    explicit: Option<&str>,
+    char_slug: Option<&str>,
+    explicit_field: &str,
+) -> DispatchRes<()> {
     if explicit.is_some() && char_slug.is_some() {
         return Err(invalid_arg(format!(
             "cannot specify both '{explicit_field}' and 'char'"
@@ -49,13 +64,7 @@ pub(super) fn resolve_mcp_target(
     if let Some(raw) = explicit {
         validate_non_empty(raw, explicit_field)?;
     }
-    validate_slug_opt(char_slug)?;
-    if live {
-        resolve_live_spec_target(paths, explicit, char_slug)
-    } else {
-        resolve_spec_target(paths, explicit, char_slug)
-    }
-    .map_err(ToolDispatchError::ExecutionFailed)
+    validate_slug_opt(char_slug)
 }
 
 pub(super) fn parse_tool_args<T: for<'de> Deserialize<'de>>(

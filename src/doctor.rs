@@ -7,7 +7,10 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::config::{RuntimeManifest, VendorLock, WorkspacePaths, discover_wsl_build_planner_dir};
+use crate::config::{
+    RuntimeManifest, VendorLock, WorkspacePaths, WslBuildPlannerCandidate,
+    discover_wsl_build_planner_dir,
+};
 use crate::copilot::{Poe2DisplayConfigCheck, discover_poe2_display_config_from_roots};
 use crate::pob::{PobWorker, WorkerBootInfo};
 
@@ -67,19 +70,10 @@ pub struct WslInteropCheck {
     pub powershell_reachable: bool,
     pub windows_user_profile: Option<String>,
     pub windows_documents: Option<String>,
-    pub candidate_build_planner_paths: Vec<BuildPlannerCandidate>,
+    pub candidate_build_planner_paths: Vec<WslBuildPlannerCandidate>,
     pub build_planner_dir: Option<String>,
     pub build_planner_exists: bool,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BuildPlannerCandidate {
-    pub label: String,
-    pub windows_path: String,
-    pub wsl_path: Option<String>,
-    pub exists: bool,
-    pub poe2_parent_exists: bool,
 }
 
 pub fn run_doctor(paths: &WorkspacePaths, boot_timeout: Duration) -> Result<DoctorReport> {
@@ -88,25 +82,16 @@ pub fn run_doctor(paths: &WorkspacePaths, boot_timeout: Duration) -> Result<Doct
         let mut issues = Vec::new();
         let mut notes = Vec::new();
 
-        let (lock, vendor_lock) = match paths.load_vendor_lock() {
-            Ok(lock) => (
-                Some(lock),
-                LockCheck {
-                    ok: true,
-                    error: None,
-                },
-            ),
-            Err(err) => {
-                let msg = err.to_string();
-                issues.push(format!("vendor.lock: {msg}"));
-                (
-                    None,
-                    LockCheck {
-                        ok: false,
-                        error: Some(msg),
-                    },
-                )
-            }
+        let (lock, lock_error) = match paths.load_vendor_lock() {
+            Ok(lock) => (Some(lock), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        if let Some(msg) = &lock_error {
+            issues.push(format!("vendor.lock: {msg}"));
+        }
+        let vendor_lock = LockCheck {
+            ok: lock_error.is_none(),
+            error: lock_error,
         };
 
         let runtime = check_runtime(paths, lock.as_ref());
@@ -229,12 +214,9 @@ fn check_worker(
 fn check_runtime(paths: &WorkspacePaths, lock: Option<&VendorLock>) -> RuntimeCheck {
     let luajit_exists = paths.luajit_bin().is_file();
     let luautf8_exists = paths.luautf8_lib().is_file();
-    let (manifest, manifest_err) = match paths.load_runtime_manifest() {
-        Ok(m) => (Some(m), None),
-        Err(e) => (None, Some(e.to_string())),
-    };
-    let matches_lock = match (manifest.as_ref(), lock) {
-        (Some(m), Some(l)) => m.luajit_rev == l.luajit.rev && m.luautf8_rev == l.luautf8.rev,
+    let manifest = paths.load_runtime_manifest();
+    let matches_lock = match (&manifest, lock) {
+        (Ok(m), Some(l)) => m.luajit_rev == l.luajit.rev && m.luautf8_rev == l.luautf8.rev,
         _ => false,
     };
     let ok = luajit_exists && luautf8_exists && matches_lock;
@@ -242,7 +224,7 @@ fn check_runtime(paths: &WorkspacePaths, lock: Option<&VendorLock>) -> RuntimeCh
         None
     } else if !luajit_exists || !luautf8_exists {
         Some("missing .runtime/bin/luajit or .runtime/lib/lua-utf8.so; run ./scripts/setup-luajit.sh".into())
-    } else if let Some(err) = manifest_err {
+    } else if let Err(err) = &manifest {
         Some(format!(
             "invalid .runtime/manifest.json ({err}); run ./scripts/setup-luajit.sh"
         ))
@@ -254,7 +236,7 @@ fn check_runtime(paths: &WorkspacePaths, lock: Option<&VendorLock>) -> RuntimeCh
         ok,
         luajit_exists,
         luautf8_exists,
-        manifest,
+        manifest: manifest.ok(),
         matches_lock,
         error,
     }
@@ -271,7 +253,7 @@ fn check_git_repo(dir: &Path, expected_rev: Option<&str>) -> GitRepoCheck {
 
     let (rev_out, status_res) = thread::scope(|s| {
         let h = s.spawn(|| git_status_clean(dir));
-        let rev = run_git_stdout(dir, &["rev-parse", "HEAD"], false);
+        let rev = run_git_stdout(dir, &["rev-parse", "HEAD"]);
         (rev, h.join().expect("git status thread panicked"))
     });
     let actual_rev = match rev_out {
@@ -369,16 +351,9 @@ fn apply_git_clean_after(
     }
 }
 
-fn run_git_stdout(
-    dir: &Path,
-    args: &[&str],
-    no_locks: bool,
-) -> std::result::Result<String, String> {
-    let mut cmd = Command::new("git");
-    if no_locks {
-        cmd.env("GIT_OPTIONAL_LOCKS", "0");
-    }
-    let out = cmd
+fn run_git_stdout(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .current_dir(dir)
         .output()
@@ -394,7 +369,7 @@ fn run_git_stdout(
 }
 
 fn git_status_clean(dir: &Path) -> (Option<bool>, Vec<String>, Option<String>) {
-    match run_git_stdout(dir, &["status", "--porcelain"], true) {
+    match run_git_stdout(dir, &["status", "--porcelain"]) {
         Err(msg) => (None, Vec::new(), Some(msg)),
         Ok(stdout) => {
             let lines: Vec<String> = stdout
@@ -414,17 +389,6 @@ fn check_wsl_interop() -> (WslInteropCheck, Poe2DisplayConfigCheck) {
         discovery.windows_user_profile.as_deref(),
         discovery.windows_documents.as_deref(),
     );
-    let candidates = discovery
-        .candidates
-        .into_iter()
-        .map(|c| BuildPlannerCandidate {
-            label: c.label,
-            windows_path: c.windows_path,
-            wsl_path: c.wsl_path.map(|p| p.display().to_string()),
-            exists: c.exists,
-            poe2_parent_exists: c.poe2_parent_exists,
-        })
-        .collect();
     let build_planner_dir = discovery
         .selected
         .and_then(|c| c.wsl_path)
@@ -434,7 +398,7 @@ fn check_wsl_interop() -> (WslInteropCheck, Poe2DisplayConfigCheck) {
         powershell_reachable: discovery.powershell_reachable,
         windows_user_profile: discovery.windows_user_profile,
         windows_documents: discovery.windows_documents,
-        candidate_build_planner_paths: candidates,
+        candidate_build_planner_paths: discovery.candidates,
         build_planner_dir,
         build_planner_exists: discovery.build_planner_exists,
         error: discovery.error,

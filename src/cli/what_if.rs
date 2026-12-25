@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 
 use super::{SpecTargetArgs, StrictWsPoolArgs, WorkerTimeoutArgs, emit};
-use crate::character::{resolve_live_spec_target, resolve_spec_target};
+use crate::character::resolve_live_spec_target;
 use crate::config::WorkspacePaths;
 use crate::optimizer::{
     AttrChoice, NodeAdd, NodePatch, WhatIfOptions, WhatIfReport, WhatIfRow, run_what_if_service,
@@ -95,17 +95,9 @@ pub fn run(paths: &WorkspacePaths, args: WhatIfArgs, json_output: bool) -> Resul
         bail!("cannot specify both '--live' and positional spec");
     }
     let target = if args.live {
-        resolve_live_spec_target(
-            paths,
-            args.target.spec.as_deref(),
-            args.target.char_slug.as_deref(),
-        )?
+        resolve_live_spec_target(paths, None, args.target.char_slug.as_deref())?
     } else {
-        resolve_spec_target(
-            paths,
-            args.target.spec.as_deref(),
-            args.target.char_slug.as_deref(),
-        )?
+        args.target.resolve(paths)?
     };
     let add = args
         .add
@@ -130,8 +122,7 @@ pub fn run(paths: &WorkspacePaths, args: WhatIfArgs, json_output: bool) -> Resul
         max_branch_nodes: args.max_branch_nodes,
     };
     let report = run_what_if_service(paths, &target.input, &opts, boot_timeout, request_timeout)?;
-    emit(&report, json_output, print_pretty)?;
-    Ok(ExitCode::SUCCESS)
+    emit(&report, json_output, print_pretty)
 }
 
 fn format_row(row: &WhatIfRow) -> String {

@@ -70,6 +70,13 @@ pub fn round_to(v: f64, places: i32) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
+fn finite_output(outputs: &BTreeMap<String, OutputScalar>, key: &str) -> Option<f64> {
+    outputs
+        .get(key)
+        .and_then(OutputScalar::as_f64)
+        .filter(|v| v.is_finite())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct HeadlineStats {
     pub full_dps: f64,
@@ -101,10 +108,8 @@ pub struct HeadlineStats {
 
 impl HeadlineStats {
     pub fn from_outputs(outputs: &BTreeMap<String, OutputScalar>) -> Self {
-        let get_f64 =
-            |key: &str| -> Option<f64> { outputs.get(key).and_then(OutputScalar::as_f64) };
-        let finite = |key: &str| -> f64 { get_f64(key).filter(|v| v.is_finite()).unwrap_or(0.0) };
-        let chaos_max_hit = get_f64("ChaosMaximumHitTaken").filter(|v| v.is_finite());
+        let opt = |key| finite_output(outputs, key);
+        let finite = |key| opt(key).unwrap_or(0.0);
 
         Self {
             full_dps: finite("FullDPS"),
@@ -118,20 +123,18 @@ impl HeadlineStats {
             fire_max_hit: finite("FireMaximumHitTaken"),
             cold_max_hit: finite("ColdMaximumHitTaken"),
             lightning_max_hit: finite("LightningMaximumHitTaken"),
-            chaos_max_hit,
+            chaos_max_hit: opt("ChaosMaximumHitTaken"),
             fire_res: finite("FireResist"),
             cold_res: finite("ColdResist"),
             lightning_res: finite("LightningResist"),
             chaos_res: finite("ChaosResist"),
             spirit_unreserved: finite("SpiritUnreserved"),
             mana_unreserved: finite("ManaUnreserved"),
-            mana_regen: get_f64("ManaRegenRecovery")
-                .or_else(|| get_f64("ManaRegen"))
-                .filter(|v| v.is_finite())
+            mana_regen: opt("ManaRegenRecovery")
+                .or_else(|| opt("ManaRegen"))
                 .unwrap_or(0.0),
-            life_regen: get_f64("LifeRegenRecovery")
-                .or_else(|| get_f64("LifeRegen"))
-                .filter(|v| v.is_finite())
+            life_regen: opt("LifeRegenRecovery")
+                .or_else(|| opt("LifeRegen"))
                 .unwrap_or(0.0),
             str: finite("Str"),
             dex: finite("Dex"),
@@ -151,12 +154,7 @@ pub struct AttributeRequirements {
 
 impl AttributeRequirements {
     pub fn from_outputs(outputs: &BTreeMap<String, OutputScalar>) -> Self {
-        let opt = |k| {
-            outputs
-                .get(k)
-                .and_then(OutputScalar::as_f64)
-                .filter(|v| v.is_finite())
-        };
+        let opt = |key| finite_output(outputs, key);
         Self {
             str: opt("ReqStr"),
             dex: opt("ReqDex"),

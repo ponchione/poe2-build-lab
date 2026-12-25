@@ -78,11 +78,10 @@ pub fn run_query(paths: &WorkspacePaths, args: QueryArgs, json_output: bool) -> 
         act_filter.as_ref(),
     )?;
     if json_output && args.detail == ReportDetail::Headline {
-        emit(&response.headline(), true, |_| {})?;
+        emit(&response.headline(), true, |_| {})
     } else {
-        emit(&response, json_output, print_query_pretty)?;
+        emit(&response, json_output, print_query_pretty)
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 pub fn run_node(paths: &WorkspacePaths, args: NodeArgs, json_output: bool) -> Result<ExitCode> {
@@ -95,8 +94,7 @@ pub fn run_node(paths: &WorkspacePaths, args: NodeArgs, json_output: bool) -> Re
         args.spec.as_deref(),
         args.char_slug.as_deref(),
     )?;
-    emit(&report, json_output, print_node_pretty)?;
-    Ok(ExitCode::SUCCESS)
+    emit(&report, json_output, print_node_pretty)
 }
 
 fn print_query_pretty(r: &QueryResponse) {

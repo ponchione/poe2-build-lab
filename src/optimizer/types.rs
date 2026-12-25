@@ -92,6 +92,16 @@ pub enum AscendancyMode {
     Enumerate,
 }
 
+impl AscendancyMode {
+    pub fn from_enumerate_flag(enumerate: bool) -> Self {
+        if enumerate {
+            Self::Enumerate
+        } else {
+            Self::FromSpec
+        }
+    }
+}
+
 /// Configuration for Stage 1 Ascendancy resolution (§6.10 step 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AscendancyStageOptions {

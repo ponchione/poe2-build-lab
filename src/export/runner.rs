@@ -1,9 +1,11 @@
+use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 
 use crate::buildspec::BuildSpec;
+use crate::character::validate::non_empty_trimmed;
 use crate::config::WorkspacePaths;
 use crate::db::{ExportIndex, IndexDb, default_db_path};
 use crate::guardrails::{
@@ -63,31 +65,19 @@ pub fn run_export_with_legality(
     });
 
     let mut sup = sup_res?;
-    let graph = match graph_res {
-        Ok(g) => g,
-        Err(err) => {
-            let _ = sup.shutdown();
-            return Err(err);
-        }
-    };
-    let (db, index, keys, milestones, guardrails, starter_profile) = match rest_res {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = sup.shutdown();
-            return Err(err);
-        }
-    };
-    let resources = ExportResources {
-        db: &db,
-        index: &index,
-        graph: &graph,
-        keys: &keys,
-        milestones: &milestones,
-        guardrails: &guardrails,
-        starter_profile: &starter_profile,
-    };
-    let out =
-        run_export_with_resources(paths, spec_input, opts, allow_illegal, &resources, &mut sup);
+    let out = graph_res.and_then(|graph| {
+        let (db, index, keys, milestones, guardrails, starter_profile) = rest_res?;
+        let resources = ExportResources {
+            db: &db,
+            index: &index,
+            graph: &graph,
+            keys: &keys,
+            milestones: &milestones,
+            guardrails: &guardrails,
+            starter_profile: &starter_profile,
+        };
+        run_export_with_resources(paths, spec_input, opts, allow_illegal, &resources, &mut sup)
+    });
     let _ = sup.shutdown();
     out
 }
@@ -147,26 +137,12 @@ fn format_tree_violations(label: &str, report: &TreeValidationReport) -> String 
 }
 
 pub(super) fn resolve_slug(spec: &BuildSpec, base_spec_path: Option<&Path>) -> String {
-    let trimmed = spec.meta.slug.trim();
-    if !trimmed.is_empty() {
-        return trimmed.to_string();
+    fn file_name(name: Option<&OsStr>) -> Option<&str> {
+        non_empty_trimmed(name.and_then(OsStr::to_str))
     }
-    if let Some(p) = base_spec_path {
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()).map(str::trim)
-            && !stem.is_empty()
-            && stem != "spec"
-        {
-            return stem.to_string();
-        }
-        if let Some(parent) = p
-            .parent()
-            .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-            .map(str::trim)
-            && !parent.is_empty()
-        {
-            return parent.to_string();
-        }
-    }
-    "unnamed-build".to_string()
+    non_empty_trimmed(Some(&spec.meta.slug))
+        .or_else(|| file_name(base_spec_path?.file_stem()).filter(|stem| *stem != "spec"))
+        .or_else(|| file_name(base_spec_path?.parent()?.file_name()))
+        .unwrap_or("unnamed-build")
+        .to_string()
 }

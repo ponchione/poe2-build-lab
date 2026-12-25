@@ -1,26 +1,18 @@
-use std::path::Path;
-
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
-use crate::buildspec::load_buildspec_input;
-use crate::guardrails::apply_requested_milestone_if_needed;
 use crate::optimizer::{NodePatch, ServiceInput, WhatIfOptions, what_if_with_supervisor};
 
 use super::context::ToolExecutionContext;
 use super::protocol::{CallToolResult, ToolDefinition};
 use super::schema::{p_bool, p_build, p_char, p_ms, p_prof, p_sws, p_to, tool_def};
-use super::tools::PROFILES;
+use super::tools::{PROFILES, def_usize};
 use super::validation::{
     DispatchRes, exec_json, invalid_arg, parse_tool_args, resolve_mcp_target, validate_enum_opt,
     validate_positive_opt,
 };
 
 const DESCRIPTION: &str = "Test passive-tree changes on one build in one call, as Tier A PoB2 deltas against the loaded build. `patches`: each patch adds and/or removes nodes; removing a node also removes the nodes that only connected through it (listed in `cascade`). `explain: true` scores removing each removable main-tree branch, sorted by DPS% plus EHP% per point, lowest first. Each row gives points, dps_pct, ehp_pct, attributes now below requirement as [value, required], new PoB2 requirement warnings, guardrail barrier terms that changed, and breaks=true when a requirement or guardrail gets worse. Confirm a chosen change with eval or audit on a saved spec.";
-
-fn def_max_branch_nodes() -> usize {
-    14
-}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -34,7 +26,7 @@ struct WhatIfToolArgs {
     strict_ws_pool: bool,
     patches: Vec<NodePatch>,
     explain: bool,
-    #[serde(default = "def_max_branch_nodes")]
+    #[serde(default = "def_usize::<14>")]
     max_branch_nodes: usize,
     request_timeout_secs: Option<u64>,
 }
@@ -136,13 +128,7 @@ pub(super) fn dispatch(
             }
         }
     }
-    let target = resolve_mcp_target(
-        ctx.paths,
-        a.spec.as_deref(),
-        a.char_slug.as_deref(),
-        "spec",
-        a.live,
-    )?;
+    let target = resolve_mcp_target(ctx.paths, &a.spec, &a.char_slug, "spec", a.live)?;
     let ms = a.milestone.or(target.default_milestone);
     let profile = a.profile.or(target.default_profile);
     let opts = WhatIfOptions {
@@ -154,15 +140,7 @@ pub(super) fn dispatch(
         max_branch_nodes: a.max_branch_nodes,
     };
     exec_json((|| {
-        let mut loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
-        let milestones = ctx.ensure_milestones()?;
-        apply_requested_milestone_if_needed(
-            &mut loaded.spec,
-            loaded.format,
-            Some(Path::new(&loaded.source)),
-            milestones,
-            ms.as_deref(),
-        )?;
+        let loaded = ctx.load_spec_at_milestone(&target.input, ms.as_deref())?;
         ctx.with_audit_resources(a.request_timeout_secs, |sup, res, _| {
             what_if_with_supervisor(
                 sup,

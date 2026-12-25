@@ -6,7 +6,6 @@ use anyhow::Result;
 use clap::Args;
 
 use super::{BuildTargetArgs, WorkerTimeoutArgs, emit, short_rev};
-use crate::character::resolve_live_spec_target;
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, FloorRelevance,
@@ -100,11 +99,7 @@ pub fn run_item_eval(
     args: ItemEvalArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_live_spec_target(
-        paths,
-        args.target.build.as_deref(),
-        args.target.char_slug.as_deref(),
-    )?;
+    let target = args.target.resolve_live(paths)?;
     let (boot_timeout, request_timeout) = args.timeouts.durations();
     let opts = ItemEvalOptions {
         slot: args.slot,
@@ -122,25 +117,19 @@ pub fn run_item_eval(
                 .and_then(|r| r.map_err(anyhow::Error::from));
             (sup_res, clip_res)
         });
-        match (sup_res, clip_res) {
-            (Ok(mut sup), Ok((raw_item, item_source))) => {
-                let res = evaluate_item_with_supervisor(
-                    paths,
-                    &mut sup,
-                    &target.input,
-                    &raw_item,
-                    item_source,
-                    &opts,
-                );
-                let _ = sup.shutdown();
-                res?
-            }
-            (Ok(sup), Err(err)) => {
-                let _ = sup.shutdown();
-                return Err(err);
-            }
-            (Err(err), _) => return Err(err),
-        }
+        let mut sup = sup_res?;
+        let res = clip_res.and_then(|(raw_item, item_source)| {
+            evaluate_item_with_supervisor(
+                paths,
+                &mut sup,
+                &target.input,
+                &raw_item,
+                item_source,
+                &opts,
+            )
+        });
+        let _ = sup.shutdown();
+        res?
     } else {
         let (raw_item, item_source) = if let Some(path) = args.item.as_deref() {
             read_item_from_file(path)?
@@ -161,8 +150,7 @@ pub fn run_item_eval(
         flag_level_requirement(&mut report, profile.current_level);
     }
 
-    emit(&report, json_output, print_item_eval_pretty)?;
-    Ok(ExitCode::SUCCESS)
+    emit(&report, json_output, print_item_eval_pretty)
 }
 
 pub fn run_death_log(
@@ -170,11 +158,7 @@ pub fn run_death_log(
     args: DeathLogArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_live_spec_target(
-        paths,
-        args.target.build.as_deref(),
-        args.target.char_slug.as_deref(),
-    )?;
+    let target = args.target.resolve_live(paths)?;
     let (boot_timeout, request_timeout) = args.timeouts.durations();
     let damage_type = DeathDamageType::from_str(&args.damage_type)?;
     let kind = DeathDamageKind::from_str(&args.kind)?;
@@ -195,8 +179,7 @@ pub fn run_death_log(
     };
 
     let report = record_death(paths, &opts, boot_timeout, request_timeout)?;
-    emit(&report, json_output, print_death_log_pretty)?;
-    Ok(ExitCode::SUCCESS)
+    emit(&report, json_output, print_death_log_pretty)
 }
 
 fn print_item_eval_pretty(r: &ItemEvalReport) {

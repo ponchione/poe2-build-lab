@@ -197,11 +197,11 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
                 },
             )?;
             let show = show_character_profile(paths, profile)?;
-            emit(&show, json_output, |r| print_show_pretty(r, "created"))?;
+            emit(&show, json_output, |r| print_show_pretty(r, "created"))
         }
         CharSubcommand::List(list_args) => {
             let report = list_characters_report(paths, list_args.include_archived)?;
-            emit(&report, json_output, print_list_pretty)?;
+            emit(&report, json_output, print_list_pretty)
         }
         CharSubcommand::Use(use_args) => {
             let profile = set_active_character(paths, &use_args.slug)?;
@@ -211,11 +211,11 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
             };
             emit(&report, json_output, |r| {
                 print_profile_line("active character set:", &r.character, true);
-            })?;
+            })
         }
         CharSubcommand::Show(show_args) => {
             let report = show_character(paths, show_args.slug.as_deref())?;
-            emit(&report, json_output, |r| print_show_pretty(r, "show"))?;
+            emit(&report, json_output, |r| print_show_pretty(r, "show"))
         }
         CharSubcommand::Update(upd_args) => {
             let opt_clear = |clear: bool, val: Option<String>| {
@@ -246,7 +246,7 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
                 }
             };
             let report = show_character_profile(paths, profile)?;
-            emit(&report, json_output, |r| print_show_pretty(r, "updated"))?;
+            emit(&report, json_output, |r| print_show_pretty(r, "updated"))
         }
         CharSubcommand::Archive(arch_args) => {
             let profile = archive_character(paths, &arch_args.slug, !arch_args.unarchive)?;
@@ -256,11 +256,9 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
             } else {
                 "archived"
             };
-            emit(&report, json_output, |r| print_show_pretty(r, verb))?;
+            emit(&report, json_output, |r| print_show_pretty(r, verb))
         }
     }
-
-    Ok(ExitCode::SUCCESS)
 }
 
 fn print_profile_line(prefix: &str, c: &CharacterProfile, active: bool) {

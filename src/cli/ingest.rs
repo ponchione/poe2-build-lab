@@ -40,8 +40,7 @@ pub fn run_extract_assets(
         },
     )?;
 
-    emit(&report, json_output, print_extract_assets_pretty)?;
-    Ok(ExitCode::SUCCESS)
+    emit(&report, json_output, print_extract_assets_pretty)
 }
 
 fn print_extract_assets_pretty(r: &ExtractAssetsReport) {
@@ -87,8 +86,7 @@ pub fn run(paths: &WorkspacePaths, args: IngestArgs, json_output: bool) -> Resul
         },
     )?;
 
-    emit(&report, json_output, print_ingest_pretty)?;
-    Ok(ExitCode::SUCCESS)
+    emit(&report, json_output, print_ingest_pretty)
 }
 
 fn print_ingest_pretty(r: &IngestReport) {
