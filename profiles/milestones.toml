@@ -15,6 +15,7 @@
 #   - `max_gem_level` values are sourced from PoB2 1.0 `Data/Skills/*.lua` skill gem
 #     `levelRequirement` curves (highest gem level with `levelRequirement <= milestone.level`).
 #   - `ascendancy_points` and `max_support_gems` follow §6.5 / §8 Q7 schedules.
+#   - `act = 7` marks rewards earned after the campaign (Kalguuran boons from Expedition remnants).
 
 schema_version = 1
 default_milestone = "endgame"
@@ -99,7 +100,7 @@ max_support_gems = 4
 [milestones.endgame]
 name = "endgame"
 level = 92
-act = 6
+act = 7
 quest_weapon_set_points = 24
 resistance_penalty = -60
 enemy_is_boss = "Pinnacle"

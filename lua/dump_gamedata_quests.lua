@@ -9,21 +9,21 @@ local QUEST_PASSIVE_META = {
 	QuestFlagRewardPassiveSpiritDraught1Used = { act = 1, area_ids = { "G1_12" }, info = "King in the Mists (Gembloom Skull)" },
 	QuestFlagRewardPassiveManorGargoyleUsed = { act = 1, area_ids = { "G1_15" }, info = "Candlemass (Candlemass' Essence)" },
 	QuestFlagRewardPassiveMedallion = { act = 2, area_ids = { "G2_6" }, info = "Medallion (Clan Relics)" },
-	QuestFlagRewardPassiveLogbookQuestRune2Used_ = { act = 2, area_ids = { "ExpeditionSubArea_Kalguur_Act2" }, info = "Vorana's Boon" },
 	QuestFlagRewardPassiveKinarhaShrineActivated = { act = 2, area_ids = { "G2_9_2" }, info = "Sisters of Garukhan Shrine" },
 	QuestFlagRewardPassiveSnakeLadyPotion_ = { act = 3, area_ids = { "G3_4" }, info = "Venom Draught" },
-	QuestFlagRewardPassiveLogbookQuestRune3Used = { act = 3, area_ids = { "ExpeditionSubArea_Kalguur_Act3" }, info = "Uhtred's Boon" },
 	QuestFlagRewardPassiveSoulCoreConsumableUsed = { act = 3, area_ids = { "G3_6_1" }, info = "Blackjaw (The Flame Core)" },
 	QuestFlagRewardPassiveSpiritDraught2Used = { act = 3, area_ids = { "G3_7" }, info = "Ignagduk (Gemrot Skull)" },
-	QuestFlagRewardPassiveGemcrustSkullUsed = { act = 3, area_ids = { "Conquerors_Picts_Village", "Conquerors_Picts_Village2" }, info = "Lythara (Gemcrust Skull)" },
 	QuestFlagRewardPassiveNavaliCorpseActivated = { act = 4, area_ids = { "G4_4_1" }, info = "Silent Hall (Eye of Hinekora)" },
 	QuestFlagRewardPassiveJusticeScaleActive = { act = 4, area_ids = { "G4_5_1" }, info = "Goddess of Justice" },
 	QuestFlagRewardPassiveTattoo1_ = { act = 4, area_ids = { "G4_4_2" }, info = "Tawhoa's Test (Tattoo of Tawhoa)" },
 	QuestFlagRewardPassiveTattoo2 = { act = 4, area_ids = { "G4_4_2" }, info = "Tasalio's Test (Tattoo of Tasalio)" },
 	QuestFlagRewardPassiveTattoo3 = { act = 4, area_ids = { "G4_4_2" }, info = "Ngamahu's Test (Tattoo of Ngamahu)" },
 	QuestFlagRewardPassiveAct4Totem = { act = 4, area_ids = { "G4_11_1a", "G4_11_1b", "G4_11_2" }, info = "Karui Totem (Karui Lesson)" },
-	QuestFlagRewardPassiveLogbookQuestRune4Used__ = { act = 4, area_ids = { "ExpeditionSubArea_Kalguur_Act4" }, info = "Medved's Boon" },
 	["QuestFlagRewardPassiveWaterWheelVial-TitansHeadUsed"] = { act = 5, area_ids = { "G5_3_1" }, info = "Mysterious Vial" },
+	QuestFlagRewardPassiveGemcrustSkullUsed = { act = 5, area_ids = { "G5_8_2" }, info = "Heart of the Blight (Gemcrust Skull)" },
+	QuestFlagRewardPassiveLogbookQuestRune2Used_ = { act = 7, area_ids = {}, area = "Expedition remnants", info = "Vorana's Boon" },
+	QuestFlagRewardPassiveLogbookQuestRune3Used = { act = 7, area_ids = {}, area = "Expedition remnants", info = "Uhtred's Boon" },
+	QuestFlagRewardPassiveLogbookQuestRune4Used__ = { act = 7, area_ids = {}, area = "Expedition remnants", info = "Medved's Boon" },
 }
 
 local function load_build_acts()
@@ -90,7 +90,7 @@ function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage)
 		if node.isFreeAllocate and node.stringId and node.stringId:match("^QuestFlagRewardPassive") then
 			local meta = QUEST_PASSIVE_META[node.stringId] or { act = 6, area_ids = {} }
 			local primary_area = world_areas[meta.area_ids[1]]
-			local area_name = (primary_area and (primary_area.baseName or primary_area.name))
+			local area_name = meta.area or (primary_area and (primary_area.baseName or primary_area.name))
 				or tostring(node.dn or node.name or node.stringId)
 			local area_level = primary_area and type(primary_area.level) == "number" and primary_area.level or nil
 			quest_nodes[#quest_nodes + 1] = {
@@ -151,7 +151,7 @@ function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage)
 			id = tostring(node.stringId),
 			index = next_index,
 			act = item.meta.act,
-			description = "Act " .. tostring(item.meta.act),
+			description = item.meta.act == 7 and "Endgame" or "Act " .. tostring(item.meta.act),
 			area = item.area_name,
 			area_ids = json_array(item.meta.area_ids),
 			info = item.meta.info or node_name,

@@ -107,8 +107,8 @@ pub fn run_pass2_config(
                 2,
                 "FUTURE_ACT_QUEST_REWARD",
                 format!(
-                    "quest reward passive '{}' ({nid}) is from Act {}, unavailable in milestone '{}' (Act {})",
-                    qnode.info, qnode.act, milestone.name, milestone.act
+                    "quest reward passive '{}' ({nid}) is earned after milestone '{}'",
+                    qnode.info, milestone.name
                 ),
             ));
         }

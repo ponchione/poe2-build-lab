@@ -1094,6 +1094,8 @@ fn h6_all_quest_passives_match_upstream_tree_and_strip_by_act() {
         ("act4", 4u8),
         ("act5", 5u8),
         ("act6", 6u8),
+        ("early-maps", 6u8),
+        ("endgame", 7u8),
     ] {
         let ctx = MilestoneContext::for_milestone(ms_name).expect(ms_name);
         let mut tree = base_spec.tree.clone();
@@ -1106,6 +1108,14 @@ fn h6_all_quest_passives_match_upstream_tree_and_strip_by_act() {
                 "{ms_name} quest passive {nid} (act {quest_act})"
             );
         }
+        for boon in [7753, 44745, 57906] {
+            assert_eq!(
+                tree.nodes.contains(&boon),
+                ms_name == "endgame",
+                "{ms_name}"
+            );
+        }
+        assert_eq!(tree.nodes.contains(&55625), max_act >= 5, "{ms_name}");
         assert_eq!(tree.variants.contains_key(&22820), max_act >= 2);
         assert_eq!(tree.variants.contains_key(&30762), max_act >= 4);
     }

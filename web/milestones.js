@@ -19,7 +19,7 @@ export const MILESTONE_META = Object.freeze({
   act5: Object.freeze({ act: 5, level: 60, maxSupportTier: 5, allowLineage: false, shortBtn: '5' }),
   act6: Object.freeze({ act: 6, level: 62, maxSupportTier: 5, allowLineage: false, shortBtn: '6' }),
   'early-maps': Object.freeze({ act: 6, level: 78, maxSupportTier: 99, allowLineage: true, shortBtn: 'Maps' }),
-  endgame: Object.freeze({ act: 6, level: 92, maxSupportTier: 99, allowLineage: true, shortBtn: 'End' }),
+  endgame: Object.freeze({ act: 7, level: 92, maxSupportTier: 99, allowLineage: true, shortBtn: 'End' }),
 });
 
 const PASS4_FLOORS = {

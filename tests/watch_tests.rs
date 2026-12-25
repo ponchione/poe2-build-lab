@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
-use poe2lab::buildspec::encode_share_code;
+use poe2lab::buildspec::{QUEST_REWARD_PASSIVE_ACTS, encode_share_code};
 use poe2lab::character::{
     CreateCharacterOptions, UpdateCharacterOptions, character_dir, create_character,
     list_character_profiles, load_character, match_profile_for_game_event, update_character,
@@ -873,7 +873,7 @@ fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
         DeathScreenshotWatcher, QuestRewardCatalog, WorldAreaCatalog, ZoneCategory,
         death_screenshots_dir, validate_death_id_filename, validate_png_bytes,
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     let db = common::open_db();
     let areas = WorldAreaCatalog::load_from_db(&db).expect("load WorldAreaCatalog");
@@ -933,6 +933,14 @@ fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
     let quests = QuestRewardCatalog::load_from_db(&db, &areas).expect("load QuestRewardCatalog");
     let empty_b = BTreeMap::new();
     let empty_s = BTreeMap::new();
+    let catalog_acts: BTreeSet<(u8, u32)> = quests
+        .build_tracker_view(&empty_b, &empty_s)
+        .entries
+        .iter()
+        .filter_map(|st| Some((st.entry.act, st.entry.passive_node_id?)))
+        .collect();
+    let expected_acts: BTreeSet<(u8, u32)> = QUEST_REWARD_PASSIVE_ACTS.iter().copied().collect();
+    assert_eq!(catalog_acts, expected_acts);
     let frey_unclaimed = quests.unclaimed_for_area("G1_12", &empty_b, &empty_s);
     assert_eq!(frey_unclaimed.len(), 1);
     assert_eq!(

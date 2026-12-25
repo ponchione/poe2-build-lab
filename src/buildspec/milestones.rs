@@ -13,26 +13,27 @@ use super::schema::{ConfigValue, TreeSpec, load_toml_or_json};
 
 /// Permanent campaign quest passive nodes (`QuestFlagRewardPassive*`, `isFreeAllocate = true`)
 /// from PoB2 `TreeData/1_0/tree.json`, paired with the campaign act in which each reward is earned.
+/// Act 7 is endgame: the Kalguuran boons drop from Expedition remnants after the campaign.
 pub const QUEST_REWARD_PASSIVE_ACTS: &[(u8, u32)] = &[
     (1, 34570),
     (1, 46213),
     (1, 17386),
     (2, 22820),
-    (2, 44745),
     (2, 49308),
-    (3, 7753),
     (3, 52660),
     (3, 49123),
     (3, 14354),
-    (3, 55625),
     (4, 9654),
     (4, 64768),
     (4, 7855),
     (4, 30762),
     (4, 61559),
-    (4, 57906),
     (4, 61963),
     (5, 48343),
+    (5, 55625),
+    (7, 7753),
+    (7, 44745),
+    (7, 57906),
 ];
 
 /// Canonical campaign-to-endgame milestone progression order (`profiles/milestones.toml`).
@@ -90,7 +91,7 @@ impl MilestoneContext {
             "act5" => (60, 5, 20, -40, "Boss", 4),
             "act6" => (62, 6, 24, -50, "Boss", 4),
             "early-maps" => (78, 6, 24, -60, "Boss", 6),
-            "endgame" => (92, 6, 24, -60, "Pinnacle", 8),
+            "endgame" => (92, 7, 24, -60, "Pinnacle", 8),
             other => {
                 return Err(BuildSpecError::UnknownMilestone {
                     milestone: other.to_string(),

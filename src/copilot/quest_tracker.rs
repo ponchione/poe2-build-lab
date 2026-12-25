@@ -158,8 +158,10 @@ impl QuestRewardCatalog {
             if entry.area_ids.is_empty() && entry.act > 0 {
                 entry.area_ids = world_areas.find_ids_by_act_and_name(entry.act, &entry.area);
             }
-            entry.upstream_drift =
-                !entry.is_overlay_hint && entry.quest_points == 0 && entry.area_ids.is_empty();
+            entry.upstream_drift = !entry.is_overlay_hint
+                && entry.quest_points == 0
+                && entry.act <= 6
+                && entry.area_ids.is_empty();
             entries.push(entry);
         }
         entries.sort_by_key(|e| (e.act, e.is_overlay_hint, e.index, e.id.clone()));
