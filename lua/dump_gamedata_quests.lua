@@ -1,3 +1,7 @@
+local script_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local pob2_common = dofile(script_dir .. "pob2_common.lua")
+local json_array = pob2_common.json_array
+
 local M = {}
 
 local QUEST_PASSIVE_META = {
@@ -47,32 +51,19 @@ end
 
 local function format_variant_option_label(node_name, opt_name, stats_list)
 	local stat_text = table.concat(stats_list, "; ")
-	if opt_name ~= "" and opt_name ~= node_name then
-		if stat_text ~= "" then
-			return opt_name .. ": " .. stat_text
-		end
-		return opt_name
-	end
-	if stat_text ~= "" then
-		return stat_text
-	end
-	return opt_name
+	if stat_text == "" then return opt_name end
+	if opt_name == "" or opt_name == node_name then return stat_text end
+	return opt_name .. ": " .. stat_text
 end
 
-function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage, strip_pob_colors, sorted_numeric_keys, array_mt)
-	local function json_array(t)
-		return setmetatable(t or {}, array_mt)
-	end
-
+function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage)
 	local out = json_array()
 	local acts = load_build_acts()
 	local next_index = 0
 
 	for act = 1, #acts - 1 do
-		local prev_pts = (acts[act] and acts[act].questPoints) or 0
-		local next_pts = (acts[act + 1] and acts[act + 1].questPoints) or prev_pts
-		local delta = next_pts - prev_pts
-		local lvl = acts[act + 1] and acts[act + 1].level or nil
+		local prev_pts = acts[act].questPoints or 0
+		local delta = (acts[act + 1].questPoints or prev_pts) - prev_pts
 		if delta > 0 then
 			next_index = next_index + 1
 			out[#out + 1] = {
@@ -87,22 +78,18 @@ function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage, strip_
 				options = json_array(),
 				variant_options = json_array(),
 				quest_points = delta,
-				area_level = lvl,
-				passive_node_id = nil,
-				passive_string_id = nil,
+				area_level = acts[act + 1].level,
 				coverage_lines = json_array(),
 			}
 		end
 	end
 
 	local quest_nodes = {}
-	for _, node_id in ipairs(sorted_numeric_keys((tree and tree.nodes) or {})) do
+	for _, node_id in ipairs(pob2_common.sorted_numeric_keys(tree.nodes)) do
 		local node = tree.nodes[node_id]
-		if type(node) == "table" and node.isFreeAllocate and type(node.stringId) == "string" and node.stringId:match("^QuestFlagRewardPassive") then
-			local meta = QUEST_PASSIVE_META[node.stringId]
-			local act = (meta and meta.act) or 6
-			local area_ids = (meta and meta.area_ids) or {}
-			local primary_area = area_ids[1] and world_areas and world_areas[area_ids[1]] or nil
+		if node.isFreeAllocate and node.stringId and node.stringId:match("^QuestFlagRewardPassive") then
+			local meta = QUEST_PASSIVE_META[node.stringId] or { act = 6, area_ids = {} }
+			local primary_area = world_areas[meta.area_ids[1]]
 			local area_name = (primary_area and (primary_area.baseName or primary_area.name))
 				or tostring(node.dn or node.name or node.stringId)
 			local area_level = primary_area and type(primary_area.level) == "number" and primary_area.level or nil
@@ -110,8 +97,6 @@ function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage, strip_
 				node_id = node_id,
 				node = node,
 				meta = meta,
-				act = act,
-				area_ids = area_ids,
 				area_name = tostring(area_name),
 				area_level = area_level,
 			}
@@ -119,8 +104,8 @@ function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage, strip_
 	end
 
 	table.sort(quest_nodes, function(a, b)
-		if a.act ~= b.act then
-			return a.act < b.act
+		if a.meta.act ~= b.meta.act then
+			return a.meta.act < b.meta.act
 		end
 		local la = a.area_level or 999
 		local lb = b.area_level or 999
@@ -137,11 +122,10 @@ function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage, strip_
 		local cov_lines = json_array()
 		local function collect_clean_stats(raw_lines, dst)
 			for _, line in ipairs(raw_lines or {}) do
-				local clean = strip_pob_colors(tostring(line)):gsub("^%s+", ""):gsub("%s+$", "")
+				local clean = StripEscapes(tostring(line)):gsub("^%s+", ""):gsub("%s+$", "")
 				if clean ~= "" then
 					dst[#dst + 1] = clean
-					local cov = check_mod_line_coverage(clean, false)
-					if cov then cov_lines[#cov_lines + 1] = cov end
+					cov_lines[#cov_lines + 1] = check_mod_line_coverage(clean, false)
 				end
 			end
 			return dst
@@ -163,19 +147,14 @@ function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage, strip_
 			if #lines > 0 then stat_str = table.concat(lines, "\n") end
 		end
 
-		local area_ids_out = json_array()
-		for _, aid in ipairs(item.area_ids) do
-			area_ids_out[#area_ids_out + 1] = aid
-		end
-
 		out[#out + 1] = {
 			id = tostring(node.stringId),
 			index = next_index,
-			act = item.act,
-			description = "Act " .. tostring(item.act),
+			act = item.meta.act,
+			description = "Act " .. tostring(item.meta.act),
 			area = item.area_name,
-			area_ids = area_ids_out,
-			info = (item.meta and item.meta.info) or node_name,
+			area_ids = json_array(item.meta.area_ids),
+			info = item.meta.info or node_name,
 			stat = stat_str,
 			options = options_arr,
 			variant_options = variant_options_arr,

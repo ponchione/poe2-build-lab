@@ -6,10 +6,7 @@ local M = {}
 local t_concat, s_format, m_floor = table.concat, string.format, math.floor
 local encode_string = pob2_common.encode_json_string
 
-M.sorted_keys = pob2_common.sorted_keys
-M.sorted_numeric_keys = pob2_common.sorted_numeric_keys
-
-function M.write_json(val, out_file, object_mt, array_mt)
+function M.write_json(val, out_file)
 	local buf, n = {}, 0
 	local function flush()
 		if n > 0 then
@@ -39,8 +36,8 @@ function M.write_json(val, out_file, object_mt, array_mt)
 			push(v and "true" or "false")
 		elseif tv == "table" then
 			local mt = getmetatable(v)
-			local is_arr = mt == array_mt
-			if mt ~= array_mt and mt ~= object_mt then
+			local is_arr = mt == pob2_common.ARRAY_MT
+			if not is_arr and mt ~= pob2_common.OBJECT_MT then
 				local len = #v
 				if len > 0 then
 					local cnt = 0
@@ -141,13 +138,7 @@ function M.is_finite_number(v)
 	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
 end
 
-function M.strip_pob_colors(s)
-	if type(s) ~= "string" then return "" end
-	if StripEscapes then return StripEscapes(s) end
-	return (s:gsub("%^x%x%x%x%x%x%x", ""):gsub("%^%d", ""))
-end
-
-function M.sanitize_value(v, depth, seen, object_mt, array_mt)
+function M.sanitize_value(v, depth, seen)
 	depth = depth or 0
 	if depth > 10 then return nil end
 	local tv = type(v)
@@ -170,18 +161,16 @@ function M.sanitize_value(v, depth, seen, object_mt, array_mt)
 	end
 
 	local out
-	if count == 0 then
-		out = setmetatable({}, object_mt)
-	elseif all_int_keys and max_idx == count then
-		out = setmetatable({}, array_mt)
+	if count > 0 and all_int_keys and max_idx == count then
+		out = pob2_common.json_array()
 		for i = 1, count do
-			local sv = M.sanitize_value(v[i], depth + 1, seen, object_mt, array_mt)
+			local sv = M.sanitize_value(v[i], depth + 1, seen)
 			if sv ~= nil then out[#out + 1] = sv end
 		end
 	else
-		out = setmetatable({}, object_mt)
+		out = pob2_common.json_object()
 		for _, k in ipairs(pob2_common.sorted_keys(v)) do
-			local sv = M.sanitize_value(v[k], depth + 1, seen, object_mt, array_mt)
+			local sv = M.sanitize_value(v[k], depth + 1, seen)
 			if sv ~= nil then out[tostring(k)] = sv end
 		end
 	end

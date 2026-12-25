@@ -5,10 +5,8 @@ local M = {}
 
 local RAW_JSON_MT = {}
 local t_concat, m_huge = table.concat, math.huge
+local encode_json_string = pob2_common.encode_json_string
 
-M.json_object = pob2_common.json_object
-M.json_array = pob2_common.json_array
-M.encode_json_string = pob2_common.encode_json_string
 
 function M.json_raw(s)
 	return setmetatable({ s }, RAW_JSON_MT)
@@ -16,11 +14,11 @@ end
 
 local JSON_KEY_COLON_CACHE, JSON_COMMA_KEY_COLON_CACHE, JSON_KEY_CACHE_SIZE = {}, {}, 0
 
-function M.get_json_key_colon(k, with_comma)
+local function get_json_key_colon(k, with_comma)
 	local cache = with_comma and JSON_COMMA_KEY_COLON_CACHE or JSON_KEY_COLON_CACHE
 	local cached = cache[k]
 	if cached then return cached end
-	local base = M.encode_json_string(k) .. ":"
+	local base = encode_json_string(k) .. ":"
 	local comma_base = "," .. base
 	if JSON_KEY_CACHE_SIZE < 4096 then
 		JSON_KEY_COLON_CACHE[k] = base
@@ -34,7 +32,7 @@ local encode_json_value
 encode_json_value = function(v, buf, idx)
 	local vt = type(v)
 	if vt == "string" then
-		buf[idx + 1] = M.encode_json_string(v); return idx + 1
+		buf[idx + 1] = encode_json_string(v); return idx + 1
 	elseif vt == "number" then
 		buf[idx + 1] = (v ~= v or v >= m_huge or v <= -m_huge) and "null" or tostring(v); return idx + 1
 	elseif vt == "boolean" then
@@ -75,7 +73,7 @@ encode_json_value = function(v, buf, idx)
 	for k, val in pairs(v) do
 		local kt = type(k)
 		if (kt == "string" or kt == "number") and val ~= nil then
-			buf[idx + 1] = M.get_json_key_colon(kt == "string" and k or tostring(k), not first)
+			buf[idx + 1] = get_json_key_colon(kt == "string" and k or tostring(k), not first)
 			first = false
 			idx = encode_json_value(val, buf, idx + 1)
 		end
@@ -100,7 +98,7 @@ local function encode_scalar_entry(k, v, out_buf, out_idx, nf_buf, nf_idx)
 	if vt == "number" then
 		local nf = (v ~= v and '"nan"') or (v >= m_huge and '"inf"') or (v <= -m_huge and '"-inf"') or nil
 		if nf then
-			nf_buf[nf_idx + 1] = M.get_json_key_colon(k, nf_idx > 1)
+			nf_buf[nf_idx + 1] = get_json_key_colon(k, nf_idx > 1)
 			nf_buf[nf_idx + 2] = nf
 			return out_idx, nf_idx + 2
 		end
@@ -108,11 +106,11 @@ local function encode_scalar_entry(k, v, out_buf, out_idx, nf_buf, nf_idx)
 	elseif vt == "boolean" then
 		encoded = v and "true" or "false"
 	elseif vt == "string" then
-		encoded = M.encode_json_string(v)
+		encoded = encode_json_string(v)
 	else
 		return out_idx, nf_idx
 	end
-	out_buf[out_idx + 1] = M.get_json_key_colon(k, out_idx > 1)
+	out_buf[out_idx + 1] = get_json_key_colon(k, out_idx > 1)
 	out_buf[out_idx + 2] = encoded
 	return out_idx + 2, nf_idx
 end

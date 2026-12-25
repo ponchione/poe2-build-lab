@@ -197,29 +197,18 @@ CREATE INDEX IF NOT EXISTS idx_coverage_kind_status ON coverage(kind, status);
 "#;
 
 pub(super) fn backfill_materialized_columns(conn: &rusqlite::Connection) -> anyhow::Result<()> {
-    let needs_cov_backfill: bool = conn.query_row(
-        "SELECT EXISTS(\
-            SELECT 1 FROM entities e \
-            WHERE e.cov_full = 0 AND e.cov_partial = 0 AND e.cov_none = 0 \
-              AND EXISTS(SELECT 1 FROM coverage c WHERE c.kind = e.kind AND c.id = e.id AND c.scope = e.scope)\
-        )",
-        [],
-        |r| Ok(r.get::<_, i64>(0)? != 0),
+    conn.execute_batch(
+        "UPDATE entities SET \
+            cov_full = (SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'full'), \
+            cov_partial = (SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'partial'), \
+            cov_none = (SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'none') \
+         WHERE cov_full = 0 AND cov_partial = 0 AND cov_none = 0 \
+           AND EXISTS(SELECT 1 FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope);",
     )?;
-    if needs_cov_backfill {
-        conn.execute_batch(
-            "UPDATE entities SET \
-                cov_full = (SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'full'), \
-                cov_partial = (SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'partial'), \
-                cov_none = (SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'none') \
-             WHERE cov_full = 0 AND cov_partial = 0 AND cov_none = 0 \
-               AND EXISTS(SELECT 1 FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope);",
-        )?;
-    }
     let needs_flags_backfill: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM entities) AND NOT EXISTS(SELECT 1 FROM entities WHERE flags != 0)",
         [],
-        |r| Ok(r.get::<_, i64>(0)? != 0),
+        |r| r.get(0),
     )?;
     if needs_flags_backfill {
         conn.execute_batch(&format!(

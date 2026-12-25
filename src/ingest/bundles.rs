@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::bundles_codec::{
-    PathHashAlgo, decompress_bundle_range, hash_path, read_u32_le, read_u64_le,
+    PathHashAlgo, decompress_bundle_ranges, hash_path, read_u32_le, read_u64_le,
 };
 
 pub use super::bundles_codec::{decompress_bundle_all, discover_poe2_install_dir};
@@ -45,14 +45,8 @@ fn decode_path_rep_slice(slice: &[u8], out: &mut Vec<String>) {
         };
         let frag = String::from_utf8_lossy(&slice[pos..pos + rel_nul]);
         pos += rel_nul + 1;
-        let full = if let Some(prefix) = bases.get((cmd - 1) as usize) {
-            let mut joined = String::with_capacity(prefix.len() + frag.len());
-            joined.push_str(prefix);
-            joined.push_str(&frag);
-            joined
-        } else {
-            frag.into_owned()
-        };
+        let prefix = bases.get((cmd - 1) as usize).map_or("", String::as_str);
+        let full = [prefix, &frag].concat();
         if base_mode {
             bases.push(full);
         } else {
@@ -61,29 +55,25 @@ fn decode_path_rep_slice(slice: &[u8], out: &mut Vec<String>) {
     }
 }
 
+/// Picks the hash that resolves the most sample paths; later candidates win ties.
 fn detect_hash_algo(
     sample_paths: &[String],
     by_hash: &HashMap<u64, BundleFileEntry>,
 ) -> PathHashAlgo {
-    let algos = [
-        PathHashAlgo::Fnv1aPlusPlus,
-        PathHashAlgo::Murmur64A,
+    [
         PathHashAlgo::Fnv1aRaw,
-    ];
-    let mut best = PathHashAlgo::Fnv1aPlusPlus;
-    let mut best_hits = 0usize;
-    for algo in algos {
-        let hits = sample_paths
+        PathHashAlgo::Murmur64A,
+        PathHashAlgo::Fnv1aPlusPlus,
+    ]
+    .into_iter()
+    .max_by_key(|&algo| {
+        sample_paths
             .iter()
             .take(128)
             .filter(|p| by_hash.contains_key(&hash_path(algo, &p.to_ascii_lowercase())))
-            .count();
-        if hits > best_hits {
-            best_hits = hits;
-            best = algo;
-        }
-    }
-    best
+            .count()
+    })
+    .expect("three candidate algorithms")
 }
 
 impl BundleArchive {
@@ -170,17 +160,8 @@ impl BundleArchive {
         })
     }
 
-    pub fn len(&self) -> usize {
+    pub fn file_count(&self) -> usize {
         self.files_by_path.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.files_by_path.is_empty()
-    }
-
-    pub fn contains(&self, virtual_path: &str) -> bool {
-        let norm = normalize_virtual_path(virtual_path);
-        self.files_by_path.contains_key(&norm)
     }
 
     pub fn lookup(&self, virtual_path: &str) -> Option<BundleFileEntry> {
@@ -188,20 +169,9 @@ impl BundleArchive {
         self.files_by_path.get(&norm).copied()
     }
 
-    pub fn read_file(&self, virtual_path: &str) -> Result<Vec<u8>> {
-        let norm = normalize_virtual_path(virtual_path);
-        let Some(&entry) = self.files_by_path.get(&norm) else {
-            bail!("virtual file not found in PoE 2 bundle index: {virtual_path}");
-        };
-        self.read_entry(entry)
-    }
-
     pub fn read_entry(&self, entry: BundleFileEntry) -> Result<Vec<u8>> {
-        let Some(bundle_name) = self.bundle_names.get(entry.bundle_index as usize) else {
-            bail!("invalid bundle_index {}", entry.bundle_index);
-        };
-        let bundle_path = self.bundles_dir.join(format!("{bundle_name}.bundle.bin"));
-        decompress_bundle_range(&bundle_path, entry.offset, entry.size)
+        self.read_bundle_entries(entry.bundle_index, &[entry])?
+            .remove(0)
     }
 
     pub fn read_bundle_entries(
@@ -214,7 +184,7 @@ impl BundleArchive {
         };
         let bundle_path = self.bundles_dir.join(format!("{bundle_name}.bundle.bin"));
         let ranges: Vec<(u32, u32)> = entries.iter().map(|e| (e.offset, e.size)).collect();
-        super::bundles_codec::decompress_bundle_ranges(&bundle_path, &ranges)
+        decompress_bundle_ranges(&bundle_path, &ranges)
     }
 }
 

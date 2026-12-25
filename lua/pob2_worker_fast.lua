@@ -1,10 +1,12 @@
 local worker_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
 local pob2_common = dofile(worker_dir .. "pob2_common.lua")
-local worker_delta = dofile(worker_dir .. "pob2_worker_delta.lua")
+local worker_fulldps = dofile(worker_dir .. "pob2_worker_fulldps.lua")
+local worker_slots = dofile(worker_dir .. "pob2_worker_slots.lua")
 
 local M = {}
 
 local SPEC_TREE_CFG = { source = "Tree" }
+local TRANSIENT_ITEM_WARNINGS = { "augmentLimitWarning", "socketLimitWarning" }
 
 local COST_WARNING_POOLS = {
 	{ "Life", "LifeCostWarningList" }, { "Mana", "ManaCostWarningList" }, { "Runic Ward", "WardCostWarningList" },
@@ -45,7 +47,7 @@ local function filter_warn_stats(stat_list)
 	return out
 end
 
-local function insert_if_new(lines, seen, v)
+function M.insert_if_new(lines, seen, v)
 	if type(v) == "string" and not seen[v] then
 		seen[v] = true
 		lines[#lines + 1] = v
@@ -80,7 +82,7 @@ function M.collect_actor_stat_warnings(warnings_lines, seen, warn_stats, actor, 
 			if sv and sd.childStat then sv = sv[sd.childStat] end
 			if sv and (not sd.condFunc or sd.condFunc(sv, out)) then
 				local v = sd.warnFunc(sv, out)
-				if v then insert_if_new(warnings_lines, seen, v) end
+				if v then M.insert_if_new(warnings_lines, seen, v) end
 			end
 		end
 	end
@@ -89,18 +91,18 @@ function M.collect_actor_stat_warnings(warnings_lines, seen, warn_stats, actor, 
 		local list = out[pair[2]]
 		if list and #list > 0 then
 			local pool_name = (out.EnergyShieldProtectsMana and pair[1] == "Mana") and "Energy Shield and Mana" or pair[1]
-			insert_if_new(warnings_lines, seen, "You do not have enough " .. pool_name .. " to use: " .. table.concat(list, ", "))
+			M.insert_if_new(warnings_lines, seen, "You do not have enough " .. pool_name .. " to use: " .. table.concat(list, ", "))
 		end
 	end
 	for i = 1, #PCT_COST_WARNING_POOLS do
 		local pair = PCT_COST_WARNING_POOLS[i]
 		local list = out[pair[2]]
 		if list and #list > 0 then
-			insert_if_new(warnings_lines, seen, "You do not have enough " .. pair[1] .. "% to use: " .. table.concat(list, ", "))
+			M.insert_if_new(warnings_lines, seen, "You do not have enough " .. pair[1] .. "% to use: " .. table.concat(list, ", "))
 		end
 	end
 	if out.EternalLifeWarning then
-		insert_if_new(warnings_lines, seen, "You cannot pay Life costs of skills while You have Energy Shield and have Eternal Life allocated")
+		M.insert_if_new(warnings_lines, seen, "You cannot pay Life costs of skills while You have Energy Shield and have Eternal Life allocated")
 	end
 end
 
@@ -200,71 +202,12 @@ function M.install_boot_hooks()
 	end
 end
 
-function M.effective_weapon_set_count(mod_db)
-	return (mod_db and mod_db:Flag(nil, "AdditionalWeaponSet")) and 3 or 2
-end
-
-function M.effective_charm_limit(mod_db)
-	if not mod_db then return 0 end
-	local lim = mod_db:Override(nil, "CharmLimit") or mod_db:Sum("BASE", nil, "CharmLimit") or 0
-	if lim < 0 then return 0 end
-	if lim > 6 then return 6 end
-	return math.floor(lim)
-end
-
-function M.weapon_flag_state_for_ws(build, ws, main_env)
-	local env = main_env
-	if ws and main_env and ws ~= main_env.weaponSet and main_env.weaponSetEnvs and main_env.weaponSetEnvs[ws] then
-		env = main_env.weaponSetEnvs[ws]
-	end
-	local mod_db = env and env.modDB
-	return {
-		giantsBlood = not not (mod_db and mod_db:Flag(nil, "GiantsBlood")),
-		instrumentsOfPower = not not (mod_db and mod_db:Flag(nil, "InstrumentsOfPower")),
-		lordOfTheWilds = not not (mod_db and mod_db:Flag(nil, "LordOfTheWilds")),
-		arcaneArchery = not not (mod_db and mod_db:Flag(nil, "ArcaneArchery")),
-	}
-end
-
-function M.preserve_accelerated_item_mods(env)
-	if not env or not env.modDB or not env.itemModDB or env._worker_accel_items_synced then
-		return
-	end
-	local item_db, mod_db = env.itemModDB, env.modDB
-	for _, mod_name in ipairs({ "Spirit", "CharmLimit" }) do
-		local list = mod_db.mods and mod_db.mods[mod_name]
-		if list then
-			local existing = {}
-			local item_list = item_db.mods and item_db.mods[mod_name]
-			if item_list then
-				for i = 1, #item_list do existing[item_list[i]] = true end
-			end
-			for i = 1, #list do
-				local m = list[i]
-				if m and not existing[m] and type(m.source) == "string" and m.source:sub(1, 5) == "Item:" then
-					item_db:AddMod(m)
-				end
-			end
-		end
-	end
-	if mod_db.multipliers then
-		for _, mult_name in ipairs({ "CorruptedMagicJewelEffect", "CorruptedRareJewelEffect" }) do
-			local mv = mod_db.multipliers[mult_name]
-			if mv and mv ~= 0 then
-				item_db.multipliers[mult_name] = mv
-			end
-		end
-	end
-	env._worker_accel_items_synced = true
-end
-
 function M.apply_main_extra_outputs(env, output)
-	if not env or not env.modDB or not output then return end
 	local mod_db = env.modDB
 	output.ExtraPoints = mod_db:Sum("BASE", nil, "ExtraPoints")
 	output.WeaponSetPassivePoints = mod_db:Sum("BASE", nil, "WeaponSetPassivePoints")
 	output.PassivePointsToWeaponSetPoints = mod_db:Sum("BASE", nil, "PassivePointsToWeaponSetPoints")
-	output.CharmLimit = M.effective_charm_limit(mod_db)
+	output.CharmLimit = worker_slots.effective_charm_limit(mod_db)
 	output["Spec:LifeInc"] = mod_db:Sum("INC", nil, "Life")
 	output["Spec:ManaInc"] = mod_db:Sum("INC", SPEC_TREE_CFG, "Mana")
 	output["Spec:ArmourInc"] = mod_db:Sum("INC", SPEC_TREE_CFG, "Armour", "ArmourAndEvasion")
@@ -277,19 +220,12 @@ function M.apply_main_extra_outputs(env, output)
 	end
 end
 
-function M.build_headless_main_env(build, calcs, fulldps_mod, populate_cost_warnings)
+function M.build_headless_main_env(build, calcs)
 	local env, c_player, c_enemy, c_minion = calcs.initEnv(build, "MAIN")
 	calcs.perform(env)
 	local output = env.player.output
-	local full_dps = fulldps_mod.calc_full_dps_fast(
-		build, calcs, {}, env, c_player, c_enemy, c_minion, M.preserve_accelerated_item_mods, true
-	)
-	output.SkillDPS = full_dps.skills
-	output.FullDPS = full_dps.combinedDPS
-	output.FullDotDPS = full_dps.TotalDotDPS
-	if populate_cost_warnings then
-		populate_cost_warnings(env)
-	end
+	worker_fulldps.apply_full_dps(build, calcs, {}, env, c_player, c_enemy, c_minion, true)
+	worker_slots.populate_env_cost_warnings(build, calcs, env)
 	M.apply_main_extra_outputs(env, output)
 	for _, k in ipairs({
 		"skillsUsed", "conditionsUsed", "enemyConditionsUsed", "minionConditionsUsed",
@@ -302,55 +238,26 @@ function M.build_headless_main_env(build, calcs, fulldps_mod, populate_cost_warn
 end
 
 function M.snapshot_item_warnings(main_env)
-	local iw = main_env and main_env.itemWarnings
-	if not iw then return nil end
-	local aug = iw.augmentLimitWarning
-	local sock = iw.socketLimitWarning
-	return {
-		iw = iw,
-		had_aug = aug ~= nil,
-		aug_len = aug and #aug or 0,
-		had_sock = sock ~= nil,
-		sock_len = sock and #sock or 0,
-	}
+	local lengths = {}
+	for _, field in ipairs(TRANSIENT_ITEM_WARNINGS) do
+		lengths[field] = main_env.itemWarnings[field] and #main_env.itemWarnings[field]
+	end
+	return { item_warnings = main_env.itemWarnings, lengths = lengths }
 end
 
 function M.restore_item_warnings(snap, copy_into_env)
-	if not snap or not snap.iw then return end
-	local iw = snap.iw
-	local function handle_field(field, had, prev_len)
-		local list = iw[field]
-		if not list then return end
-		if copy_into_env and #list > prev_len then
-			copy_into_env.itemWarnings = copy_into_env.itemWarnings or {}
-			local dst = copy_into_env.itemWarnings[field]
-			if not dst then
-				dst = {}
+	for _, field in ipairs(TRANSIENT_ITEM_WARNINGS) do
+		local list, prev_len = snap.item_warnings[field], snap.lengths[field] or 0
+		if list then
+			if copy_into_env and #list > prev_len then
+				local dst = copy_into_env.itemWarnings[field] or {}
 				copy_into_env.itemWarnings[field] = dst
+				for i = prev_len + 1, #list do dst[#dst + 1] = list[i] end
 			end
-			for i = prev_len + 1, #list do dst[#dst + 1] = list[i] end
-		end
-		if not had then
-			iw[field] = nil
-		else
 			for i = #list, prev_len + 1, -1 do list[i] = nil end
+			if not snap.lengths[field] then snap.item_warnings[field] = nil end
 		end
 	end
-	handle_field("augmentLimitWarning", snap.had_aug, snap.aug_len)
-	handle_field("socketLimitWarning", snap.had_sock, snap.sock_len)
 end
 
-function M.new_state_cache(state_id, base_boss)
-	return worker_delta.new_state_cache(state_id, base_boss)
-end
-
-function M.ensure_tier(state_cache, boss_key, build, calcs)
-	return worker_delta.ensure_tier(state_cache, boss_key, build, calcs, M.preserve_accelerated_item_mods)
-end
-
-function M.init_delta_env(calcs, build, override, entry, state_cache, boss_key)
-	return worker_delta.init_delta_env(calcs, build, override, entry, state_cache, boss_key, M.preserve_accelerated_item_mods)
-end
-
-M.get_or_parse_item = worker_delta.get_or_parse_item
 return M

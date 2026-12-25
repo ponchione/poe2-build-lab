@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use crate::ingest::fold_diacritics_lower;
@@ -29,7 +30,6 @@ pub struct ExportIndex {
     pub ascendancies: HashMap<String, String>,
     pub gems_by_id: HashMap<String, GemDbRecord>,
     pub pob_id_to_game_id: HashMap<String, String>,
-    pub inventory_slots: HashMap<String, InventorySlotMapping>,
     pub inventory_slots_lower: HashMap<String, InventorySlotMapping>,
     pub bases_lower: HashSet<String>,
     pub magic_bases_lower: HashSet<String>,
@@ -49,114 +49,66 @@ impl ExportIndex {
 
     /// Resolve a PoB2 slot name (e.g. `"Weapon 1"`, `"Charm 2"`) to its GGG `.build` mapping.
     pub fn resolve_inventory_slot(&self, slot_name: &str) -> Option<&InventorySlotMapping> {
-        let trimmed = slot_name.trim();
-        self.inventory_slots.get(trimmed).or_else(|| {
-            self.inventory_slots_lower
-                .get(&trimmed.to_ascii_lowercase())
-        })
+        self.inventory_slots_lower
+            .get(&slot_name.trim().to_ascii_lowercase())
     }
 
-    fn lookup_base_exact(&self, key: &str) -> Option<&str> {
-        if let Some(exact) = self.bases_lower.get(key) {
-            return Some(exact.as_str());
-        }
-        if let Some(renamed) = self.renamed_bases_lower.get(key) {
-            return self.bases_lower.get(renamed).map(String::as_str);
-        }
-        None
+    fn lookup_base<'a>(&self, bases: &'a HashSet<String>, key: &str) -> Option<&'a str> {
+        bases
+            .get(key)
+            .or_else(|| bases.get(self.renamed_bases_lower.get(key)?))
+            .map(String::as_str)
+    }
+
+    fn lookup_base_or_without_paren(&self, key: &str) -> Option<&str> {
+        self.lookup_base(&self.bases_lower, key)
+            .or_else(|| self.lookup_base(&self.bases_lower, strip_trailing_paren(key)?))
     }
 
     /// Resolve a Magic item's full name to its underlying PoE 2 base name via longest word-bounded match.
     pub fn resolve_magic_base(&self, magic_name: &str) -> Option<&str> {
-        let trimmed = magic_name.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = magic_name.trim().to_ascii_lowercase();
         let stripped = lower.strip_prefix("superior ").unwrap_or(&lower);
-        let search_set = if self.magic_bases_lower.is_empty() {
-            &self.bases_lower
-        } else {
-            &self.magic_bases_lower
-        };
-        if let Some(exact) = search_set.get(stripped).map(String::as_str).or_else(|| {
-            self.renamed_bases_lower
-                .get(stripped)
-                .and_then(|r| search_set.get(r).map(String::as_str))
-        }) {
+        if let Some(exact) = self.lookup_base(&self.magic_bases_lower, stripped) {
             return Some(exact);
         }
-        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(12);
-        let mut cur_start: Option<usize> = None;
-        for (idx, ch) in stripped.char_indices() {
-            if is_base_word_boundary(ch) {
-                if let Some(start) = cur_start.take() {
-                    spans.push((start, idx));
-                }
-            } else if cur_start.is_none() {
-                cur_start = Some(idx);
+        let mut words: Vec<(usize, usize)> = Vec::with_capacity(12);
+        let mut offset = 0;
+        for piece in stripped.split_inclusive(is_base_word_boundary) {
+            let word = piece.trim_end_matches(is_base_word_boundary);
+            if !word.is_empty() {
+                words.push((offset, offset + word.len()));
             }
+            offset += piece.len();
         }
-        if let Some(start) = cur_start {
-            spans.push((start, stripped.len()));
-        }
-        let mut best: Option<(usize, &str)> = None;
-        for i in 0..spans.len() {
-            let start = spans[i].0;
-            for j in (i..spans.len()).rev() {
-                let end = spans[j].1;
-                let cand = &stripped[start..end];
-                if best.is_some_and(|(best_len, _)| cand.len() < best_len) {
-                    break;
-                }
-                let matched = search_set.get(cand).map(String::as_str).or_else(|| {
-                    self.renamed_bases_lower
-                        .get(cand)
-                        .and_then(|r| search_set.get(r).map(String::as_str))
-                });
-                if let Some(found) = matched {
-                    if best.is_none_or(|(best_len, best_found)| {
-                        cand.len() > best_len || (cand.len() == best_len && found < best_found)
-                    }) {
-                        best = Some((cand.len(), found));
-                    }
-                    break;
-                }
-            }
-        }
-        best.map(|(_, found)| found)
+        let longest_from = |(first, &(start, _)): (usize, &(usize, usize))| {
+            words[first..].iter().rev().find_map(|&(_, end)| {
+                let found = self.lookup_base(&self.magic_bases_lower, &stripped[start..end])?;
+                Some((end - start, found))
+            })
+        };
+        words
+            .iter()
+            .enumerate()
+            .filter_map(longest_from)
+            .max_by_key(|&(len, found)| (len, Reverse(found)))
+            .map(|(_, found)| found)
     }
 
     /// Resolve an item's base name taking rarity, `"Superior "` prefix, and pre-1.0 renames into account.
     pub fn resolve_base(&self, rarity: &str, base_name: &str) -> Option<&str> {
-        let trimmed = base_name.trim();
-        if trimmed.is_empty() {
-            return None;
+        let is_magic = rarity.eq_ignore_ascii_case("MAGIC");
+        let lower = base_name.trim().to_ascii_lowercase();
+        let mut found = self.lookup_base_or_without_paren(&lower);
+        if found.is_none() && (is_magic || rarity.eq_ignore_ascii_case("NORMAL")) {
+            found = lower
+                .strip_prefix("superior ")
+                .and_then(|name| self.lookup_base_or_without_paren(name));
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(exact) = self.lookup_base_exact(&lower) {
-            return Some(exact);
+        if found.is_none() && is_magic {
+            found = self.resolve_magic_base(&lower);
         }
-        if let Some(no_paren) = strip_trailing_paren(&lower)
-            && let Some(exact) = self.lookup_base_exact(no_paren)
-        {
-            return Some(exact);
-        }
-        if rarity.eq_ignore_ascii_case("NORMAL") || rarity.eq_ignore_ascii_case("MAGIC") {
-            let no_sup = lower.strip_prefix("superior ").unwrap_or(&lower);
-            if let Some(exact) = self.lookup_base_exact(no_sup) {
-                return Some(exact);
-            }
-            if let Some(no_paren) = strip_trailing_paren(no_sup)
-                && let Some(exact) = self.lookup_base_exact(no_paren)
-            {
-                return Some(exact);
-            }
-        }
-        if rarity.eq_ignore_ascii_case("MAGIC") {
-            return self.resolve_magic_base(trimmed);
-        }
-        None
+        found
     }
 
     pub fn has_unique(&self, unique_name: &str) -> bool {
@@ -200,7 +152,6 @@ mod tests {
             ascendancies: HashMap::new(),
             gems_by_id: HashMap::new(),
             pob_id_to_game_id: HashMap::new(),
-            inventory_slots: HashMap::new(),
             inventory_slots_lower: HashMap::new(),
             magic_bases_lower: bases_lower.clone(),
             bases_lower,
@@ -257,7 +208,6 @@ mod tests {
             ascendancies: HashMap::new(),
             gems_by_id: HashMap::new(),
             pob_id_to_game_id: HashMap::new(),
-            inventory_slots: HashMap::new(),
             inventory_slots_lower: HashMap::new(),
             bases_lower,
             magic_bases_lower,

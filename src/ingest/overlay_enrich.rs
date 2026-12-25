@@ -1,15 +1,13 @@
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
+use super::lua_dump::{json_str, json_strs};
 use super::overlay::OverlayEntity;
+use super::util::push_unique;
 
 /// Enriches an overlay entity's JSON payload with `_overlay` provenance, `tags`, and synthesized
 /// canonical stat-line fields (`explicit_lines`/`implicit_lines`, `stat_sets`, `clean_stats`,
 /// `lines`) from `payload.raw` / `body` / `tags` when absent (H10).
-pub(super) fn enrich_overlay_payload(ent: &OverlayEntity, payload_json: &mut JsonValue) {
-    let Some(obj) = payload_json.as_object_mut() else {
-        return;
-    };
-
+pub(super) fn enrich_overlay_payload(ent: &OverlayEntity, obj: &mut JsonMap<String, JsonValue>) {
     obj.insert(
         "_overlay".to_string(),
         json!({
@@ -19,21 +17,12 @@ pub(super) fn enrich_overlay_payload(ent: &OverlayEntity, payload_json: &mut Jso
     );
 
     if !ent.tags.is_empty() {
-        let mut merged_tags: Vec<String> = obj
-            .get("tags")
-            .and_then(JsonValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut merged_tags: Vec<String> = json_strs(obj, &["tags"])
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
         for tag in &ent.tags {
-            let trimmed = tag.trim();
-            if !trimmed.is_empty() && !merged_tags.iter().any(|t| t == trimmed) {
-                merged_tags.push(trimmed.to_string());
-            }
+            push_unique(&mut merged_tags, tag.trim());
         }
         obj.insert("tags".to_string(), json!(merged_tags));
         if ent.kind == "mod" && !has_non_empty_str_array(obj, "mod_tags") {
@@ -41,47 +30,33 @@ pub(super) fn enrich_overlay_payload(ent: &OverlayEntity, payload_json: &mut Jso
         }
     }
 
-    let body_lines: Vec<String> = ent
-        .body
-        .as_deref()
-        .map(split_non_empty_lines)
-        .unwrap_or_default();
+    let body_lines = split_non_empty_lines(ent.body.as_deref().unwrap_or(""));
 
     match ent.kind.as_str() {
         "unique" => {
-            let has_lines = has_non_empty_str_array(obj, "explicit_lines")
-                || has_non_empty_str_array(obj, "implicit_lines")
-                || has_non_empty_str_array(obj, "buff_lines");
+            let has_lines = ["explicit_lines", "implicit_lines", "buff_lines"]
+                .into_iter()
+                .any(|key| has_non_empty_str_array(obj, key));
             if !has_lines {
+                let id_base = ent.id.split_once(", ").map(|(_, base)| base.trim());
                 let base_name = obj
                     .get("base_name")
                     .and_then(JsonValue::as_str)
-                    .map(ToString::to_string)
-                    .or_else(|| {
-                        ent.id
-                            .split_once(", ")
-                            .map(|(_, b)| b.trim().to_string())
-                            .filter(|b| !b.is_empty())
-                    });
-                let (mut imp_lines, mut exp_lines) = obj
-                    .get("raw")
-                    .and_then(JsonValue::as_str)
-                    .map(|raw| {
-                        extract_overlay_unique_lines_from_raw(raw, &ent.name, base_name.as_deref())
-                    })
-                    .unwrap_or_default();
+                    .or(id_base.filter(|base| !base.is_empty()));
+                let (implicit, mut explicit) = extract_overlay_unique_lines_from_raw(
+                    json_str(obj, "raw"),
+                    &ent.name,
+                    base_name,
+                );
                 for line in &body_lines {
-                    if !imp_lines.iter().any(|l| l == line) && !exp_lines.iter().any(|l| l == line)
-                    {
-                        exp_lines.push(line.clone());
+                    if !implicit.contains(line) {
+                        push_unique(&mut explicit, line);
                     }
                 }
-                if !imp_lines.is_empty() {
-                    imp_lines.retain(|l| !l.is_empty());
-                    obj.insert("implicit_lines".to_string(), json!(imp_lines));
-                }
-                if !exp_lines.is_empty() {
-                    obj.insert("explicit_lines".to_string(), json!(exp_lines));
+                for (key, lines) in [("implicit_lines", implicit), ("explicit_lines", explicit)] {
+                    if !lines.is_empty() {
+                        obj.insert(key.to_string(), json!(lines));
+                    }
                 }
             }
         }
@@ -129,10 +104,7 @@ fn has_non_empty_str_array(obj: &JsonMap<String, JsonValue>, key: &str) -> bool 
 fn split_non_empty_lines(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let cleaned = strip_leading_pob_tags(line.trim());
-        if !cleaned.is_empty() && !out.iter().any(|existing| existing == &cleaned) {
-            out.push(cleaned);
-        }
+        push_unique(&mut out, &strip_leading_pob_tags(line));
     }
     out
 }
@@ -197,12 +169,10 @@ pub(crate) fn extract_overlay_unique_lines_from_raw(
         }
         saw_mod_section = true;
         if pending_implicits > 0 {
-            if !implicit_lines.iter().any(|l| l == &cleaned) {
-                implicit_lines.push(cleaned);
-            }
+            push_unique(&mut implicit_lines, &cleaned);
             pending_implicits -= 1;
-        } else if !explicit_lines.iter().any(|l| l == &cleaned) {
-            explicit_lines.push(cleaned);
+        } else {
+            push_unique(&mut explicit_lines, &cleaned);
         }
     }
 
@@ -267,15 +237,14 @@ fn is_overlay_raw_header_line(lower: &str) -> bool {
     PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
-pub(super) fn derive_overlay_body(payload: &JsonValue) -> String {
-    let mut parts = Vec::new();
-    if let Some(obj) = payload.as_object() {
-        for key in ["raw", "description", "implicit", "stat"] {
-            if let Some(s) = obj.get(key).and_then(JsonValue::as_str) {
-                parts.push(s.to_string());
-            }
-        }
-        for key in [
+pub(super) fn derive_overlay_body(payload: &JsonMap<String, JsonValue>) -> String {
+    json_strs(
+        payload,
+        &[
+            "raw",
+            "description",
+            "implicit",
+            "stat",
             "stats",
             "clean_stats",
             "lines",
@@ -284,15 +253,7 @@ pub(super) fn derive_overlay_body(payload: &JsonValue) -> String {
             "rune_lines",
             "explicit_lines",
             "implicit_lines",
-        ] {
-            if let Some(arr) = obj.get(key).and_then(JsonValue::as_array) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        parts.push(s.to_string());
-                    }
-                }
-            }
-        }
-    }
-    parts.join("\n")
+        ],
+    )
+    .join("\n")
 }

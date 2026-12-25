@@ -1,13 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::db::{CoverageOverallStatus, CoverageStatusCounts};
 use crate::pob::headline::ReportDetail;
 
-use super::conflicts::UniqueEquipSlot;
-use super::extract::ActiveSkillEffectTypes;
-use super::ranking::EntityDedupKey;
+use super::extract::CachedEntityExtract;
 
 /// Options controlling `poe2lab synergy` (§6.11).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,7 +126,7 @@ pub struct MechanicBreakdown {
 }
 
 /// Complete structured report returned by `poe2lab synergy` (§6.11).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SynergyReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanic_query: Option<String>,
@@ -197,6 +196,16 @@ pub struct SynergyEntityRef {
     pub name: String,
 }
 
+impl From<&SynergyEntity> for SynergyEntityRef {
+    fn from(entity: &SynergyEntity) -> Self {
+        Self {
+            kind: entity.kind.clone(),
+            id: entity.id.clone(),
+            name: entity.name.clone(),
+        }
+    }
+}
+
 impl SynergyReport {
     pub fn headline(&self) -> SynergyHeadlineReport {
         let pairs = self
@@ -207,16 +216,8 @@ impl SynergyReport {
                 mechanic: p.mechanic.clone(),
                 score: p.score,
                 verified: p.verified,
-                enabler: SynergyEntityRef {
-                    kind: p.enabler.kind.clone(),
-                    id: p.enabler.id.clone(),
-                    name: p.enabler.name.clone(),
-                },
-                payoff: SynergyEntityRef {
-                    kind: p.payoff.kind.clone(),
-                    id: p.payoff.id.clone(),
-                    name: p.payoff.name.clone(),
-                },
+                enabler: (&p.enabler).into(),
+                payoff: (&p.payoff).into(),
                 direct_support_compatible: p.direct_support_compatible,
                 rationale: p.rationale.clone(),
                 coverage_warning: p.coverage_warning.clone(),
@@ -238,16 +239,12 @@ impl SynergyReport {
     }
 }
 
-pub(super) type CoverageMap =
-    HashMap<String, HashMap<String, HashMap<String, CoverageStatusCounts>>>;
-
 /// Preloaded mapping from override scope (e.g. `"Shadow"`, `"Witch3b"`) to overridden passive node IDs.
 pub(super) type PassiveOverrideMap = HashMap<String, HashSet<String>>;
 
 pub(super) struct MechanicEvaluation {
     pub(super) breakdown: MechanicBreakdown,
-    pub(super) filtered_unverified: FilteredUnverifiedSummary,
-    pub(super) all_excluded: Vec<ExcludedEntityRef>,
+    pub(super) excluded: Vec<ExcludedEntityRef>,
     pub(super) enablers: Vec<SynergyEntity>,
     pub(super) payoffs: Vec<SynergyEntity>,
     pub(super) pairs: Vec<SynergyPair>,
@@ -269,12 +266,5 @@ pub(super) struct CandidateRecord {
     pub(super) enabler_score: f64,
     pub(super) payoff_score: f64,
     pub(super) blocks_mechanic: bool,
-    pub(super) dedup_key: EntityDedupKey,
-    pub(super) unique_slot: Option<UniqueEquipSlot>,
-    pub(super) active_effects: Vec<ActiveSkillEffectTypes>,
-    pub(super) require_skill_types: Vec<String>,
-    pub(super) exclude_skill_types: Vec<String>,
-    pub(super) ignore_minion_types: bool,
-    pub(super) significant_tags: BTreeSet<String>,
-    pub(super) domain_terms_mask: u64,
+    pub(super) extract: Rc<CachedEntityExtract>,
 }

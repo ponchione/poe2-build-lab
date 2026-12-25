@@ -1162,7 +1162,7 @@ fn support_ranker_ranks_legal_supports_via_tier_b_with_resource_and_conditional_
                 ],
             )
             .expect("insert synthetic broken support");
-        rdb.finalize_for_rename().expect("finalize recovery db");
+        rdb.finalize_for_rename(true).expect("finalize recovery db");
     }
     let recovery_db = IndexDb::open_readonly(&recovery_db_path).expect("open recovery db");
     let recovery_opts = SupportRankOptions {

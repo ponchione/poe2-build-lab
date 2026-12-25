@@ -24,7 +24,6 @@ use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::params;
 
 use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::db::{
@@ -48,29 +47,46 @@ pub use overlay::{OverlayEntity, OverlayFile};
 pub(crate) use overlay_enrich::{extract_overlay_unique_lines_from_raw, strip_leading_pob_tags};
 pub use pob_tree::{PobTreeJson, parse_granted_passive_points_from_stats, pob2_tree_json_path};
 pub use types::{IngestCounts, IngestOptions, IngestReport, IngestTimings, IngestUpstreamMeta};
+pub(crate) use util::push_unique;
 pub use util::{clean_skilltree_stat_text, fold_diacritics_lower, sha256_hex};
 
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
+/// Uniquely named temporary path, removed on drop if the file is still there.
+struct TempFile(PathBuf);
 
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
+impl TempFile {
+    fn new(dir: &Path, stem: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self(dir.join(format!("{stem}.{}.{nanos}", std::process::id())))
     }
 }
 
-impl Drop for TempFileGuard {
+impl Drop for TempFile {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
+        let _ = fs::remove_file(&self.0);
     }
+}
+
+fn load_skilltree(paths: &WorkspacePaths) -> Result<(SkilltreeExport, String)> {
+    let path = skilltree_data_path(paths);
+    let bytes = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let sha256 = sha256_hex(&bytes);
+    let mut skilltree: SkilltreeExport = serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let pob_tree_path = pob2_tree_json_path(paths);
+    if pob_tree_path.is_file() {
+        let pob_tree = PobTreeJson::load(&pob_tree_path)?;
+        pob_tree::reconcile_skilltree_export(&mut skilltree, &pob_tree);
+    }
+    Ok((skilltree, sha256))
+}
+
+fn timed_ms<T>(run: impl FnOnce() -> T) -> (T, u64) {
+    let start = Instant::now();
+    let value = run();
+    (value, start.elapsed().as_millis() as u64)
 }
 
 /// Runs the full M2.1 ingest pipeline and atomically writes `data/poe2.db`.
@@ -93,155 +109,103 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
     fs::create_dir_all(db_dir)
         .with_context(|| format!("failed to create directory {}", db_dir.display()))?;
 
-    let data_json_path = skilltree_data_path(paths);
-    let pob_tree_path = pob2_tree_json_path(paths);
-    let (overlay_res, tree_res, lua_res) = std::thread::scope(|s| {
-        let prep_handle = s.spawn(|| {
-            let overlay_res = OverlayFile::load_and_validate(&overlay_path);
-            let tree_start = Instant::now();
-            let tree_res: Result<(String, SkilltreeExport, u64)> = (|| {
-                let data_json_bytes = fs::read(&data_json_path)
-                    .with_context(|| format!("failed to read {}", data_json_path.display()))?;
-                let data_json_sha256 = sha256_hex(&data_json_bytes);
-                let mut skilltree: SkilltreeExport = serde_json::from_slice(&data_json_bytes)
-                    .with_context(|| format!("failed to parse {}", data_json_path.display()))?;
-                if pob_tree_path.is_file() {
-                    let pob_tree = PobTreeJson::load(&pob_tree_path)?;
-                    pob_tree::reconcile_skilltree_export(&mut skilltree, &pob_tree);
-                }
-                let skilltree_parse_ms = tree_start.elapsed().as_millis() as u64;
-                Ok((data_json_sha256, skilltree, skilltree_parse_ms))
-            })();
-            (overlay_res, tree_res)
+    let (overlay_res, tree_res, skilltree_parse_ms, lua_res, lua_dump_ms) =
+        std::thread::scope(|s| {
+            let prep_handle = s.spawn(|| {
+                let overlay_res = OverlayFile::load_and_validate(&overlay_path);
+                (overlay_res, timed_ms(|| load_skilltree(paths)))
+            });
+            let (lua_res, lua_dump_ms) = timed_ms(|| run_lua_gamedata_dump(paths, db_dir));
+            let (overlay_res, (tree_res, skilltree_parse_ms)) = prep_handle
+                .join()
+                .unwrap_or_else(|_| panic!("ingest skilltree/overlay prep thread panicked"));
+            (
+                overlay_res,
+                tree_res,
+                skilltree_parse_ms,
+                lua_res,
+                lua_dump_ms,
+            )
         });
 
-        let lua_start = Instant::now();
-        let lua_res = run_lua_gamedata_dump(paths, db_dir)
-            .map(|dump| (dump, lua_start.elapsed().as_millis() as u64));
-
-        let (overlay_res, tree_res) = prep_handle
-            .join()
-            .unwrap_or_else(|_| panic!("ingest skilltree/overlay prep thread panicked"));
-        (overlay_res, tree_res, lua_res)
-    });
-
     let (overlay_file, overlay_sha256) = overlay_res?;
-    let (mut dump, lua_dump_ms) = lua_res?;
-    let (data_json_sha256, skilltree, skilltree_parse_ms) = tree_res?;
+    let mut dump = lua_res?;
+    let (skilltree, data_json_sha256) = tree_res?;
 
     let sqlite_start = Instant::now();
-    let unique_suffix = format!(
-        "{}.{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-    let tmp_db_path = db_dir.join(format!(".poe2.db.tmp.{unique_suffix}"));
-    let mut tmp_guard = TempFileGuard::new(tmp_db_path.clone());
-
+    let tmp_db = TempFile::new(db_dir, ".poe2.db.tmp");
     let ingested_at = utc_now_iso8601();
-    let mut db = IndexDb::create_fresh_for_ingest(&tmp_db_path)?;
+    let mut db = IndexDb::create_fresh_for_ingest(&tmp_db.0)?;
     let mut tally = IngestTally::default();
 
-    let (passive_counts, playable_classes, ascendancy_count, mods_by_category, overlay_summary) = {
-        let tx = db.connection_mut().transaction()?;
+    let rel_overlay = overlay_path
+        .strip_prefix(&paths.root)
+        .unwrap_or(&overlay_path)
+        .display()
+        .to_string();
+    let renamed_bases_json = serde_json::to_string(&dump.renamed_bases)?;
 
-        let rel_overlay = overlay_path
-            .strip_prefix(&paths.root)
-            .unwrap_or(&overlay_path)
-            .display()
-            .to_string();
-        let renamed_bases_json = serde_json::to_string(&dump.renamed_bases)?;
-        let meta_entries = [
-            ("schema_version", SCHEMA_VERSION),
-            ("pob2_rev", lock.pob2.rev.as_str()),
-            ("skilltree_rev", lock.skilltree.rev.as_str()),
-            ("luajit_rev", lock.luajit.rev.as_str()),
-            ("luautf8_rev", lock.luautf8.rev.as_str()),
-            ("tree_version", dump.meta.tree_version.as_str()),
-            ("pob2_version", dump.meta.pob2_version.as_str()),
-            ("luajit_version", dump.meta.luajit_version.as_str()),
-            ("overlay_path", rel_overlay.as_str()),
-            ("overlay_sha256", overlay_sha256.as_str()),
-            ("data_json_sha256", data_json_sha256.as_str()),
-            ("renamed_bases_json", renamed_bases_json.as_str()),
-            ("ingested_at", ingested_at.as_str()),
-        ];
-        {
-            let mut meta_stmt = tx.prepare("INSERT INTO meta (key, value) VALUES (?1, ?2)")?;
-            for (k, v) in meta_entries {
-                meta_stmt.execute(params![k, v])?;
-            }
-        }
-
-        let (passive_counts, playable_classes, ascendancy_count, mods_by_category, overlay_summary) = {
-            let mut inserter = TableInserter::new(&tx, &mut tally)?;
-            inserter.insert_gems(&dump.gems)?;
-            inserter.insert_skills(&dump.skills)?;
-            inserter.insert_uniques(&dump.uniques)?;
-            inserter.insert_bases(&dump.bases)?;
-            let mods_by_category = inserter.insert_mods(&dump.mods)?;
-            inserter.insert_quest_rewards(&dump.quest_rewards)?;
-            inserter.insert_config_options(&dump.config_options)?;
-            inserter.insert_inventory_slots(&dump.inventory_slots)?;
-            inserter.insert_world_areas(&mut dump.world_areas)?;
-            let (passive_counts, playable_classes, ascendancy_count) =
-                insert_skilltree(&tx, skilltree, &dump.tree, &mut inserter)?;
-            let overlay_summary = apply_overlay(
-                &tx,
-                &overlay_file,
-                &rel_overlay,
-                &overlay_sha256,
-                &mut inserter,
-            )?;
-            (
-                passive_counts,
-                playable_classes,
-                ascendancy_count,
-                mods_by_category,
-                overlay_summary,
-            )
-        };
-
-        tx.commit()?;
-        (
-            passive_counts,
-            playable_classes,
-            ascendancy_count,
-            mods_by_category,
-            overlay_summary,
-        )
-    };
-
-    let entities_by_kind = tally.entities_by_kind;
-    let entities_total: usize = entities_by_kind.values().sum();
-    let passive_edges = tally.passive_edges;
-    let coverage_by_kind = tally.coverage_by_kind;
-    let mut coverage_by_status = CoverageStatusCounts::default();
-    for counts in coverage_by_kind.values() {
-        coverage_by_status.full += counts.full;
-        coverage_by_status.partial += counts.partial;
-        coverage_by_status.none += counts.none;
+    let tx = db.connection_mut().transaction()?;
+    for (key, value) in [
+        ("schema_version", SCHEMA_VERSION),
+        ("pob2_rev", &lock.pob2.rev),
+        ("skilltree_rev", &lock.skilltree.rev),
+        ("luajit_rev", &lock.luajit.rev),
+        ("luautf8_rev", &lock.luautf8.rev),
+        ("tree_version", &dump.meta.tree_version),
+        ("pob2_version", &dump.meta.pob2_version),
+        ("luajit_version", &dump.meta.luajit_version),
+        ("overlay_path", &rel_overlay),
+        ("overlay_sha256", &overlay_sha256),
+        ("data_json_sha256", &data_json_sha256),
+        ("renamed_bases_json", &renamed_bases_json),
+        ("ingested_at", &ingested_at),
+    ] {
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            [key, value],
+        )?;
     }
-    let coverage_total = coverage_by_status.total();
-    let fts_rows = tally.fts_rows;
+    let mut inserter = TableInserter::new(&tx, &mut tally)?;
+    inserter.insert_gems(&dump.gems)?;
+    inserter.insert_skills(&dump.skills)?;
+    inserter.insert_uniques(&dump.uniques)?;
+    inserter.insert_bases(&dump.bases)?;
+    inserter.insert_mods(&dump.mods)?;
+    inserter.insert_quest_rewards(&dump.quest_rewards)?;
+    inserter.insert_config_options(&dump.config_options)?;
+    inserter.insert_inventory_slots(&dump.inventory_slots)?;
+    inserter.insert_world_areas(&mut dump.world_areas)?;
+    insert_skilltree(&tx, skilltree, &dump.tree, &mut inserter)?;
+    let overlay = apply_overlay(
+        &tx,
+        &overlay_file,
+        &rel_overlay,
+        &overlay_sha256,
+        &mut inserter,
+    )?;
+    drop(inserter);
+    tx.commit()?;
 
-    db.finalize_for_rename_with_backfill(false)?;
-    fs::rename(&tmp_db_path, &db_path).with_context(|| {
+    let entities_total: usize = tally.entities_by_kind.values().sum();
+    let mut coverage_by_status = CoverageStatusCounts::default();
+    for counts in tally.coverage_by_kind.values() {
+        coverage_by_status += counts;
+    }
+
+    db.finalize_for_rename(false)?;
+    fs::rename(&tmp_db.0, &db_path).with_context(|| {
         format!(
             "failed to atomically rename {} -> {}",
-            tmp_db_path.display(),
+            tmp_db.0.display(),
             db_path.display()
         )
     })?;
-    tmp_guard.disarm();
 
     let sqlite_build_ms = sqlite_start.elapsed().as_millis() as u64;
     let total_ms = total_start.elapsed().as_millis() as u64;
 
-    let kind_count = |k: &str| entities_by_kind.get(k).copied().unwrap_or(0);
+    let kind_count = |k: &str| tally.entities_by_kind.get(k).copied().unwrap_or(0);
     Ok(IngestReport {
         db_path: db_path.display().to_string(),
         schema_version: SCHEMA_VERSION.to_string(),
@@ -263,7 +227,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             data_json_sha256,
             mod_cache_entries: dump.meta.mod_cache_entries,
         },
-        overlay: overlay_summary,
+        overlay,
         counts: IngestCounts {
             entities_total,
             gems: kind_count("gem"),
@@ -276,16 +240,16 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             config_options: kind_count("config_option"),
             inventory_slots: kind_count("inventory_slot"),
             world_areas: kind_count("world_area"),
-            entities_by_kind,
-            passives: passive_counts,
-            passive_edges,
-            playable_classes,
-            ascendancies: ascendancy_count,
-            mods_by_category,
-            coverage_total,
+            entities_by_kind: tally.entities_by_kind,
+            passives: tally.passives,
+            passive_edges: tally.passive_edges,
+            playable_classes: tally.playable_classes,
+            ascendancies: tally.ascendancies,
+            mods_by_category: tally.mods_by_category,
+            coverage_total: coverage_by_status.total(),
             coverage_by_status,
-            coverage_by_kind,
-            fts_rows,
+            coverage_by_kind: tally.coverage_by_kind,
+            fts_rows: entities_total,
         },
     })
 }
@@ -296,19 +260,11 @@ fn run_lua_gamedata_dump(paths: &WorkspacePaths, temp_dir: &Path) -> Result<LuaG
     let pob_src = paths.pob2_src_dir();
     let lua_cpath = format!("{}/?.so;;", paths.luautf8_lib_dir().display());
 
-    let tmp_json = temp_dir.join(format!(
-        ".dump_gamedata.{}.{}.json",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let _guard = TempFileGuard::new(tmp_json.clone());
+    let tmp_json = TempFile::new(temp_dir, ".dump_gamedata");
 
     let output = Command::new(&luajit)
         .arg(&script)
-        .arg(&tmp_json)
+        .arg(&tmp_json.0)
         .current_dir(&pob_src)
         .env(
             "LUA_PATH",
@@ -329,7 +285,7 @@ fn run_lua_gamedata_dump(paths: &WorkspacePaths, temp_dir: &Path) -> Result<LuaG
         );
     }
 
-    let bytes = fs::read(&tmp_json)
-        .with_context(|| format!("failed to read Lua gamedata dump {}", tmp_json.display()))?;
+    let bytes = fs::read(&tmp_json.0)
+        .with_context(|| format!("failed to read Lua gamedata dump {}", tmp_json.0.display()))?;
     serde_json::from_slice(&bytes).context("failed to deserialize Lua gamedata JSON dump")
 }

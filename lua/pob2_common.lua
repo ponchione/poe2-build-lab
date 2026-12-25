@@ -7,7 +7,7 @@ local s_find, s_gsub, s_byte, s_format, t_concat =
 M.OBJECT_MT = { __jsontype = "object" }
 M.ARRAY_MT = { __jsontype = "array" }
 
-M.JSON_ESCAPE_MAP = {
+local JSON_ESCAPE_MAP = {
 	['"'] = '\\"',
 	['\\'] = '\\\\',
 	['\b'] = '\\b',
@@ -34,16 +34,16 @@ function M.json_array(t)
 	return setmetatable(t or {}, M.ARRAY_MT)
 end
 
-function M.escape_json_char(c)
-	return M.JSON_ESCAPE_MAP[c] or s_format("\\u%04x", s_byte(c))
+local function escape_json_char(c)
+	return JSON_ESCAPE_MAP[c] or s_format("\\u%04x", s_byte(c))
 end
 
 function M.encode_json_string(s)
 	if not s_find(s, '[%z\1-\31"\\\127]') then return '"' .. s .. '"' end
-	return '"' .. s_gsub(s, '[%z\1-\31"\\\127]', M.escape_json_char) .. '"'
+	return '"' .. s_gsub(s, '[%z\1-\31"\\\127]', escape_json_char) .. '"'
 end
 
-function M.compare_keys(a, b)
+local function compare_keys(a, b)
 	return type(a) == type(b) and (a < b) or (tostring(a) < tostring(b))
 end
 
@@ -51,7 +51,7 @@ function M.sorted_keys(tbl)
 	local keys = {}
 	if type(tbl) ~= "table" then return keys end
 	for k in pairs(tbl) do keys[#keys + 1] = k end
-	table.sort(keys, M.compare_keys)
+	table.sort(keys, compare_keys)
 	return keys
 end
 
@@ -122,7 +122,7 @@ function M.disable_zlib(tag)
 	_G.Deflate = function() error("Deflate is disabled in " .. tag, 2) end
 end
 
-function M.make_dummy_image_handle()
+local function make_dummy_image_handle()
 	return {
 		Load = function() return false end,
 		Unload = function() end,
@@ -134,7 +134,7 @@ function M.make_dummy_image_handle()
 end
 
 function M.patch_passive_tree_images(pt, empty_connector_table)
-	local dummy = M.make_dummy_image_handle()
+	local dummy = make_dummy_image_handle()
 	pt.LoadImage = function(_, _, data_tbl)
 		if type(data_tbl) == "table" then
 			data_tbl.handle, data_tbl.width, data_tbl.height = dummy, 1, 1

@@ -1,3 +1,6 @@
+local worker_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local preserve_item_mods = dofile(worker_dir .. "pob2_worker_fulldps.lua").preserve_accelerated_item_mods
+
 local M = {}
 
 local ITEM_FAST_ACCELERATE = { requirementsItems = true }
@@ -16,7 +19,6 @@ local ITEM_SENSITIVE_MODS = {
 }
 
 local function compute_node_affects_items_or_skills(node)
-	if not node then return true end
 	if node.id == 39935 or node.dn == "Necromantic Talisman" then return true end
 	if node.type == "Socket" or node.isJewelSocket or node.containJewelSocket or node.isBlighted then return true end
 	if node.grantedSkills and #node.grantedSkills > 0 then return true end
@@ -37,23 +39,19 @@ local function compute_node_affects_items_or_skills(node)
 end
 
 local function node_affects_items_or_skills(node, state_cache)
-	if not node then return true end
-	if state_cache then
-		local cached = state_cache.node_sensitive_cache[node]
-		if cached ~= nil then return cached end
-		local res = compute_node_affects_items_or_skills(node)
-		state_cache.node_sensitive_cache[node] = res
-		return res
-	end
-	return compute_node_affects_items_or_skills(node)
+	local cache = state_cache.node_sensitive_cache
+	if cache[node] == nil then cache[node] = compute_node_affects_items_or_skills(node) end
+	return cache[node]
+end
+
+local function has_radius_effects(env)
+	return #env.radiusJewelList > 0 or next(env.extraRadiusNodeList) ~= nil
 end
 
 local function env_disables_item_accel(env)
-	if (env.radiusJewelList and #env.radiusJewelList > 0)
-		or (env.extraRadiusNodeList and next(env.extraRadiusNodeList) ~= nil)
+	if has_radius_effects(env)
 		or env.talismanModList ~= nil or env.theIronMass ~= nil or env.weaponModList1 ~= nil
-		or (env.modDB and (env.modDB:HasMod("LIST", nil, "ExtraJewelFunc")
-			or env.modDB:HasMod("LIST", nil, "GrantedAscendancyNode")))
+		or env.modDB:HasMod("LIST", nil, "ExtraJewelFunc") or env.modDB:HasMod("LIST", nil, "GrantedAscendancyNode")
 	then
 		return true
 	end
@@ -67,7 +65,7 @@ local function env_disables_item_accel(env)
 end
 
 local function env_has_energy_blade(env)
-	return env and env.modDB and env.modDB.conditions and env.modDB.conditions["AffectedByEnergyBlade"] and true or false
+	return not not env.modDB.conditions["AffectedByEnergyBlade"]
 end
 
 local function node_has_ws_jewel_effect(node)
@@ -81,12 +79,6 @@ local function node_has_ws_jewel_effect(node)
 end
 
 local function build_node_cache(env, calcs)
-	if not env or not env.allocNodes then return nil end
-	if (env.radiusJewelList and #env.radiusJewelList > 0)
-		or (env.extraRadiusNodeList and next(env.extraRadiusNodeList) ~= nil)
-	then
-		return nil
-	end
 	local base_small_inc = 0
 	for _, node in pairs(env.allocNodes) do
 		if node_has_ws_jewel_effect(node) then return nil end
@@ -95,7 +87,7 @@ local function build_node_cache(env, calcs)
 
 	local base_flags_ml = new("ModList"):ModList()
 	if env.useAltGemQualityStats then base_flags_ml:NewMod("GemlingQuality", "FLAG", true, "TreeCache") end
-	if env.modDB and env.modDB:Flag(nil, "CanUseBonded") then base_flags_ml:NewMod("CanUseBonded", "FLAG", true, "TreeCache") end
+	if env.modDB:Flag(nil, "CanUseBonded") then base_flags_ml:NewMod("CanUseBonded", "FLAG", true, "TreeCache") end
 
 	local base_mod_list, entries, base_alloc_ids, explode_nodes = new("ModList"):ModList(), {}, {}, {}
 	local saved_explode, tmp_explode = env.explodeSources, {}
@@ -142,36 +134,35 @@ local function node_changes_small_inc(nodes_tbl)
 	return false
 end
 
-function M.new_state_cache(state_id, base_boss)
+function M.new_state_cache(base_boss)
 	return {
-		state_id = state_id,
 		base_boss = base_boss or "None",
 		tiers = {},
 		node_sensitive_cache = {},
 		parsed_items = {},
 		parsed_items_count = 0,
 		swap_gem_cov = {},
-		req_warn_stats = nil,
 	}
 end
 
-function M.ensure_tier(state_cache, boss_key, build, calcs, preserve_item_mods)
-	local key = boss_key or state_cache.base_boss or "None"
-	local tier = state_cache.tiers[key]
+function M.wipe_calculator_cache()
+	wipeTable(GlobalCache.cachedData.CALCULATOR)
+end
+
+function M.ensure_tier(state_cache, boss_key, build, calcs)
+	local tier = state_cache.tiers[boss_key]
 	if tier then return tier end
 	local env, c_player, c_enemy, c_minion = calcs.initEnv(build, "CALCULATOR", {})
 	preserve_item_mods(env)
 	local unsafe = env_disables_item_accel(env)
 	local has_eb = env_has_energy_blade(env)
 	local fast_envs_by_ws, has_other_ws_envs = { [env.weaponSet] = env }, false
-	if env.weaponSetEnvs then
-		for ws, wenv in pairs(env.weaponSetEnvs) do
-			preserve_item_mods(wenv)
-			fast_envs_by_ws[ws] = wenv
-			has_other_ws_envs = true
-			if env_disables_item_accel(wenv) then unsafe = true end
-			if env_has_energy_blade(wenv) then has_eb = true end
-		end
+	for ws, wenv in pairs(env.weaponSetEnvs or {}) do
+		preserve_item_mods(wenv)
+		fast_envs_by_ws[ws] = wenv
+		has_other_ws_envs = true
+		unsafe = unsafe or env_disables_item_accel(wenv)
+		has_eb = has_eb or env_has_energy_blade(wenv)
 	end
 	tier = {
 		base_player_db = c_player,
@@ -184,22 +175,22 @@ function M.ensure_tier(state_cache, boss_key, build, calcs, preserve_item_mods)
 		has_other_ws_envs = has_other_ws_envs,
 		node_cache = (not unsafe) and build_node_cache(env, calcs) or nil,
 	}
-	state_cache.tiers[key] = tier
-	if GlobalCache and GlobalCache.cachedData and GlobalCache.cachedData.CALCULATOR then
-		wipeTable(GlobalCache.cachedData.CALCULATOR)
-	end
+	state_cache.tiers[boss_key] = tier
+	M.wipe_calculator_cache()
 	return tier
 end
 
-local function ensure_ws_fast_env(tier, target_ws, build, calcs, preserve_item_mods)
+function M.tier_spec_env(tier, env, accelerate)
+	return {
+		cachedPlayerDB = tier.base_player_db, cachedEnemyDB = tier.base_enemy_db, cachedMinionDB = tier.base_minion_db,
+		env = env, accelerate = env and accelerate,
+	}
+end
+
+local function ensure_ws_fast_env(tier, target_ws, build, calcs)
 	local existing = tier.fast_envs_by_ws[target_ws]
 	if existing ~= nil then return existing or nil end
-	if not tier.item_accel_safe then return nil end
-	local ws_env = calcs.initEnv(
-		build, "CALCULATOR",
-		{ weaponSet = target_ws, skipWeaponSetContexts = true },
-		{ cachedPlayerDB = tier.base_player_db, cachedEnemyDB = tier.base_enemy_db, cachedMinionDB = tier.base_minion_db }
-	)
+	local ws_env = calcs.initEnv(build, "CALCULATOR", { weaponSet = target_ws, skipWeaponSetContexts = true }, M.tier_spec_env(tier))
 	preserve_item_mods(ws_env)
 	if env_disables_item_accel(ws_env) then
 		tier.fast_envs_by_ws[target_ws] = false
@@ -207,25 +198,19 @@ local function ensure_ws_fast_env(tier, target_ws, build, calcs, preserve_item_m
 	end
 	if env_has_energy_blade(ws_env) then tier.has_energy_blade = true end
 	tier.fast_envs_by_ws[target_ws] = ws_env
-	if GlobalCache and GlobalCache.cachedData and GlobalCache.cachedData.CALCULATOR then
-		wipeTable(GlobalCache.cachedData.CALCULATOR)
-	end
+	M.wipe_calculator_cache()
 	return ws_env
 end
 
 local function resolve_target_weapon_set(build, override)
 	if override.weaponSet ~= nil then return override.weaponSet end
-	local groups = build.skillsTab and build.skillsTab.socketGroupList
-	if groups then
-		local grp = groups[override.mainSocketGroup or build.mainSocketGroup or 1]
-		if grp then return build.skillsTab:GetSocketGroupWeaponSet(grp) end
-	end
-	local main_env = build.calcsTab and build.calcsTab.mainEnv
-	return (main_env and main_env.weaponSet) or 1
+	local group = build.skillsTab.socketGroupList[override.mainSocketGroup or build.mainSocketGroup or 1]
+	if group then return build.skillsTab:GetSocketGroupWeaponSet(group) end
+	return build.calcsTab.mainEnv.weaponSet or 1
 end
 
 local function can_use_item_accelerated_delta(override, entry, tier, state_cache)
-	if not tier or not tier.item_accel_safe then return false end
+	if not tier.item_accel_safe then return false end
 	if entry.rep_slot_name ~= nil or entry.toggle_flask ~= nil
 		or entry.toggle_charm ~= nil or entry.extra_mods ~= nil
 	then
@@ -234,7 +219,7 @@ local function can_use_item_accelerated_delta(override, entry, tier, state_cache
 	if entry.swap_gem ~= nil then
 		if tier.has_energy_blade then return false end
 		local sg = entry.swap_gem
-		if sg and type(sg.gem_id) == "string" and sg.gem_id:find("EnergyBlade", 1, true) then return false end
+		if type(sg.gem_id) == "string" and sg.gem_id:find("EnergyBlade", 1, true) then return false end
 	end
 	for _, node_set in ipairs({ override.addNodes, override.removeNodes }) do
 		for node in pairs(node_set or {}) do
@@ -245,8 +230,7 @@ local function can_use_item_accelerated_delta(override, entry, tier, state_cache
 end
 
 local function reset_reusable_env(env, override)
-	if not env then return end
-	if env.player then env.player.weaponData2 = nil end
+	env.player.weaponData2 = nil
 	env.itemWarnings = {}
 	env.explodeSources = {}
 	env.override = override
@@ -260,13 +244,9 @@ local active_ctx = {
 local function wrapped_init_env(b, m, ov, se)
 	if se == nil and ov and ov.skipWeaponSetContexts then
 		local tier, ws = active_ctx.tier, ov.weaponSet
-		local ws_env = active_ctx.use_item_accel and tier.fast_envs_by_ws and tier.fast_envs_by_ws[ws] or nil
-		local spec_env = { cachedPlayerDB = tier.base_player_db, cachedEnemyDB = tier.base_enemy_db, cachedMinionDB = tier.base_minion_db }
-		if ws_env then
-			reset_reusable_env(ws_env, ov)
-			spec_env.env = ws_env
-			spec_env.accelerate = active_ctx.accel_tbl
-		end
+		local ws_env = active_ctx.use_item_accel and tier.fast_envs_by_ws[ws] or nil
+		if ws_env then reset_reusable_env(ws_env, ov) end
+		local spec_env = M.tier_spec_env(tier, ws_env, active_ctx.accel_tbl)
 		local res_env, rp, re, rm = active_ctx.orig_init_env(b, m, ov, spec_env)
 		if ws_env then
 			tier.fast_envs_by_ws[ws] = res_env
@@ -324,17 +304,14 @@ local function wrapped_build_node_list(env, node_list, finish_jewels, include_ke
 	return out
 end
 
-function M.init_delta_env(calcs, build, override, entry, state_cache, boss_key, preserve_item_mods)
-	if not (state_cache and entry.extra_mods == nil) then
-		return calcs.initEnv(build, "CALCULATOR", override)
-	end
-	local tier = M.ensure_tier(state_cache, boss_key, build, calcs, preserve_item_mods)
-	local c_player, c_enemy, c_minion = tier.base_player_db, tier.base_enemy_db, tier.base_minion_db
+function M.init_delta_env(calcs, build, override, entry, state_cache, boss_key)
+	if entry.extra_mods ~= nil then return calcs.initEnv(build, "CALCULATOR", override) end
+	local tier = M.ensure_tier(state_cache, boss_key, build, calcs)
 	local use_item_accel = can_use_item_accelerated_delta(override, entry, tier, state_cache)
 	local target_ws = resolve_target_weapon_set(build, override)
 	local reusable_env = nil
 	if use_item_accel then
-		reusable_env = ensure_ws_fast_env(tier, target_ws, build, calcs, preserve_item_mods)
+		reusable_env = ensure_ws_fast_env(tier, target_ws, build, calcs)
 		if not reusable_env then use_item_accel = false end
 	end
 
@@ -344,12 +321,8 @@ function M.init_delta_env(calcs, build, override, entry, state_cache, boss_key, 
 	local use_node_cache = use_item_accel and tier.node_cache ~= nil
 		and not node_changes_small_inc(override.addNodes) and not node_changes_small_inc(override.removeNodes)
 
-	local spec_env = { cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion }
-	if reusable_env then
-		reset_reusable_env(reusable_env, override)
-		spec_env.env = reusable_env
-		spec_env.accelerate = accel_tbl
-	end
+	if reusable_env then reset_reusable_env(reusable_env, override) end
+	local spec_env = M.tier_spec_env(tier, reusable_env, accel_tbl)
 
 	local orig_init_env, orig_build_node_list = calcs.initEnv, calcs.buildModListForNodeList
 	local hook_init = tier.has_other_ws_envs
@@ -370,17 +343,17 @@ function M.init_delta_env(calcs, build, override, entry, state_cache, boss_key, 
 		tier.fast_envs_by_ws[target_ws] = env
 		if accel_tbl == ITEM_FAST_ACCELERATE then tier.ws_alloc_dirty[target_ws] = has_node_delta end
 	end
-	return env, c_player, c_enemy, c_minion
+	return env, tier.base_player_db, tier.base_enemy_db, tier.base_minion_db
 end
 
 function M.get_or_parse_item(cache, raw_text)
-	if cache and cache.parsed_items[raw_text] ~= nil then return cache.parsed_items[raw_text] end
+	if cache.parsed_items[raw_text] then return cache.parsed_items[raw_text] end
 	local item = new("Item"):Item(raw_text)
 	if not item or not item.base then return nil end
 	local is_radius_jewel = item.jewelRadiusIndex ~= nil
 		or (type(item.baseName) == "string"
 			and (item.baseName:find("Time%-Lost") ~= nil or item.baseName:find("Timeless Jewel") ~= nil))
-	if cache and not is_radius_jewel then
+	if not is_radius_jewel then
 		if cache.parsed_items_count >= 64 then
 			cache.parsed_items, cache.parsed_items_count = {}, 0
 		end

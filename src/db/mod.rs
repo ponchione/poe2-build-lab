@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::config::WorkspacePaths;
@@ -50,11 +50,9 @@ pub struct EntityRow {
     pub json: serde_json::Value,
 }
 
+/// Single line of PoB2 parse coverage recorded in `data/poe2.db`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CoverageRow {
-    pub kind: String,
-    pub id: String,
-    pub scope: String,
+pub struct CoverageLine {
     pub line: String,
     pub status: String,
 }
@@ -70,6 +68,16 @@ impl CoverageStatusCounts {
     pub fn total(&self) -> usize {
         self.full + self.partial + self.none
     }
+
+    /// Counts one coverage line by its recorded status, ignoring unknown statuses.
+    pub fn record(&mut self, status: &str) {
+        match status {
+            "full" => self.full += 1,
+            "partial" => self.partial += 1,
+            "none" => self.none += 1,
+            _ => {}
+        }
+    }
 }
 
 /// Handle over a `data/poe2.db` SQLite + FTS5 mechanics index.
@@ -78,14 +86,10 @@ pub struct IndexDb {
     readonly_cache_key: Option<DbCacheKey>,
 }
 
-pub(super) fn read_raw_entity_row(
-    r: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(String, String, String, String, String)> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-}
+pub(super) type RawEntityRow = (String, String, String, String, String);
 
 pub(super) fn decode_entity_row(
-    (kind, id, name, scope, json_str): (String, String, String, String, String),
+    (kind, id, name, scope, json_str): RawEntityRow,
 ) -> Result<EntityRow> {
     let json: serde_json::Value = serde_json::from_str(&json_str)
         .with_context(|| format!("invalid JSON payload for {kind}:{id}:{scope}"))?;
@@ -95,16 +99,6 @@ pub(super) fn decode_entity_row(
         name,
         scope,
         json,
-    })
-}
-
-pub(super) fn map_coverage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CoverageRow> {
-    Ok(CoverageRow {
-        kind: r.get(0)?,
-        id: r.get(1)?,
-        scope: r.get(2)?,
-        line: r.get(3)?,
-        status: r.get(4)?,
     })
 }
 
@@ -173,22 +167,12 @@ impl IndexDb {
         })
     }
 
-    /// Creates all secondary indexes after bulk inserts have completed.
-    pub fn create_secondary_indexes(&self) -> Result<()> {
+    /// Indexes and optimizes a freshly built database before closing and renaming it into place.
+    /// `run_backfill` fills materialized columns that the inserts left at their defaults.
+    pub fn finalize_for_rename(self, run_backfill: bool) -> Result<()> {
         self.conn
             .execute_batch(&format!("BEGIN;\n{SCHEMA_INDEXES_SQL}\nCOMMIT;"))
-            .context("failed to create poe2.db secondary indexes")
-    }
-
-    /// Finalizes a freshly built database before closing and renaming into place.
-    pub fn finalize_for_rename(self) -> Result<()> {
-        self.finalize_for_rename_with_backfill(true)
-    }
-
-    /// Finalizes a freshly built database, skipping redundant materialized-column backfill when
-    /// `run_backfill` is false (all columns already populated during ingest).
-    pub fn finalize_for_rename_with_backfill(self, run_backfill: bool) -> Result<()> {
-        self.create_secondary_indexes()?;
+            .context("failed to create poe2.db secondary indexes")?;
         if run_backfill {
             backfill_materialized_columns(&self.conn)?;
         }
@@ -215,97 +199,59 @@ impl IndexDb {
         &mut self.conn
     }
 
-    pub fn read_meta(&self) -> Result<BTreeMap<String, String>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT key, value FROM meta ORDER BY key")?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    /// Runs a cached query and returns every row as a tuple of its columns.
+    pub(crate) fn rows<T>(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<T>>
+    where
+        T: for<'r> TryFrom<&'r rusqlite::Row<'r>, Error = rusqlite::Error>,
+    {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, |row| T::try_from(row))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn read_meta(&self) -> Result<BTreeMap<String, String>> {
+        let rows = self.rows("SELECT key, value FROM meta ORDER BY key", [])?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub fn get_entity(&self, kind: &str, id: &str, scope: &str) -> Result<Option<EntityRow>> {
-        let mut stmt = self.conn.prepare_cached(
+        let rows = self.rows(
             "SELECT kind, id, name, scope, json FROM entities WHERE kind = ?1 AND id = ?2 AND scope = ?3",
+            [kind, id, scope],
         )?;
-        stmt.query_row(params![kind, id, scope], read_raw_entity_row)
-            .optional()?
-            .map(decode_entity_row)
-            .transpose()
+        rows.into_iter().next().map(decode_entity_row).transpose()
     }
 
     /// Returns all sorted neighbor node IDs for `node_id` from the undirected `passive_edges` table.
     pub fn passive_neighbors(&self, node_id: u32) -> Result<Vec<u32>> {
-        let mut stmt = self.conn.prepare_cached(
+        let rows = self.rows(
             "SELECT to_id AS neighbor FROM passive_edges WHERE from_id = ?1 \
              UNION ALL \
              SELECT from_id AS neighbor FROM passive_edges WHERE to_id = ?1 \
              ORDER BY neighbor",
+            [node_id],
         )?;
-        let rows = stmt.query_map(params![node_id], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(rows.into_iter().map(|(neighbor,)| neighbor).collect())
     }
 
     /// Returns coverage lines recorded for an entity `(kind, id, scope)`.
-    pub fn entity_coverage(&self, kind: &str, id: &str, scope: &str) -> Result<Vec<CoverageRow>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT kind, id, scope, line, status FROM coverage \
-             WHERE kind = ?1 AND id = ?2 AND scope = ?3 \
+    pub fn entity_coverage(&self, kind: &str, id: &str, scope: &str) -> Result<Vec<CoverageLine>> {
+        let rows = self.rows(
+            "SELECT line, status FROM coverage WHERE kind = ?1 AND id = ?2 AND scope = ?3 \
              ORDER BY rowid",
+            [kind, id, scope],
         )?;
-        let rows = stmt.query_map(params![kind, id, scope], map_coverage_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn count_fts_rows(&self) -> Result<usize> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT COUNT(*) FROM search_fts")?;
-        let count: i64 = stmt.query_row([], |r| r.get(0))?;
-        Ok(count as usize)
-    }
-
-    pub fn count_entities_by_kind(&self) -> Result<BTreeMap<String, usize>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT kind, COUNT(*) FROM entities GROUP BY kind ORDER BY kind")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-        let mut out = BTreeMap::new();
-        for row in rows {
-            let (kind, n) = row?;
-            out.insert(kind, n as usize);
-        }
-        Ok(out)
-    }
-
-    pub fn count_coverage_by_kind(&self) -> Result<BTreeMap<String, CoverageStatusCounts>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT kind, status, COUNT(*) FROM coverage GROUP BY kind, status ORDER BY kind",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)? as usize,
-            ))
-        })?;
-        let mut out: BTreeMap<String, CoverageStatusCounts> = BTreeMap::new();
-        for row in rows {
-            let (kind, status, n) = row?;
-            let entry = out.entry(kind).or_default();
-            match status.as_str() {
-                "full" => entry.full += n,
-                "partial" => entry.partial += n,
-                "none" => entry.none += n,
-                _ => {}
-            }
-        }
-        Ok(out)
+        Ok(rows
+            .into_iter()
+            .map(|(line, status)| CoverageLine { line, status })
+            .collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
     use tempfile::tempdir;
 
     #[test]
@@ -352,7 +298,7 @@ mod tests {
             "INSERT INTO passive_edges (from_id, to_id) VALUES (100, 200), (50, 100);",
         )
         .expect("edges");
-        db.finalize_for_rename().expect("finalize");
+        db.finalize_for_rename(true).expect("finalize");
 
         let ro = IndexDb::open_readonly(&db_path).expect("open readonly");
         assert_eq!(ro.passive_neighbors(100).expect("neighbors"), vec![50, 200]);
@@ -375,7 +321,7 @@ mod tests {
         let missing_path = dir.path().join("missing_version.db");
         IndexDb::create_fresh_for_ingest(&missing_path)
             .expect("create db")
-            .finalize_for_rename()
+            .finalize_for_rename(true)
             .expect("finalize");
         let err = open_err(&missing_path);
         assert!(err.contains("schema_version"), "{err}");
@@ -385,7 +331,7 @@ mod tests {
             let db_wrong = IndexDb::create_fresh_for_ingest(&wrong_path).expect("create db");
             let sql = format!("INSERT INTO meta (key, value) VALUES ('schema_version', '{bad}')");
             db_wrong.connection().execute(&sql, []).expect("wrong");
-            db_wrong.finalize_for_rename().expect("finalize");
+            db_wrong.finalize_for_rename(true).expect("finalize");
             let err = open_err(&wrong_path);
             assert!(err.contains(bad) && err.contains(SCHEMA_VERSION), "{err}");
         }
@@ -415,7 +361,7 @@ mod tests {
              INSERT INTO coverage (kind, id, scope, line, status) VALUES ('passive', '10', '', 'x', 'full');",
             ))
             .expect("seed");
-        db.finalize_for_rename().expect("finalize");
+        db.finalize_for_rename(true).expect("finalize");
         let ro = IndexDb::open_readonly(&p).expect("open");
         let q = |id: &str| -> (i64, i64, i64, String) {
             ro.connection()

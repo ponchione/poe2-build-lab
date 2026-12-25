@@ -1,16 +1,16 @@
-use std::collections::BTreeMap;
-
 use anyhow::Result;
 use rusqlite::{Connection, Statement, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
-use crate::db::CoverageStatusCounts;
+use crate::db::query::json_bool;
+use crate::db::{CoverageLine, CoverageStatusCounts};
 
-use super::lua_dump::{compute_table_mat_cols_from_json, json_bool, json_str, json_str_iter};
+use super::lua_dump::{compute_table_mat_cols_from_json, json_str, json_strs};
 use super::types::IngestTally;
 use super::world_areas::classify_world_area;
 
+#[derive(Default)]
 pub(super) struct EntityMatCols<'a> {
     pub(super) rank_tier: i64,
     pub(super) flags: i64,
@@ -19,48 +19,20 @@ pub(super) struct EntityMatCols<'a> {
     pub(super) ascendancy_id: &'a str,
 }
 
-impl Default for EntityMatCols<'_> {
-    fn default() -> Self {
-        Self {
-            rank_tier: 1,
-            flags: 0,
-            pob_id: "",
-            full_name: "",
-            ascendancy_id: "",
-        }
-    }
-}
-
 pub(super) struct TableInserter<'a, 'b> {
     ent_stmt: Statement<'a>,
     cov_stmt: Statement<'a>,
     fts_stmt: Statement<'a>,
-    tally: &'b mut IngestTally,
+    pub(super) tally: &'b mut IngestTally,
 }
 
-fn push_stat_set_lines<'a>(obj: &'a JsonMap<String, JsonValue>, out: &mut Vec<&'a str>) {
-    if let Some(arr) = obj.get("stat_sets").and_then(JsonValue::as_array) {
-        for ss in arr {
-            if let Some(ss_obj) = ss.as_object() {
-                out.extend(json_str_iter(ss_obj, "described_lines"));
-            }
-        }
-    }
-}
-
-fn iter_json_coverage(obj: &JsonMap<String, JsonValue>) -> impl Iterator<Item = (&str, &str)> {
-    obj.get("coverage_lines")
+fn stat_set_lines(obj: &JsonMap<String, JsonValue>) -> impl Iterator<Item = &str> {
+    obj.get("stat_sets")
         .and_then(JsonValue::as_array)
         .into_iter()
-        .flat_map(|arr| {
-            arr.iter().filter_map(|v| {
-                let m = v.as_object()?;
-                Some((
-                    json_str(m, "line").unwrap_or(""),
-                    json_str(m, "status").unwrap_or(""),
-                ))
-            })
-        })
+        .flatten()
+        .filter_map(JsonValue::as_object)
+        .flat_map(|stat_set| json_strs(stat_set, &["described_lines"]))
 }
 
 impl<'a, 'b> TableInserter<'a, 'b> {
@@ -81,46 +53,44 @@ impl<'a, 'b> TableInserter<'a, 'b> {
         })
     }
 
-    pub(super) fn record_coverage<'c>(
+    pub(super) fn record_coverage(
         &mut self,
         kind: &str,
         id: &str,
         scope: &str,
-        lines: impl Iterator<Item = (&'c str, &'c str)>,
+        lines: &[CoverageLine],
     ) -> Result<CoverageStatusCounts> {
         let mut counts = CoverageStatusCounts::default();
-        for (line, status) in lines {
+        for CoverageLine { line, status } in lines {
             self.cov_stmt
                 .execute(params![kind, id, scope, line, status])?;
-            self.tally.record_coverage(kind, status);
-            match status {
-                "full" => counts.full += 1,
-                "partial" => counts.partial += 1,
-                "none" => counts.none += 1,
-                _ => {}
-            }
+            counts.record(status);
+        }
+        if !lines.is_empty() {
+            *self
+                .tally
+                .coverage_by_kind
+                .entry(kind.to_string())
+                .or_default() += &counts;
         }
         Ok(counts)
     }
 
     pub(super) fn record_entity_and_fts(
         &mut self,
-        key: (&str, &str, &str),
-        names: (&str, &str),
+        (kind, id, scope): (&str, &str, &str),
+        (name, fts_name): (&str, &str),
         mat: EntityMatCols<'_>,
-        payload: &str,
+        payload: &impl Serialize,
         cov: &CoverageStatusCounts,
-        fts_text: (&str, &str),
+        (tags, body): (&str, &str),
     ) -> Result<()> {
-        let (kind, id, scope) = key;
-        let (name, fts_name) = names;
-        let (tags, body) = fts_text;
         self.ent_stmt.execute(params![
             kind,
             id,
             name,
             scope,
-            payload,
+            serde_json::to_string(payload)?,
             mat.rank_tier,
             mat.flags,
             mat.pob_id,
@@ -130,32 +100,37 @@ impl<'a, 'b> TableInserter<'a, 'b> {
             cov.partial as i64,
             cov.none as i64,
         ])?;
-        self.tally.record_entity(kind);
         self.fts_stmt
             .execute(params![kind, id, scope, fts_name, tags, body])?;
-        self.tally.record_fts();
+        *self
+            .tally
+            .entities_by_kind
+            .entry(kind.to_string())
+            .or_default() += 1;
         Ok(())
     }
 
-    pub(super) fn record_passive_edges(&mut self, count: usize) {
-        self.tally.passive_edges += count;
-    }
-
-    fn record_map<T: Serialize>(
+    fn record_map(
         &mut self,
         key: (&str, &str, &str),
         names: (&str, &str),
-        mat: EntityMatCols<'_>,
-        item: &T,
-        cov_source: Option<&JsonMap<String, JsonValue>>,
-        fts_text: (&str, &str),
+        item: &JsonMap<String, JsonValue>,
+        tags: &[&str],
+        body: &[&str],
     ) -> Result<()> {
-        let payload = serde_json::to_string(item)?;
-        let cov = match cov_source {
-            Some(src) => self.record_coverage(key.0, key.1, key.2, iter_json_coverage(src))?,
-            None => CoverageStatusCounts::default(),
+        let lines: Vec<CoverageLine> = match item.get("coverage_lines") {
+            Some(lines) => Vec::deserialize(lines)?,
+            None => Vec::new(),
         };
-        self.record_entity_and_fts(key, names, mat, &payload, &cov, fts_text)
+        let cov = self.record_coverage(key.0, key.1, key.2, &lines)?;
+        self.record_entity_and_fts(
+            key,
+            names,
+            compute_table_mat_cols_from_json(key.0, item),
+            item,
+            &cov,
+            (&tags.join(" "), &body.join("\n")),
+        )
     }
 
     pub(super) fn insert_gems(&mut self, gems: &[JsonMap<String, JsonValue>]) -> Result<()> {
@@ -165,46 +140,32 @@ impl<'a, 'b> TableInserter<'a, 'b> {
             } else {
                 "gem"
             };
-            let id = json_str(g, "id").unwrap_or("");
-            let name = json_str(g, "name").unwrap_or("");
-            let mut tags: Vec<&str> = Vec::new();
-            for k in ["tags", "skill_types", "minion_skill_types"] {
-                tags.extend(json_str_iter(g, k));
-            }
-            tags.extend(json_str(g, "gem_type"));
-            tags.extend(json_str(g, "gem_family"));
+            let name = json_str(g, "name");
+            let mut tags = json_strs(
+                g,
+                &[
+                    "tags",
+                    "skill_types",
+                    "minion_skill_types",
+                    "gem_type",
+                    "gem_family",
+                ],
+            );
             if json_bool(g, "is_lineage") {
                 tags.push("lineage");
             }
-            if let Some(ts) = json_str(g, "tag_string").filter(|s| !s.is_empty()) {
-                tags.push(ts);
-            }
-            let mut body: Vec<&str> = Vec::new();
-            body.extend(json_str(g, "description"));
-            body.extend(json_str_iter(g, "additional_descriptions"));
-            push_stat_set_lines(g, &mut body);
-            let (tags_str, body_str) = (tags.join(" "), body.join("\n"));
-            let mat = compute_table_mat_cols_from_json(kind, Some(g));
-            self.record_map(
-                (kind, id, ""),
-                (name, name),
-                mat,
-                g,
-                Some(g),
-                (&tags_str, &body_str),
-            )?;
+            tags.extend(Some(json_str(g, "tag_string")).filter(|s| !s.is_empty()));
+            let mut body = json_strs(g, &["description", "additional_descriptions"]);
+            body.extend(stat_set_lines(g));
+            self.record_map((kind, json_str(g, "id"), ""), (name, name), g, &tags, &body)?;
         }
         Ok(())
     }
 
     pub(super) fn insert_skills(&mut self, skills: &[JsonMap<String, JsonValue>]) -> Result<()> {
         for s in skills {
-            let id = json_str(s, "id").unwrap_or("");
-            let name = json_str(s, "name").unwrap_or("");
-            let mut tags: Vec<&str> = Vec::new();
-            for k in ["skill_types", "minion_skill_types", "gem_family"] {
-                tags.extend(json_str_iter(s, k));
-            }
+            let name = json_str(s, "name");
+            let mut tags = json_strs(s, &["skill_types", "minion_skill_types", "gem_family"]);
             for (flag, label) in [
                 ("from_item", "from_item"),
                 ("from_tree", "from_tree"),
@@ -214,18 +175,14 @@ impl<'a, 'b> TableInserter<'a, 'b> {
                     tags.push(label);
                 }
             }
-            let mut body: Vec<&str> = Vec::new();
-            body.extend(json_str(s, "description"));
-            push_stat_set_lines(s, &mut body);
-            let (tags_str, body_str) = (tags.join(" "), body.join("\n"));
-            let mat = compute_table_mat_cols_from_json("skill", Some(s));
+            let mut body = json_strs(s, &["description"]);
+            body.extend(stat_set_lines(s));
             self.record_map(
-                ("skill", id, ""),
+                ("skill", json_str(s, "id"), ""),
                 (name, name),
-                mat,
                 s,
-                Some(s),
-                (&tags_str, &body_str),
+                &tags,
+                &body,
             )?;
         }
         Ok(())
@@ -233,33 +190,22 @@ impl<'a, 'b> TableInserter<'a, 'b> {
 
     pub(super) fn insert_uniques(&mut self, uniques: &[JsonMap<String, JsonValue>]) -> Result<()> {
         for u in uniques {
-            let id = json_str(u, "id").unwrap_or("");
-            let name = json_str(u, "name").unwrap_or("");
-            let full_name = json_str(u, "full_name").unwrap_or("");
-            let mut tags: Vec<&str> = vec![json_str(u, "category").unwrap_or("")];
-            for k in ["item_type", "base_name", "league"] {
-                tags.extend(json_str(u, k));
-            }
-            let mut body: Vec<&str> = Vec::new();
-            body.extend(json_str(u, "base_name"));
-            for k in [
-                "buff_lines",
-                "enchant_lines",
-                "rune_lines",
-                "implicit_lines",
-                "explicit_lines",
-            ] {
-                body.extend(json_str_iter(u, k));
-            }
-            let (tags_str, body_str) = (tags.join(" "), body.join("\n"));
-            let mat = compute_table_mat_cols_from_json("unique", Some(u));
             self.record_map(
-                ("unique", id, ""),
-                (name, full_name),
-                mat,
+                ("unique", json_str(u, "id"), ""),
+                (json_str(u, "name"), json_str(u, "full_name")),
                 u,
-                Some(u),
-                (&tags_str, &body_str),
+                &json_strs(u, &["category", "item_type", "base_name", "league"]),
+                &json_strs(
+                    u,
+                    &[
+                        "base_name",
+                        "buff_lines",
+                        "enchant_lines",
+                        "rune_lines",
+                        "implicit_lines",
+                        "explicit_lines",
+                    ],
+                ),
             )?;
         }
         Ok(())
@@ -267,54 +213,36 @@ impl<'a, 'b> TableInserter<'a, 'b> {
 
     pub(super) fn insert_bases(&mut self, bases: &[JsonMap<String, JsonValue>]) -> Result<()> {
         for b in bases {
-            let id = json_str(b, "id").unwrap_or("");
-            let name = json_str(b, "name").unwrap_or("");
-            let mut tags: Vec<&str> = vec![json_str(b, "type").unwrap_or("")];
-            tags.extend(json_str(b, "sub_type"));
-            tags.extend(json_str_iter(b, "tags"));
-            let tags_str = tags.join(" ");
-            let body_str: Vec<&str> = json_str_iter(b, "implicit_lines").collect();
-            let body_str = body_str.join("\n");
-            let mat = compute_table_mat_cols_from_json("base", Some(b));
+            let name = json_str(b, "name");
             self.record_map(
-                ("base", id, ""),
+                ("base", json_str(b, "id"), ""),
                 (name, name),
-                mat,
                 b,
-                Some(b),
-                (&tags_str, &body_str),
+                &json_strs(b, &["type", "sub_type", "tags"]),
+                &json_strs(b, &["implicit_lines"]),
             )?;
         }
         Ok(())
     }
 
-    pub(super) fn insert_mods(
-        &mut self,
-        mods: &[JsonMap<String, JsonValue>],
-    ) -> Result<BTreeMap<String, usize>> {
-        let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
+    pub(super) fn insert_mods(&mut self, mods: &[JsonMap<String, JsonValue>]) -> Result<()> {
         for m in mods {
-            let id = json_str(m, "id").unwrap_or("");
-            let name = json_str(m, "name").unwrap_or("");
-            let category = json_str(m, "category").unwrap_or("");
-            *by_category.entry(category.to_string()).or_insert(0) += 1;
-            let mut tags: Vec<&str> = vec![category];
-            tags.extend(json_str(m, "mod_type"));
-            tags.extend(json_str(m, "group"));
-            tags.extend(json_str_iter(m, "mod_tags"));
-            tags.extend(json_str_iter(m, "tags"));
-            let tags_str = tags.join(" ");
-            let body_str = json_str_iter(m, "lines").collect::<Vec<_>>().join("\n");
+            let name = json_str(m, "name");
+            let category = json_str(m, "category");
+            *self
+                .tally
+                .mods_by_category
+                .entry(category.to_string())
+                .or_default() += 1;
             self.record_map(
-                ("mod", id, category),
+                ("mod", json_str(m, "id"), category),
                 (name, name),
-                EntityMatCols::default(),
                 m,
-                Some(m),
-                (&tags_str, &body_str),
+                &json_strs(m, &["category", "mod_type", "group", "mod_tags", "tags"]),
+                &json_strs(m, &["lines"]),
             )?;
         }
-        Ok(by_category)
+        Ok(())
     }
 
     pub(super) fn insert_quest_rewards(
@@ -322,28 +250,19 @@ impl<'a, 'b> TableInserter<'a, 'b> {
         rewards: &[JsonMap<String, JsonValue>],
     ) -> Result<()> {
         for q in rewards {
-            let id = json_str(q, "id").unwrap_or("");
-            let desc = json_str(q, "description").unwrap_or("");
-            let area = json_str(q, "area").unwrap_or("");
-            let info = json_str(q, "info").unwrap_or("");
+            let desc = json_str(q, "description");
+            let area = json_str(q, "area");
             let scope = q
                 .get("act")
                 .and_then(JsonValue::as_u64)
-                .map(|a| format!("Act {a}"))
-                .unwrap_or_else(|| desc.to_string());
-            let name = format!("{desc}: {area} ({info})");
-            let tags_str = format!("{desc} {area} quest");
-            let mut body: Vec<&str> = Vec::new();
-            body.extend(json_str(q, "stat"));
-            body.extend(json_str_iter(q, "options"));
-            let body_str = body.join("\n");
+                .map_or_else(|| desc.to_string(), |act| format!("Act {act}"));
+            let name = format!("{desc}: {area} ({})", json_str(q, "info"));
             self.record_map(
-                ("quest_reward", id, &scope),
+                ("quest_reward", json_str(q, "id"), &scope),
                 (&name, &name),
-                EntityMatCols::default(),
                 q,
-                Some(q),
-                (&tags_str, &body_str),
+                &[desc, area, "quest"],
+                &json_strs(q, &["stat", "options"]),
             )?;
         }
         Ok(())
@@ -354,29 +273,20 @@ impl<'a, 'b> TableInserter<'a, 'b> {
         options: &[JsonMap<String, JsonValue>],
     ) -> Result<()> {
         for opt in options {
-            let var = json_str(opt, "var").unwrap_or("");
-            let section = json_str(opt, "section").unwrap_or("");
-            let occ = opt
-                .get("occurrence")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0);
-            let scope = if occ <= 1 {
-                section.to_string()
-            } else {
-                format!("{section}#{occ}")
+            let var = json_str(opt, "var");
+            let section = json_str(opt, "section");
+            let scope = match opt.get("occurrence").and_then(JsonValue::as_u64) {
+                Some(occurrence) if occurrence > 1 => format!("{section}#{occurrence}"),
+                _ => section.to_string(),
             };
-            let display_name = json_str(opt, "clean_label")
-                .filter(|s| !s.is_empty())
-                .unwrap_or(var);
-            let tags_str = format!("{var} {section} {}", json_str(opt, "type").unwrap_or(""));
-            let body_str = json_str(opt, "tooltip").unwrap_or("");
+            let label = json_str(opt, "clean_label");
+            let name = if label.is_empty() { var } else { label };
             self.record_map(
                 ("config_option", var, &scope),
-                (display_name, display_name),
-                EntityMatCols::default(),
+                (name, name),
                 opt,
-                None,
-                (&tags_str, body_str),
+                &[var, section, json_str(opt, "type")],
+                &[json_str(opt, "tooltip")],
             )?;
         }
         Ok(())
@@ -387,18 +297,15 @@ impl<'a, 'b> TableInserter<'a, 'b> {
         slots: &[JsonMap<String, JsonValue>],
     ) -> Result<()> {
         for s in slots {
-            let slot_name = json_str(s, "slot_name").unwrap_or("");
-            let id = json_str(s, "id").unwrap_or("");
+            let slot_name = json_str(s, "slot_name");
+            let id = json_str(s, "id");
             let slot_x = s.get("slot_x").and_then(JsonValue::as_u64).unwrap_or(0);
-            let tags_str = format!("slot {id}");
-            let body_str = format!("inventory_id={id} slot_x={slot_x}");
             self.record_map(
                 ("inventory_slot", slot_name, ""),
                 (slot_name, slot_name),
-                EntityMatCols::default(),
                 s,
-                None,
-                (&tags_str, &body_str),
+                &["slot", id],
+                &[&format!("inventory_id={id} slot_x={slot_x}")],
             )?;
         }
         Ok(())
@@ -409,38 +316,28 @@ impl<'a, 'b> TableInserter<'a, 'b> {
         areas: &mut [JsonMap<String, JsonValue>],
     ) -> Result<()> {
         for a in areas {
-            let id = json_str(a, "id").unwrap_or("").to_string();
             let is_map = json_bool(a, "is_map");
-            let raw_hideout = json_bool(a, "is_hideout");
-            let (is_hideout, is_town, category) = classify_world_area(&id, is_map, raw_hideout);
+            let (is_hideout, is_town, category) =
+                classify_world_area(json_str(a, "id"), is_map, json_bool(a, "is_hideout"));
             a.insert("is_hideout".to_string(), json!(is_hideout));
             a.insert("is_town".to_string(), json!(is_town));
             a.insert("category".to_string(), json!(category));
-            let name = json_str(a, "name").unwrap_or("");
+            let name = json_str(a, "name");
             let act = a.get("act").and_then(JsonValue::as_u64).unwrap_or(0);
-            let mut tags: Vec<&str> = vec![category];
-            if is_town {
-                tags.push("town");
+            let act_tag = format!("act{act}");
+            let mut tags: Vec<&str> = vec![&act_tag, category];
+            for (flag, tag) in [(is_town, "town"), (is_hideout, "hideout"), (is_map, "map")] {
+                if flag {
+                    tags.push(tag);
+                }
             }
-            if is_hideout {
-                tags.push("hideout");
-            }
-            if is_map {
-                tags.push("map");
-            }
-            tags.extend(json_str_iter(a, "tags"));
-            let tags_str = format!("act{act} {}", tags.join(" "));
-            let mut body_parts: Vec<&str> = Vec::new();
-            body_parts.extend(json_str(a, "description"));
-            body_parts.extend(json_str_iter(a, "boss_varieties"));
-            let body_str = body_parts.join("\n");
+            tags.extend(json_strs(a, &["tags"]));
             self.record_map(
-                ("world_area", &id, ""),
+                ("world_area", json_str(a, "id"), ""),
                 (name, name),
-                EntityMatCols::default(),
                 a,
-                None,
-                (&tags_str, &body_str),
+                &tags,
+                &json_strs(a, &["description", "boss_varieties"]),
             )?;
         }
         Ok(())

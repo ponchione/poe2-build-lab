@@ -96,20 +96,20 @@ pub(super) fn classify_candidate_role(
 
     let has_tag = |needle: &str| tags_lower.iter().any(|t| t == needle);
     if has_tag("payoff") {
-        payoff.add_tag(4.0, "tag:payoff");
+        payoff.add(4.0, "tag:payoff");
     }
     if has_tag("detonator") {
-        payoff.add_tag(3.5, "tag:detonator");
+        payoff.add(3.5, "tag:detonator");
     }
     if has_tag("herald") {
-        payoff.add_tag(2.0, "tag:herald");
+        payoff.add(2.0, "tag:herald");
     }
     if has_tag("remnant")
         && match_terms
             .iter()
             .any(|t| t.contains("remnant") || t.contains("infusion"))
     {
-        enabler.add_tag(1.5, "tag:remnant");
+        enabler.add(1.5, "tag:remnant");
     }
 
     let mut non_defensive_lines = 0usize;
@@ -136,62 +136,34 @@ pub(super) fn classify_candidate_role(
     }
 
     if enabler.score == 0.0 && payoff.score == 0.0 {
-        match kind {
-            "gem" => {
-                enabler.score = 2.0;
-                enabler
-                    .reasons
-                    .push("active skill matching mechanic".to_string());
-            }
-            "support" | "unique" => {
-                payoff.score = 2.0;
-                payoff
-                    .reasons
-                    .push("modifier/item scaling mechanic".to_string());
-            }
-            "passive" => {
-                let is_major = matches!(
+        let (acc, points, reason) = match kind {
+            "gem" => (&mut enabler, 2.0, "active skill matching mechanic"),
+            "support" | "unique" => (&mut payoff, 2.0, "modifier/item scaling mechanic"),
+            "passive"
+                if matches!(
                     category,
                     "keystone" | "ascendancy_notable" | "ascendancy_option"
-                );
-                payoff.score = if is_major { 2.2 } else { 1.6 };
-                payoff.reasons.push(
-                    if is_major {
-                        "keystone/ascendancy scaling mechanic"
-                    } else {
-                        "notable/passive scaling mechanic"
-                    }
-                    .to_string(),
-                );
+                ) =>
+            {
+                (&mut payoff, 2.2, "keystone/ascendancy scaling mechanic")
             }
+            "passive" => (&mut payoff, 1.6, "notable/passive scaling mechanic"),
             _ => return None,
-        }
+        };
+        acc.add(points, reason);
     }
 
-    let role = if enabler.score > 0.0 && payoff.score > 0.0 {
-        let hi = enabler.score.max(payoff.score);
-        let lo = enabler.score.min(payoff.score);
-        if lo >= hi * 0.45 {
-            SynergyRole::Both
-        } else if enabler.score >= payoff.score {
-            SynergyRole::Enabler
-        } else {
-            SynergyRole::Payoff
-        }
-    } else if enabler.score > 0.0 {
+    let hi = enabler.score.max(payoff.score);
+    let lo = enabler.score.min(payoff.score);
+    let role = if lo > 0.0 && lo >= hi * 0.45 {
+        SynergyRole::Both
+    } else if enabler.score >= payoff.score {
         SynergyRole::Enabler
     } else {
         SynergyRole::Payoff
     };
 
     const MAX_ENTITY_ROLE_SCORE: f64 = 8.0;
-    let mut reasons = Vec::with_capacity(payoff.reasons.len() + enabler.reasons.len());
-    for r in payoff.reasons.into_iter().chain(enabler.reasons) {
-        if !reasons.iter().any(|existing| existing == &r) {
-            reasons.push(r);
-        }
-    }
-
     Some(RoleClassification {
         role,
         enabler_score: enabler.score.min(MAX_ENTITY_ROLE_SCORE),
@@ -202,6 +174,6 @@ pub(super) fn classify_candidate_role(
             .take(4)
             .map(|i| all_lines[i].clone())
             .collect(),
-        role_reasons: reasons,
+        role_reasons: [payoff.reasons, enabler.reasons].concat(),
     })
 }

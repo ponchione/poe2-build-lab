@@ -82,15 +82,15 @@ fn m2_ingest_reproducible_and_exact_spec_2_3_counts() {
 
     assert!(first.report.counts.passives.total_real >= 5_000);
     assert!(first.report.counts.passive_edges >= 5_000);
-    assert!(!db1.count_entities_by_kind().expect("kinds").is_empty());
-    assert!(!db1.count_coverage_by_kind().expect("cov").is_empty());
-    assert!(db1.count_fts_rows().expect("fts") > 0);
 
     let conn = db1.connection();
     let sql_count = |sql: &str| -> usize {
         conn.query_row(sql, [], |r| r.get::<_, i64>(0)).expect(sql) as usize
     };
 
+    assert!(sql_count("SELECT COUNT(*) FROM entities") > 0);
+    assert!(sql_count("SELECT COUNT(*) FROM coverage") > 0);
+    assert!(sql_count("SELECT COUNT(*) FROM search_fts") > 0);
     assert!(
         sql_count("SELECT COUNT(*) FROM entities WHERE kind = 'passive' AND scope = ''") >= 5_000,
         "expected >= 5,000 real passives"

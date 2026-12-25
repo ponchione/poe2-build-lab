@@ -11,71 +11,47 @@ pub struct SkillStatSetInfo {
     pub label: String,
 }
 
+fn trimmed_str<'a>(json: &'a JsonValue, key: &str) -> Option<&'a str> {
+    let text = json.get(key)?.as_str()?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
 /// Extracts `(primary_granted_effect_id, selectable_stat_sets)` from an indexed `gem` or `skill`
 /// entity JSON payload in PoB2's 1-based `grantedEffect.statSets` dropdown order.
 pub fn extract_primary_stat_sets(
     entity_id: &str,
     entity_json: &JsonValue,
 ) -> (Option<String>, Vec<SkillStatSetInfo>) {
-    let primary_ge_id = entity_json
-        .get("granted_effect_id")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    let entries = |key: &str| {
+        let list = entity_json.get(key).and_then(JsonValue::as_array);
+        list.into_iter().flatten()
+    };
+    let primary_ge_id = trimmed_str(entity_json, "granted_effect_id")
         .or_else(|| {
-            entity_json
-                .get("granted_effects")
-                .and_then(JsonValue::as_array)
-                .and_then(|arr| {
-                    arr.iter().find_map(|ge| {
-                        let is_sup = ge
-                            .get("is_support")
-                            .and_then(JsonValue::as_bool)
-                            .unwrap_or(false);
-                        if is_sup {
-                            None
-                        } else {
-                            ge.get("id")
-                                .and_then(JsonValue::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ToOwned::to_owned)
-                        }
-                    })
-                })
+            entries("granted_effects")
+                .filter(|ge| ge.get("is_support").and_then(JsonValue::as_bool) != Some(true))
+                .find_map(|ge| trimmed_str(ge, "id"))
         })
         .or_else(|| {
             let trimmed = entity_id.trim();
-            (!trimmed.is_empty() && !trimmed.starts_with("Metadata/")).then(|| trimmed.to_string())
+            (!trimmed.is_empty() && !trimmed.starts_with("Metadata/")).then_some(trimmed)
         });
 
-    let mut sets = Vec::new();
-    if let Some(arr) = entity_json.get("stat_sets").and_then(JsonValue::as_array) {
-        for ss in arr {
-            if let Some(ref target_ge) = primary_ge_id
-                && let Some(ss_ge) = ss
-                    .get("granted_effect_id")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                && ss_ge != target_ge
-            {
-                continue;
-            }
-            let idx = (sets.len() + 1) as u32;
-            let label = ss
-                .get("label")
-                .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("Stat Set {idx}"));
-            sets.push(SkillStatSetInfo { index: idx, label });
-        }
-    }
+    let sets = entries("stat_sets")
+        .filter(|ss| {
+            primary_ge_id.is_none_or(|primary| {
+                trimmed_str(ss, "granted_effect_id").is_none_or(|ge| ge == primary)
+            })
+        })
+        .zip(1..)
+        .map(|(ss, index)| SkillStatSetInfo {
+            index,
+            label: trimmed_str(ss, "label")
+                .map_or_else(|| format!("Stat Set {index}"), ToOwned::to_owned),
+        })
+        .collect();
 
-    (primary_ge_id, sets)
+    (primary_ge_id.map(ToOwned::to_owned), sets)
 }
 
 /// Exact Rust port of PoB2's `calcLib.doesTypeExpressionMatch` (`Modules/CalcTools.lua:81-105`).

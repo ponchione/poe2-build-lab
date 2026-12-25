@@ -1,7 +1,11 @@
+local script_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local pob2_common = dofile(script_dir .. "pob2_common.lua")
+local json_array, sorted_keys = pob2_common.json_array, pob2_common.sorted_keys
+
 local M = {}
 
-local function to_sorted_string_array(tbl, array_mt)
-	local out = setmetatable({}, array_mt)
+local function to_sorted_string_array(tbl)
+	local out = json_array()
 	if type(tbl) ~= "table" then
 		return out
 	end
@@ -17,11 +21,10 @@ local function to_sorted_string_array(tbl, array_mt)
 	return out
 end
 
-function M.dump_inventory_slots(slot_map, sorted_keys, array_mt)
-	local out = setmetatable({}, array_mt)
-	local map = slot_map or {}
-	for _, slot_name in ipairs(sorted_keys(map)) do
-		local entry = map[slot_name]
+function M.dump_inventory_slots(slot_map)
+	local out = json_array()
+	for _, slot_name in ipairs(sorted_keys(slot_map)) do
+		local entry = slot_map[slot_name]
 		out[#out + 1] = {
 			slot_name = tostring(slot_name),
 			id = tostring(entry.id or ""),
@@ -31,11 +34,10 @@ function M.dump_inventory_slots(slot_map, sorted_keys, array_mt)
 	return out
 end
 
-function M.dump_world_areas(world_areas, sorted_keys, array_mt)
-	local out = setmetatable({}, array_mt)
-	local areas = world_areas or {}
-	for _, area_id in ipairs(sorted_keys(areas)) do
-		local area = areas[area_id]
+function M.dump_world_areas(world_areas)
+	local out = json_array()
+	for _, area_id in ipairs(sorted_keys(world_areas)) do
+		local area = world_areas[area_id]
 		if type(area) == "table" then
 			local base_name = type(area.baseName) == "string" and area.baseName or ""
 			local full_name = type(area.name) == "string" and area.name or ""
@@ -52,8 +54,8 @@ function M.dump_world_areas(world_areas, sorted_keys, array_mt)
 				is_map = area.isMap == true,
 				is_hideout = area.isHideout == true,
 				description = type(area.description) == "string" and area.description ~= "" and area.description or nil,
-				tags = to_sorted_string_array(area.tags, array_mt),
-				boss_varieties = to_sorted_string_array(area.bossVarieties, array_mt),
+				tags = to_sorted_string_array(area.tags),
+				boss_varieties = to_sorted_string_array(area.bossVarieties),
 			}
 		end
 	end

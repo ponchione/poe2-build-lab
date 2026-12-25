@@ -3,17 +3,18 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::db::VALID_ENTITY_KINDS;
+use crate::db::{CoverageLine, VALID_ENTITY_KINDS};
 
+use super::lua_dump::json_strs;
 use super::overlay_enrich::{derive_overlay_body, enrich_overlay_payload};
 use super::skilltree_schema::compute_entity_mat_cols_from_json;
 use super::tables::TableInserter;
 use super::types::OverlaySummary;
-use super::util::sha256_hex;
+use super::util::{push_unique, sha256_hex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlayFile {
@@ -38,13 +39,7 @@ pub struct OverlayEntity {
     pub body: Option<String>,
     pub payload: toml::Value,
     #[serde(default)]
-    pub coverage: Vec<OverlayCoverageLine>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OverlayCoverageLine {
-    pub line: String,
-    pub status: String,
+    pub coverage: Vec<CoverageLine>,
 }
 
 impl OverlayFile {
@@ -83,14 +78,11 @@ impl OverlayFile {
             if ent.id.trim().is_empty() {
                 bail!("overlay entity #{idx} has empty id");
             }
+            let label = format!("overlay entity #{idx} ({}:{})", ent.kind, ent.id);
             if ent.name.trim().is_empty() {
-                bail!(
-                    "overlay entity #{idx} ({}:{}) has empty name",
-                    ent.kind,
-                    ent.id
-                );
+                bail!("{label} has empty name");
             }
-            if !seen_keys.insert((ent.kind.as_str(), ent.id.as_str(), ent.scope.as_str())) {
+            if !seen_keys.insert((&ent.kind, &ent.id, &ent.scope)) {
                 bail!(
                     "overlay entity #{idx} has duplicate key ({}:{}:scope={:?})",
                     ent.kind,
@@ -99,7 +91,7 @@ impl OverlayFile {
                 );
             }
             if is_single_scope_overlay_kind(&ent.kind)
-                && !seen_single_scope_keys.insert((ent.kind.as_str(), ent.id.as_str()))
+                && !seen_single_scope_keys.insert((&ent.kind, &ent.id))
             {
                 bail!(
                     "overlay entity #{idx} duplicates single-scope entity ({}:{})",
@@ -109,35 +101,22 @@ impl OverlayFile {
             }
             if !is_valid_http_url(&ent.source_url) {
                 bail!(
-                    "overlay entity #{idx} ({}:{}) must specify an http(s) source_url, got '{}'",
-                    ent.kind,
-                    ent.id,
+                    "{label} must specify an http(s) source_url, got '{}'",
                     ent.source_url
                 );
             }
             if !is_iso_date(&ent.verified_on) {
                 bail!(
-                    "overlay entity #{idx} ({}:{}) must specify a valid calendar date verified_on as YYYY-MM-DD, got '{}'",
-                    ent.kind,
-                    ent.id,
+                    "{label} must specify a valid calendar date verified_on as YYYY-MM-DD, got '{}'",
                     ent.verified_on
                 );
             }
             if !ent.payload.is_table() {
-                bail!(
-                    "overlay entity #{idx} ({}:{}) payload must be a TOML table",
-                    ent.kind,
-                    ent.id
-                );
+                bail!("{label} payload must be a TOML table");
             }
             for cov in &ent.coverage {
                 if !matches!(cov.status.as_str(), "full" | "partial" | "none") {
-                    bail!(
-                        "overlay entity #{idx} ({}:{}) has invalid coverage status '{}'",
-                        ent.kind,
-                        ent.id,
-                        cov.status
-                    );
+                    bail!("{label} has invalid coverage status '{}'", cov.status);
                 }
             }
         }
@@ -153,11 +132,10 @@ fn is_single_scope_overlay_kind(kind: &str) -> bool {
 }
 
 fn is_valid_http_url(s: &str) -> bool {
-    let rest = if let Some(r) = s.strip_prefix("https://") {
-        r
-    } else if let Some(r) = s.strip_prefix("http://") {
-        r
-    } else {
+    let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    else {
         return false;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -175,39 +153,22 @@ pub(super) fn is_iso_date(s: &str) -> bool {
     {
         return false;
     }
-    let Ok(year) = s[0..4].parse::<u32>() else {
+    let (Ok(year), Ok(month), Ok(day)) = (
+        s[0..4].parse::<u32>(),
+        s[5..7].parse::<u32>(),
+        s[8..10].parse::<u32>(),
+    ) else {
         return false;
     };
-    let Ok(month) = s[5..7].parse::<u32>() else {
-        return false;
-    };
-    let Ok(day) = s[8..10].parse::<u32>() else {
-        return false;
-    };
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
-        return false;
-    }
     let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap {
-                29
-            } else {
-                28
-            }
-        }
+        2 if is_leap => 29,
+        2 => 28,
         _ => return false,
     };
-    day <= max_day
-}
-
-fn push_unique_trimmed(list: &mut Vec<String>, raw: &str) {
-    let trimmed = raw.trim();
-    if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
-        list.push(trimmed.to_string());
-    }
+    year >= 1970 && (1..=max_day).contains(&day)
 }
 
 pub(super) fn apply_overlay(
@@ -225,88 +186,66 @@ pub(super) fn apply_overlay(
                   AND (scope = ?3 OR (scope = '' AND kind != 'passive') OR (?3 = '' AND kind != 'passive'))\
              )",
         )?;
-        let mut out = Vec::with_capacity(overlay.entities.len());
-        for ent in &overlay.entities {
-            let exists: bool = exists_stmt
-                .query_row(params![&ent.kind, &ent.id, &ent.scope], |r| {
-                    Ok(r.get::<_, i64>(0)? != 0)
-                })?;
-            out.push(exists);
-        }
-        out
+        let exists = |ent: &OverlayEntity| {
+            exists_stmt.query_row([&ent.kind, &ent.id, &ent.scope], |r| r.get(0))
+        };
+        overlay
+            .entities
+            .iter()
+            .map(exists)
+            .collect::<rusqlite::Result<_>>()?
     };
 
-    let mut applied = 0usize;
-    let mut superseded = 0usize;
     let mut superseded_ids = Vec::new();
 
     for (ent, upstream_exists) in overlay.entities.iter().zip(upstream_matches) {
         if upstream_exists {
-            superseded += 1;
             superseded_ids.push(format!("{}:{}", ent.kind, ent.id));
             continue;
         }
 
-        let mut payload_json = serde_json::to_value(&ent.payload).with_context(|| {
+        let payload = serde_json::to_value(&ent.payload).with_context(|| {
             format!(
                 "failed to convert overlay payload for {}:{}",
                 ent.kind, ent.id
             )
         })?;
-        enrich_overlay_payload(ent, &mut payload_json);
-        let payload_str = serde_json::to_string(&payload_json)?;
+        let JsonValue::Object(mut payload) = payload else {
+            bail!("overlay payload for {}:{} is not a table", ent.kind, ent.id);
+        };
+        enrich_overlay_payload(ent, &mut payload);
 
-        let cov = inserter.record_coverage(
-            &ent.kind,
-            &ent.id,
-            &ent.scope,
-            ent.coverage
-                .iter()
-                .map(|c| (c.line.as_str(), c.status.as_str())),
-        )?;
-        let mat = compute_entity_mat_cols_from_json(&ent.kind, &ent.id, payload_json.as_object());
+        let cov = inserter.record_coverage(&ent.kind, &ent.id, &ent.scope, &ent.coverage)?;
 
         let mut tags: Vec<String> = Vec::new();
-        for t in &ent.tags {
-            push_unique_trimmed(&mut tags, t);
+        let payload_tags = json_strs(&payload, &["category", "item_type", "base_name", "league"]);
+        for tag in ent.tags.iter().map(String::as_str).chain(payload_tags) {
+            push_unique(&mut tags, tag.trim());
         }
-        if let Some(obj) = payload_json.as_object() {
-            for key in ["category", "item_type", "base_name", "league"] {
-                if let Some(v) = obj.get(key).and_then(JsonValue::as_str) {
-                    push_unique_trimmed(&mut tags, v);
-                }
-            }
-        }
-        push_unique_trimmed(&mut tags, "overlay");
-        let tags_str = tags.join(" ");
+        push_unique(&mut tags, "overlay");
 
-        let mut body_parts: Vec<String> = Vec::new();
-        if let Some(ref b) = ent.body {
-            for line in b.lines() {
-                push_unique_trimmed(&mut body_parts, line);
-            }
+        let mut body: Vec<String> = Vec::new();
+        let payload_body = derive_overlay_body(&payload);
+        let ent_body = ent.body.as_deref().unwrap_or("");
+        for line in ent_body.lines().chain(payload_body.lines()) {
+            push_unique(&mut body, line.trim());
         }
-        for line in derive_overlay_body(&payload_json).lines() {
-            push_unique_trimmed(&mut body_parts, line);
-        }
-        let body_str = body_parts.join("\n");
         inserter.record_entity_and_fts(
             (&ent.kind, &ent.id, &ent.scope),
             (&ent.name, &ent.name),
-            mat,
-            &payload_str,
+            compute_entity_mat_cols_from_json(&ent.kind, &ent.id, &payload),
+            &payload,
             &cov,
-            (&tags_str, &body_str),
+            (&tags.join(" "), &body.join("\n")),
         )?;
-        applied += 1;
     }
 
     Ok(OverlaySummary {
         path: overlay_path.to_string(),
         sha256: overlay_sha256.to_string(),
         total_entries: overlay.entities.len(),
-        applied,
-        superseded,
+        applied: overlay.entities.len() - superseded_ids.len(),
+        superseded: superseded_ids.len(),
         superseded_ids,
     })
 }

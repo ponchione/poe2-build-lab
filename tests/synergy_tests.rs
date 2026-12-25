@@ -12,8 +12,8 @@ use poe2lab::synergy::radar::{
     parse_exchange_overviews, run_radar,
 };
 use poe2lab::synergy::{
-    SynergyEntity, SynergyOptions, SynergyReport, SynergyRole, query_synergies,
-    saved_mechanic_queries,
+    SAVED_MECHANIC_QUERIES, SynergyEntity, SynergyOptions, SynergyReport, SynergyRole,
+    query_synergies,
 };
 use tempfile::tempdir;
 
@@ -276,7 +276,7 @@ fn synergy_all_saved_queries_resolve_every_entity_and_enforce_coverage() {
     assert_report_invariants(&db, "overview(unverified)", &overview_all);
     assert!(!overview_all.pairs.is_empty());
 
-    for saved in saved_mechanic_queries() {
+    for saved in SAVED_MECHANIC_QUERIES {
         let rep_full = query_synergies(
             &db,
             &SynergyOptions {
@@ -1476,7 +1476,7 @@ fn synergy_excludes_ascendancy_start_and_handles_cov_backfill_without_flags() {
     drop(ro);
 
     let rw = IndexDb::open_readwrite(&db_path).expect("open rw");
-    rw.finalize_for_rename().expect("finalize");
+    rw.finalize_for_rename(true).expect("finalize");
     let ro2 = IndexDb::open_readonly(&db_path).expect("open ro2");
     let rep2 = query_synergies(
         &ro2,

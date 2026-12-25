@@ -1,19 +1,21 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, params, params_from_iter};
+use rusqlite::params_from_iter;
+use rusqlite::types::Value as SqlValue;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::db::query_extract::{build_entity_metadata, extract_entity_stats, extract_entity_tags};
 use crate::db::{
-    ActFilter, CoverageRow, EntityRow, IndexDb, VALID_ENTITY_KINDS, load_base_level_requirements,
+    ActFilter, CoverageLine, EntityRow, IndexDb, RawEntityRow, VALID_ENTITY_KINDS,
+    decode_entity_row, load_base_level_requirements,
 };
 use crate::ingest::{clean_skilltree_stat_text, fold_diacritics_lower};
 
 pub use crate::db::query_types::{
-    CoverageLine, CoverageOverallStatus, NodeCoverageFlags, NodeFlags, NodeInspection,
-    NodeMatchRef, NodeNeighbor, NodeOverrideSummary, NodeVariantInfo, OverrideBaseInfo, QueryHit,
-    QueryOptions, QueryResponse, ResolvedClassScope, UnlockConstraintInfo, UnlockRequirementNode,
+    CoverageOverallStatus, NodeCoverageFlags, NodeFlags, NodeInspection, NodeMatchRef,
+    NodeNeighbor, NodeOverrideSummary, NodeVariantInfo, OverrideBaseInfo, QueryHit, QueryOptions,
+    QueryResponse, ResolvedClassScope, UnlockConstraintInfo, UnlockRequirementNode,
     summarize_coverage,
 };
 
@@ -31,12 +33,6 @@ pub fn normalize_entity_kind(kind: &str) -> Result<String> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum FtsToken {
-    Term(String),
-    Op(&'static str),
-}
-
 /// Converts free-form user search text into a safe SQLite FTS5 `MATCH` expression.
 ///
 /// - Preserves double-quoted phrases (`"additional Weapon Set"`).
@@ -50,80 +46,31 @@ pub fn build_fts5_match_expr(raw: &str) -> Result<String> {
         bail!("query text must not be empty");
     }
 
-    let mut raw_tokens: Vec<FtsToken> = Vec::new();
-    let chars: Vec<char> = trimmed.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= chars.len() {
-            break;
-        }
-
-        if chars[i] == '"' {
-            i += 1;
-            let start = i;
-            while i < chars.len() && chars[i] != '"' {
-                i += 1;
-            }
-            let phrase: String = chars[start..i].iter().collect();
-            if i < chars.len() && chars[i] == '"' {
-                i += 1;
-            }
-            let cleaned = phrase.replace('"', "");
-            if cleaned.chars().any(char::is_alphanumeric) {
-                raw_tokens.push(FtsToken::Term(format!("\"{cleaned}\"")));
-            }
-            continue;
-        }
-
-        let start = i;
-        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '"' {
-            i += 1;
-        }
-        let word: String = chars[start..i].iter().collect();
-        if word == "OR" {
-            raw_tokens.push(FtsToken::Op("OR"));
-            continue;
-        }
-        if word == "AND" {
-            raw_tokens.push(FtsToken::Op("AND"));
-            continue;
-        }
-
-        let is_prefix = word.ends_with('*');
-        let body = if is_prefix {
-            word.trim_end_matches('*')
-        } else {
-            word.as_str()
-        };
-        let cleaned = body.replace('"', "");
-        if cleaned.chars().any(char::is_alphanumeric) {
-            if is_prefix {
-                raw_tokens.push(FtsToken::Term(format!("\"{cleaned}\"*")));
-            } else {
-                raw_tokens.push(FtsToken::Term(format!("\"{cleaned}\"")));
-            }
-        }
-    }
-
     let mut out: Vec<String> = Vec::new();
-    let mut pending_op: Option<&'static str> = None;
-    for tok in raw_tokens {
-        match tok {
-            FtsToken::Op(op) => {
-                if !out.is_empty() {
-                    pending_op = Some(op);
-                }
+    let mut pending_op: Option<&str> = None;
+    for (idx, segment) in trimmed.split('"').enumerate() {
+        let is_phrase = idx % 2 == 1;
+        let tokens: Vec<&str> = if is_phrase {
+            vec![segment]
+        } else {
+            segment.split_whitespace().collect()
+        };
+        for token in tokens {
+            if !is_phrase && matches!(token, "OR" | "AND") {
+                pending_op = (!out.is_empty()).then_some(token);
+                continue;
             }
-            FtsToken::Term(term) => {
-                if let Some(op) = pending_op.take() {
-                    out.push(op.to_string());
-                }
-                out.push(term);
+            let body = if is_phrase {
+                token
+            } else {
+                token.trim_end_matches('*')
+            };
+            if !body.chars().any(char::is_alphanumeric) {
+                continue;
             }
+            out.extend(pending_op.take().map(ToString::to_string));
+            let wildcard = if body.len() < token.len() { "*" } else { "" };
+            out.push(format!("\"{body}\"{wildcard}"));
         }
     }
 
@@ -140,51 +87,27 @@ const ENTITY_RANK_BOOST_SQL: &str = "CASE e.rank_tier WHEN 0 THEN 6.0 WHEN 1 THE
 
 fn push_kind_scope_filter(
     sql: &mut String,
-    bind: &mut Vec<rusqlite::types::Value>,
+    bind: &mut Vec<SqlValue>,
     table_prefix: &str,
     kind: Option<&str>,
     scope: Option<&str>,
 ) {
     if let Some(k) = kind {
-        sql.push_str(&format!(" AND {table_prefix}kind = ?{}", bind.len() + 1));
-        bind.push(rusqlite::types::Value::Text(k.to_string()));
+        bind.push(k.to_string().into());
+        sql.push_str(&format!(" AND {table_prefix}kind = ?{}", bind.len()));
     }
     if let Some(sc) = scope {
+        bind.push(sc.to_string().into());
         sql.push_str(&format!(
             " AND LOWER({table_prefix}scope) = LOWER(?{})",
-            bind.len() + 1
+            bind.len()
         ));
-        bind.push(rusqlite::types::Value::Text(sc.to_string()));
     }
 }
 
 fn resolve_ascendancy_class(obj: &JsonMap<String, JsonValue>) -> Option<&str> {
     json_str(obj, "ascendancy_class")
         .or_else(|| json_str(obj, "ascendancyId").and_then(|_| json_str(obj, "scope_class")))
-}
-
-fn push_pending_hit(
-    raw: (String, String, String, String, String),
-    score: f64,
-    act_filter: Option<&ActFilter>,
-    base_levels: Option<&HashMap<String, u8>>,
-    seen: &mut BTreeSet<(String, String, String)>,
-    pending_hits: &mut Vec<(String, String, String, String, f64, JsonValue)>,
-) -> Result<()> {
-    let (ekind, eid, ename, escope, json_str) = raw;
-    let json_val: JsonValue = serde_json::from_str(&json_str)
-        .with_context(|| format!("invalid JSON payload for {ekind}:{eid}:{escope}"))?;
-    if act_filter.is_some_and(|af| !af.allows_entity(&ekind, &json_val, base_levels)) {
-        return Ok(());
-    }
-    if seen.insert((ekind.clone(), eid.clone(), escope.clone())) {
-        pending_hits.push((ekind, eid, ename, escope, score, json_val));
-    }
-    Ok(())
-}
-
-fn query_mentions_mastery(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("mastery")
 }
 
 impl IndexDb {
@@ -205,260 +128,138 @@ impl IndexDb {
         opts: &QueryOptions,
         act_filter: Option<&ActFilter>,
     ) -> Result<QueryResponse> {
-        let query_trimmed = text.trim();
-        let fts_expr = build_fts5_match_expr(query_trimmed)?;
+        let query = text.trim();
+        let fts_expr = build_fts5_match_expr(query)?;
         let kind = match opts.kind.as_deref() {
             Some(k) if !k.trim().is_empty() => Some(normalize_entity_kind(k)?),
             _ => None,
         };
         let scope = opts.scope.as_deref().map(|s| s.trim().to_string());
-        let milestone = act_filter.map(|af| af.milestone.clone());
 
-        if opts.limit == 0 {
-            return Ok(QueryResponse {
-                query: query_trimmed.to_string(),
-                fts_expr,
-                kind,
-                scope,
-                milestone,
-                limit: 0,
-                total_returned: 0,
-                hits: Vec::new(),
-            });
-        }
-
-        let need_bases = act_filter.is_some() && kind.as_deref().is_none_or(|k| k == "unique");
-        let base_levels = need_bases
-            .then(|| load_base_level_requirements(self))
-            .transpose()?;
-
-        let mut pending_hits: Vec<(String, String, String, String, f64, JsonValue)> = Vec::new();
-        let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-
-        {
-            let mut sql = String::from(
-                "SELECT kind, id, name, scope, json FROM entities WHERE id = ?1 COLLATE NOCASE",
-            );
-            let mut bind: Vec<rusqlite::types::Value> =
-                vec![rusqlite::types::Value::Text(query_trimmed.to_string())];
-            push_kind_scope_filter(&mut sql, &mut bind, "", kind.as_deref(), scope.as_deref());
-            let exact_limit = if act_filter.is_some() {
-                opts.limit.saturating_mul(4).max(40)
-            } else {
-                opts.limit
-            };
-            sql.push_str(&format!(
-                " ORDER BY CASE WHEN scope = '' THEN 0 ELSE 1 END ASC, kind ASC, scope ASC LIMIT ?{}",
-                bind.len() + 1
-            ));
-            bind.push(rusqlite::types::Value::Integer(exact_limit as i64));
-
-            let mut stmt = self.connection().prepare_cached(&sql)?;
-            let rows = stmt.query_map(params_from_iter(bind), super::read_raw_entity_row)?;
-            for row in rows {
-                if pending_hits.len() >= opts.limit {
-                    break;
-                }
-                push_pending_hit(
-                    row?,
-                    1000.0,
-                    act_filter,
-                    base_levels.as_ref(),
-                    &mut seen,
-                    &mut pending_hits,
-                )?;
+        let mut hits: Vec<QueryHit> = Vec::new();
+        if opts.limit > 0 {
+            let filters = (kind.as_deref(), scope.as_deref());
+            for (row, score) in
+                self.ranked_rows(query, &fts_expr, filters, opts.limit, act_filter)?
+            {
+                let coverage = self.entity_coverage(&row.kind, &row.id, &row.scope)?;
+                hits.push(build_query_hit(row, score, coverage));
             }
         }
-
-        if pending_hits.len() < opts.limit {
-            let remaining = opts.limit - pending_hits.len();
-            let raw_fetch = remaining.saturating_add(pending_hits.len());
-            let fetch_limit = if act_filter.is_some() {
-                raw_fetch.saturating_mul(8).clamp(80, 600)
-            } else {
-                raw_fetch
-            };
-            let mentions_mastery = query_mentions_mastery(query_trimmed);
-
-            let mut sql = String::from(
-                "SELECT e.kind, e.id, e.name, e.scope, e.json, \
-                        -bm25(search_fts, 0.0, 0.0, 0.0, 10.0, 3.0, 1.0) AS score \
-                 FROM search_fts \
-                 JOIN entities AS e \
-                   ON e.kind = search_fts.kind \
-                  AND e.id = search_fts.id \
-                  AND e.scope = search_fts.scope \
-                 WHERE search_fts MATCH ?1",
-            );
-            let mut bind: Vec<rusqlite::types::Value> =
-                vec![rusqlite::types::Value::Text(fts_expr.clone())];
-            push_kind_scope_filter(
-                &mut sql,
-                &mut bind,
-                "search_fts.",
-                kind.as_deref(),
-                scope.as_deref(),
-            );
-            if !mentions_mastery {
-                sql.push_str(" AND NOT ");
-                sql.push_str(STATLESS_MASTERY_PASSIVE_SQL);
-            }
-            let exact_name_idx = bind.len() + 1;
-            bind.push(rusqlite::types::Value::Text(query_trimmed.to_string()));
-            let limit_idx = bind.len() + 1;
-            bind.push(rusqlite::types::Value::Integer(fetch_limit as i64));
-
-            sql.push_str(" ORDER BY ");
-            if mentions_mastery {
-                sql.push_str(&format!(
-                    "CASE WHEN {STATLESS_MASTERY_PASSIVE_SQL} THEN 1 ELSE 0 END ASC, "
-                ));
-            }
-            sql.push_str(&format!(
-                "CASE WHEN e.name = ?{exact_name_idx} COLLATE NOCASE THEN 0 ELSE 1 END ASC, \
-                 (score + {ENTITY_RANK_BOOST_SQL}) DESC, \
-                 e.rank_tier ASC, \
-                 CASE WHEN e.scope = '' THEN 0 ELSE 1 END ASC, \
-                 e.kind ASC, e.id ASC, e.scope ASC LIMIT ?{limit_idx}"
-            ));
-
-            let mut stmt = self.connection().prepare_cached(&sql)?;
-            let rows = stmt.query_map(params_from_iter(bind), |r| {
-                let raw = super::read_raw_entity_row(r)?;
-                Ok((raw, r.get::<_, f64>(5)?))
-            })?;
-            for row in rows {
-                if pending_hits.len() >= opts.limit {
-                    break;
-                }
-                let (raw, score) = row?;
-                push_pending_hit(
-                    raw,
-                    score,
-                    act_filter,
-                    base_levels.as_ref(),
-                    &mut seen,
-                    &mut pending_hits,
-                )?;
-            }
-        }
-
-        let keys: Vec<(&str, &str, &str)> = pending_hits
-            .iter()
-            .map(|(k, id, _, sc, _, _)| (k.as_str(), id.as_str(), sc.as_str()))
-            .collect();
-        let mut cov_by_key = self.batch_entity_coverage(&keys)?;
-        let mut hits: Vec<QueryHit> = Vec::with_capacity(pending_hits.len());
-        for (ekind, eid, ename, escope, score, json_val) in pending_hits {
-            let cov_rows = cov_by_key
-                .remove(&(ekind.clone(), eid.clone(), escope.clone()))
-                .unwrap_or_default();
-            hits.push(build_query_hit_with_coverage(
-                ekind, eid, ename, escope, score, &json_val, cov_rows,
-            ));
-        }
-
-        let total_returned = hits.len();
         Ok(QueryResponse {
-            query: query_trimmed.to_string(),
+            query: query.to_string(),
             fts_expr,
             kind,
             scope,
-            milestone,
+            milestone: act_filter.map(|af| af.milestone.clone()),
             limit: opts.limit,
-            total_returned,
+            total_returned: hits.len(),
             hits,
         })
     }
 
-    fn batch_entity_coverage(
+    fn ranked_rows(
         &self,
-        keys: &[(&str, &str, &str)],
-    ) -> Result<HashMap<(String, String, String), Vec<CoverageRow>>> {
-        let mut out: HashMap<(String, String, String), Vec<CoverageRow>> =
-            HashMap::with_capacity(keys.len());
-        if keys.is_empty() {
-            return Ok(out);
+        query: &str,
+        fts_expr: &str,
+        (kind, scope): (Option<&str>, Option<&str>),
+        limit: usize,
+        act_filter: Option<&ActFilter>,
+    ) -> Result<Vec<(EntityRow, f64)>> {
+        let need_bases = act_filter.is_some() && kind.is_none_or(|k| k == "unique");
+        let base_levels = need_bases
+            .then(|| load_base_level_requirements(self))
+            .transpose()?;
+        let is_allowed = |row: &EntityRow| {
+            act_filter.is_none_or(|af| af.allows_entity(&row.kind, &row.json, base_levels.as_ref()))
+        };
+        let mut ranked: Vec<(EntityRow, f64)> = Vec::new();
+
+        let mut sql = String::from(
+            "SELECT kind, id, name, scope, json, 1000.0 FROM entities WHERE id = ?1 COLLATE NOCASE",
+        );
+        let mut bind: Vec<SqlValue> = vec![query.to_string().into()];
+        push_kind_scope_filter(&mut sql, &mut bind, "", kind, scope);
+        let exact_limit = if act_filter.is_some() {
+            limit.saturating_mul(4).max(40)
+        } else {
+            limit
+        };
+        bind.push((exact_limit as i64).into());
+        sql.push_str(&format!(
+            " ORDER BY CASE WHEN scope = '' THEN 0 ELSE 1 END ASC, kind ASC, scope ASC LIMIT ?{}",
+            bind.len()
+        ));
+        self.collect_ranked_rows(&sql, bind, limit, &is_allowed, &mut ranked)?;
+        if ranked.len() >= limit {
+            return Ok(ranked);
         }
-        if keys.len() == 1 {
-            let (k, id, sc) = keys[0];
-            let rows = self.entity_coverage(k, id, sc)?;
-            out.insert((k.to_string(), id.to_string(), sc.to_string()), rows);
-            return Ok(out);
-        }
-        for chunk in keys.chunks(64) {
-            let mut sql = String::from("SELECT kind, id, scope, line, status FROM coverage WHERE ");
-            let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 3);
-            for (idx, (k, id, sc)) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    sql.push_str(" OR ");
-                }
-                let base = idx * 3 + 1;
-                sql.push_str(&format!(
-                    "(kind = ?{base} AND id = ?{} AND scope = ?{})",
-                    base + 1,
-                    base + 2
-                ));
-                bind.push(rusqlite::types::Value::Text((*k).to_string()));
-                bind.push(rusqlite::types::Value::Text((*id).to_string()));
-                bind.push(rusqlite::types::Value::Text((*sc).to_string()));
-            }
-            sql.push_str(" ORDER BY rowid");
-            let mut stmt = self.connection().prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(bind), super::map_coverage_row)?;
-            for row in rows {
-                let cov = row?;
-                let key = (cov.kind.clone(), cov.id.clone(), cov.scope.clone());
-                out.entry(key).or_default().push(cov);
-            }
-        }
-        Ok(out)
+
+        let mentions_mastery = query.to_ascii_lowercase().contains("mastery");
+        let mut sql = String::from(
+            "SELECT e.kind, e.id, e.name, e.scope, e.json, \
+                    -bm25(search_fts, 0.0, 0.0, 0.0, 10.0, 3.0, 1.0) AS score \
+             FROM search_fts \
+             JOIN entities AS e \
+               ON e.kind = search_fts.kind \
+              AND e.id = search_fts.id \
+              AND e.scope = search_fts.scope \
+             WHERE search_fts MATCH ?1",
+        );
+        let mut bind: Vec<SqlValue> = vec![fts_expr.to_string().into()];
+        push_kind_scope_filter(&mut sql, &mut bind, "search_fts.", kind, scope);
+        let mastery_order = if mentions_mastery {
+            format!("CASE WHEN {STATLESS_MASTERY_PASSIVE_SQL} THEN 1 ELSE 0 END ASC, ")
+        } else {
+            sql.push_str(&format!(" AND NOT {STATLESS_MASTERY_PASSIVE_SQL}"));
+            String::new()
+        };
+        let fetch_limit = if act_filter.is_some() {
+            limit.saturating_mul(8).clamp(80, 600)
+        } else {
+            limit
+        };
+        bind.push(query.to_string().into());
+        bind.push((fetch_limit as i64).into());
+        sql.push_str(&format!(
+            " ORDER BY {mastery_order}\
+             CASE WHEN e.name = ?{} COLLATE NOCASE THEN 0 ELSE 1 END ASC, \
+             (score + {ENTITY_RANK_BOOST_SQL}) DESC, \
+             e.rank_tier ASC, \
+             CASE WHEN e.scope = '' THEN 0 ELSE 1 END ASC, \
+             e.kind ASC, e.id ASC, e.scope ASC LIMIT ?{}",
+            bind.len() - 1,
+            bind.len()
+        ));
+        self.collect_ranked_rows(&sql, bind, limit, &is_allowed, &mut ranked)?;
+        Ok(ranked)
     }
 
-    fn fetch_passive_rows_batch(
+    /// Appends allowed rows until `ranked` holds `limit`, skipping rows an earlier call returned.
+    fn collect_ranked_rows(
         &self,
-        ids: &[u32],
-        scopes: &[&str],
-    ) -> Result<HashMap<(u32, String), EntityRow>> {
-        let mut out: HashMap<(u32, String), EntityRow> = HashMap::with_capacity(ids.len());
-        if ids.is_empty() || scopes.is_empty() {
-            return Ok(out);
-        }
-        for id_chunk in ids.chunks(256) {
-            let mut sql = String::from(
-                "SELECT kind, id, name, scope, json FROM entities WHERE kind = 'passive' AND id IN (",
-            );
-            let mut bind: Vec<rusqlite::types::Value> =
-                Vec::with_capacity(id_chunk.len() + scopes.len());
-            for (i, nid) in id_chunk.iter().enumerate() {
-                if i > 0 {
-                    sql.push_str(", ");
-                }
-                bind.push(rusqlite::types::Value::Text(nid.to_string()));
-                sql.push_str(&format!("?{}", bind.len()));
-            }
-            sql.push_str(") AND scope IN (");
-            for (i, sc) in scopes.iter().enumerate() {
-                if i > 0 {
-                    sql.push_str(", ");
-                }
-                bind.push(rusqlite::types::Value::Text((*sc).to_string()));
-                sql.push_str(&format!("?{}", bind.len()));
-            }
-            sql.push(')');
-
-            let mut stmt = self.connection().prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(bind), super::read_raw_entity_row)?;
-            for row in rows {
-                let raw = row?;
-                let Ok(nid) = raw.1.parse::<u32>() else {
-                    continue;
-                };
-                let entity = super::decode_entity_row(raw)?;
-                out.insert((nid, entity.scope.clone()), entity);
+        sql: &str,
+        bind: Vec<SqlValue>,
+        limit: usize,
+        is_allowed: &impl Fn(&EntityRow) -> bool,
+        ranked: &mut Vec<(EntityRow, f64)>,
+    ) -> Result<()> {
+        let earlier = ranked.len();
+        let mut stmt = self.connection().prepare_cached(sql)?;
+        let mut rows = stmt.query(params_from_iter(bind))?;
+        while ranked.len() < limit
+            && let Some(r) = rows.next()?
+        {
+            let score = r.get(5)?;
+            let row = decode_entity_row((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))?;
+            let is_repeat = ranked[..earlier].iter().any(|(seen, _)| {
+                seen.kind == row.kind && seen.id == row.id && seen.scope == row.scope
+            });
+            if !is_repeat && is_allowed(&row) {
+                ranked.push((row, score));
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Resolves a class name (e.g. `"Shadow"`, `"Duelist"`), ascendancy ID (e.g. `"Witch3b"`,
@@ -470,57 +271,34 @@ impl IndexDb {
             bail!("--class value must not be empty");
         }
 
-        let mut stmt = self.connection().prepare_cached(
+        let ascendancies: Vec<(String, String, String)> = self.rows(
             "SELECT id, name, scope FROM entities WHERE kind = 'ascendancy' ORDER BY scope, id",
+            [],
         )?;
-        let asc_rows: Vec<(String, String, String)> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        let mut classes: BTreeSet<String> = BTreeSet::new();
-        for (_, _, cls) in &asc_rows {
-            classes.insert(cls.clone());
-        }
-
-        if let Some(canonical_class) = classes
-            .iter()
-            .find(|c| c.eq_ignore_ascii_case(trimmed))
-            .cloned()
-        {
+        let classes: BTreeSet<&str> = ascendancies.iter().map(|a| a.2.as_str()).collect();
+        if let Some(class_name) = classes.iter().find(|c| c.eq_ignore_ascii_case(trimmed)) {
             return Ok(ResolvedClassScope {
                 requested: trimmed.to_string(),
-                class_name: canonical_class,
+                class_name: class_name.to_string(),
                 ascendancy_id: None,
                 ascendancy_name: None,
             });
         }
-
-        if let Some((asc_id, asc_name, cls)) = asc_rows
-            .iter()
-            .find(|(id, name, _)| {
-                id.eq_ignore_ascii_case(trimmed) || name.eq_ignore_ascii_case(trimmed)
-            })
-            .cloned()
-        {
+        if let Some((id, name, class_name)) = ascendancies.iter().find(|(id, name, _)| {
+            id.eq_ignore_ascii_case(trimmed) || name.eq_ignore_ascii_case(trimmed)
+        }) {
             return Ok(ResolvedClassScope {
                 requested: trimmed.to_string(),
-                class_name: cls,
-                ascendancy_id: Some(asc_id),
-                ascendancy_name: Some(asc_name),
+                class_name: class_name.clone(),
+                ascendancy_id: Some(id.clone()),
+                ascendancy_name: Some(name.clone()),
             });
         }
 
-        let valid_classes: Vec<&str> = classes.iter().map(String::as_str).collect();
         bail!(
             "unknown class or ascendancy '{}'; playable classes: {} (ascendancy IDs/names such as Shadow2, Duelist1, Witch3b, or 'Abyssal Lich' are also accepted)",
             trimmed,
-            valid_classes.join(", ")
+            classes.into_iter().collect::<Vec<_>>().join(", ")
         );
     }
 
@@ -537,18 +315,20 @@ impl IndexDb {
             Some(c) if !c.trim().is_empty() => Some(self.resolve_class_scope(c)?),
             _ => None,
         };
+        let class_scope = resolved_class.as_ref();
 
         let (node_id, effective_row, base_row, other_matches) =
             if let Ok(parsed_id) = trimmed.parse::<u32>() {
                 let id_str = parsed_id.to_string();
                 let base = self
                     .get_entity("passive", &id_str, "")?
-                    .ok_or_else(|| anyhow::anyhow!("passive node {parsed_id} not found"))?;
-                let effective =
-                    self.resolve_effective_passive(&id_str, &base, resolved_class.as_ref())?;
+                    .with_context(|| format!("passive node {parsed_id} not found"))?;
+                let effective = self
+                    .effective_passive(&id_str, class_scope)?
+                    .unwrap_or_else(|| base.clone());
                 (parsed_id, effective, base, Vec::new())
             } else {
-                self.resolve_passive_by_name(trimmed, resolved_class.as_ref())?
+                self.resolve_passive_by_name(trimmed, class_scope)?
             };
 
         let id_str = node_id.to_string();
@@ -562,155 +342,92 @@ impl IndexDb {
             .with_context(|| format!("base passive node {node_id} payload is not a JSON object"))?;
 
         let override_applied = !effective_row.scope.is_empty();
-        let base_node = if override_applied {
-            Some(OverrideBaseInfo {
-                base_name: base_row.name.clone(),
-                base_stats: extract_passive_clean_stats(base_obj),
-                override_skill: json_u32(eff_obj, "override_skill"),
-                scope_kind: json_str(eff_obj, "scope_kind").map(ToString::to_string),
-                scope_class: json_str(eff_obj, "scope_class").map(ToString::to_string),
-            })
-        } else {
-            None
-        };
+        let base_node = override_applied.then(|| OverrideBaseInfo {
+            base_name: base_row.name.clone(),
+            base_stats: extract_passive_clean_stats(base_obj),
+            override_skill: json_u32(eff_obj, "override_skill"),
+            scope_kind: json_string(eff_obj, "scope_kind"),
+            scope_class: json_string(eff_obj, "scope_class"),
+        });
 
-        let available_overrides = self.list_passive_overrides(&id_str)?;
-
-        let neighbor_ids = self.passive_neighbors(node_id)?;
-        let mut neighbor_scopes: Vec<&str> = Vec::with_capacity(3);
-        neighbor_scopes.push("");
-        if let Some(ref cs) = resolved_class {
-            neighbor_scopes.push(cs.class_name.as_str());
-            if let Some(ref asc_id) = cs.ascendancy_id {
-                neighbor_scopes.push(asc_id.as_str());
-            }
-        }
-        let mut nbr_rows = self.fetch_passive_rows_batch(&neighbor_ids, &neighbor_scopes)?;
-        let mut neighbors = Vec::with_capacity(neighbor_ids.len());
-        for nbr_id in neighbor_ids {
-            let nbr_base = nbr_rows.remove(&(nbr_id, String::new()));
-            let nbr_eff = if let Some(ref cs) = resolved_class {
-                cs.ascendancy_id
-                    .as_ref()
-                    .and_then(|aid| nbr_rows.remove(&(nbr_id, aid.clone())))
-                    .or_else(|| nbr_rows.remove(&(nbr_id, cs.class_name.clone())))
-                    .or(nbr_base)
-            } else {
-                nbr_base
-            };
-            if let Some(nbr_eff) = nbr_eff {
-                let nbr_kind = nbr_eff
-                    .json
-                    .as_object()
-                    .map(|o| classify_passive_kind(o).to_string())
-                    .unwrap_or_else(|| "small".to_string());
-                neighbors.push(NodeNeighbor {
-                    node_id: nbr_id,
-                    name: nbr_eff.name,
-                    passive_kind: nbr_kind,
-                    scope: nbr_eff.scope,
-                });
-            } else {
-                neighbors.push(NodeNeighbor {
-                    node_id: nbr_id,
-                    name: String::new(),
-                    passive_kind: "unknown".to_string(),
-                    scope: String::new(),
-                });
-            }
+        let mut neighbors = Vec::new();
+        for nbr_id in self.passive_neighbors(node_id)? {
+            let row = self.effective_passive(&nbr_id.to_string(), class_scope)?;
+            neighbors.push(NodeNeighbor {
+                node_id: nbr_id,
+                passive_kind: row.as_ref().map_or("unknown", row_passive_kind).to_string(),
+                name: row.as_ref().map(|r| r.name.clone()).unwrap_or_default(),
+                scope: row.map(|r| r.scope).unwrap_or_default(),
+            });
         }
 
-        let unlock_constraint = self.extract_unlock_constraint(eff_obj)?;
-
-        let anoint_recipe = json_str_vec(eff_obj, "recipe");
-
-        let variants = self.extract_variants(&id_str, eff_obj)?;
-
-        let cov_rows = self.entity_coverage("passive", &id_str, &effective_row.scope)?;
-        let (coverage_status, coverage_counts) = summarize_coverage(&cov_rows);
-        let coverage_lines: Vec<CoverageLine> =
-            cov_rows.into_iter().map(CoverageLine::from).collect();
-
-        let coverage_flags = eff_obj
+        let coverage_lines = self.entity_coverage("passive", &id_str, &effective_row.scope)?;
+        let (coverage_status, coverage_counts) = summarize_coverage(&coverage_lines);
+        let coverage_flags = match eff_obj
             .get("coverage_summary")
             .and_then(JsonValue::as_object)
-            .map(|cs| NodeCoverageFlags {
-                unknown: cs
-                    .get("unknown")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false),
-                extra: cs
-                    .get("extra")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false),
-            })
-            .unwrap_or(NodeCoverageFlags {
+        {
+            Some(summary) => NodeCoverageFlags {
+                unknown: json_bool(summary, "unknown"),
+                extra: json_bool(summary, "extra"),
+            },
+            None => NodeCoverageFlags {
                 unknown: coverage_counts.none > 0,
                 extra: coverage_counts.partial > 0,
-            });
-
-        let flags = extract_node_flags(eff_obj);
-        let passive_kind = classify_passive_kind(eff_obj).to_string();
-        let stats = extract_passive_clean_stats(eff_obj);
-        let raw_stats = json_str_vec(eff_obj, "stats");
-
-        let ggg_id = json_str(eff_obj, "id")
-            .or_else(|| json_str(base_obj, "id"))
-            .unwrap_or(&id_str)
-            .to_string();
+            },
+        };
 
         Ok(NodeInspection {
             node_id,
-            ggg_id,
-            name: effective_row.name,
-            passive_kind,
-            requested_class: resolved_class.as_ref().map(|c| c.requested.clone()),
-            resolved_class,
-            resolved_scope: effective_row.scope,
+            ggg_id: json_str(eff_obj, "id")
+                .or_else(|| json_str(base_obj, "id"))
+                .unwrap_or(&id_str)
+                .to_string(),
+            passive_kind: classify_passive_kind(eff_obj).to_string(),
+            requested_class: class_scope.map(|c| c.requested.clone()),
             override_applied,
             base_node,
-            available_overrides,
-            ascendancy_id: json_str(eff_obj, "ascendancyId").map(ToString::to_string),
-            ascendancy_name: json_str(eff_obj, "ascendancy_name").map(ToString::to_string),
+            available_overrides: self.list_passive_overrides(&id_str)?,
+            ascendancy_id: json_string(eff_obj, "ascendancyId"),
+            ascendancy_name: json_string(eff_obj, "ascendancy_name"),
             ascendancy_class: resolve_ascendancy_class(eff_obj).map(ToString::to_string),
-            flags,
-            stats,
-            raw_stats,
+            flags: extract_node_flags(eff_obj),
+            stats: extract_passive_clean_stats(eff_obj),
+            raw_stats: json_str_vec(eff_obj, "stats"),
             granted_passive_points: json_i64(eff_obj, "grantedPassivePoints"),
             passive_points_granted: json_i64(eff_obj, "passivePointsGranted"),
             weapon_passive_points_granted: json_i64(eff_obj, "weaponPassivePointsGranted"),
             multiple_choice_parent: json_u32(eff_obj, "multipleChoiceParent"),
             neighbors,
-            unlock_constraint,
-            anoint_recipe,
-            variants,
+            unlock_constraint: self.extract_unlock_constraint(eff_obj)?,
+            anoint_recipe: json_str_vec(eff_obj, "recipe"),
+            variants: self.extract_variants(&id_str, eff_obj)?,
             coverage_status,
             coverage_flags,
             coverage_counts,
             coverage_lines,
             other_matches,
+            name: effective_row.name,
+            resolved_scope: effective_row.scope,
+            resolved_class,
         })
     }
 
     /// Resolves the effective passive row for `id_str` under an optional class/ascendancy scope:
     /// ascendancy override (`scope = ascendancy_id`) > class override (`scope = class_name`) > base (`scope = ""`).
-    fn resolve_effective_passive(
+    fn effective_passive(
         &self,
         id_str: &str,
-        base_row: &EntityRow,
         class_scope: Option<&ResolvedClassScope>,
-    ) -> Result<EntityRow> {
+    ) -> Result<Option<EntityRow>> {
         if let Some(cs) = class_scope {
-            if let Some(ref asc_id) = cs.ascendancy_id
-                && let Some(asc_override) = self.get_entity("passive", id_str, asc_id)?
-            {
-                return Ok(asc_override);
-            }
-            if let Some(cls_override) = self.get_entity("passive", id_str, &cs.class_name)? {
-                return Ok(cls_override);
+            for scope in cs.ascendancy_id.iter().chain([&cs.class_name]) {
+                if let Some(row) = self.get_entity("passive", id_str, scope)? {
+                    return Ok(Some(row));
+                }
             }
         }
-        Ok(base_row.clone())
+        self.get_entity("passive", id_str, "")
     }
 
     fn resolve_passive_by_name(
@@ -718,161 +435,55 @@ impl IndexDb {
         name_query: &str,
         class_scope: Option<&ResolvedClassScope>,
     ) -> Result<(u32, EntityRow, EntityRow, Vec<NodeMatchRef>)> {
-        let mut stmt = self.connection().prepare_cached(
+        let mut raw_matches: Vec<RawEntityRow> = self.rows(
             "SELECT kind, id, name, scope, json FROM entities \
              WHERE kind = 'passive' AND name = ?1 COLLATE NOCASE",
+            [name_query],
         )?;
-        let mut raw_matches: Vec<EntityRow> = stmt
-            .query_map(params![name_query], super::read_raw_entity_row)?
-            .map(|res| super::decode_entity_row(res?))
-            .collect::<Result<Vec<_>>>()?;
-
         if raw_matches.is_empty() {
             let folded = fold_diacritics_lower(name_query);
-            let mut scan = self.connection().prepare_cached(
+            raw_matches = self.rows(
                 "SELECT kind, id, name, scope, json FROM entities WHERE kind = 'passive'",
+                [],
             )?;
-            let rows = scan.query_map([], super::read_raw_entity_row)?;
-            for row in rows {
-                let raw = row?;
-                if fold_diacritics_lower(&raw.2) == folded {
-                    raw_matches.push(super::decode_entity_row(raw)?);
-                }
+            raw_matches.retain(|(_, _, name, _, _)| fold_diacritics_lower(name) == folded);
+        }
+        let mut matches: Vec<(u32, EntityRow)> = Vec::new();
+        for raw in raw_matches {
+            let row = decode_entity_row(raw)?;
+            if let Ok(node_id) = row.id.parse() {
+                matches.push((node_id, row));
             }
         }
 
         if let Some(cs) = class_scope {
-            let base_asc_id = cs
-                .ascendancy_id
-                .as_deref()
-                .and_then(|aid| self.lookup_base_ascendancy_id(aid).ok().flatten());
-
-            let mut candidate_ids: BTreeSet<u32> = BTreeSet::new();
-            let mut prefetched: HashMap<(u32, String), EntityRow> = HashMap::new();
-            for row in raw_matches {
-                let scope_relevant = row.scope.is_empty()
-                    || row.scope.eq_ignore_ascii_case(&cs.class_name)
-                    || cs
-                        .ascendancy_id
-                        .as_deref()
-                        .is_some_and(|a| row.scope.eq_ignore_ascii_case(a));
-                if !scope_relevant {
-                    continue;
-                }
-                let Ok(nid) = row.id.parse::<u32>() else {
-                    continue;
-                };
-                candidate_ids.insert(nid);
-                prefetched.insert((nid, row.scope.clone()), row);
-            }
-
-            if !candidate_ids.is_empty() {
-                let mut missing_base_ids: Vec<u32> = Vec::new();
-                let mut need_override_ids: Vec<u32> = Vec::new();
-                for &nid in &candidate_ids {
-                    if !prefetched.contains_key(&(nid, String::new())) {
-                        missing_base_ids.push(nid);
-                    }
-                    let has_highest_override = cs
-                        .ascendancy_id
-                        .as_ref()
-                        .is_some_and(|a| prefetched.contains_key(&(nid, a.clone())));
-                    if !has_highest_override {
-                        need_override_ids.push(nid);
-                    }
-                }
-                if !missing_base_ids.is_empty() {
-                    let fetched_base = self.fetch_passive_rows_batch(&missing_base_ids, &[""])?;
-                    prefetched.extend(fetched_base);
-                }
-                if !need_override_ids.is_empty() {
-                    let mut ov_scopes: Vec<&str> = Vec::with_capacity(2);
-                    ov_scopes.push(cs.class_name.as_str());
-                    if let Some(ref asc_id) = cs.ascendancy_id {
-                        ov_scopes.push(asc_id.as_str());
-                    }
-                    let fetched_ov =
-                        self.fetch_passive_rows_batch(&need_override_ids, &ov_scopes)?;
-                    for (k, v) in fetched_ov {
-                        prefetched.entry(k).or_insert(v);
-                    }
-                }
-
-                let mut ranked: Vec<(u32, bool, u8, EntityRow, EntityRow)> =
-                    Vec::with_capacity(candidate_ids.len());
-                for nid in candidate_ids {
-                    let Some(base) = prefetched.remove(&(nid, String::new())) else {
-                        continue;
-                    };
-                    let effective = cs
-                        .ascendancy_id
-                        .as_ref()
-                        .and_then(|aid| prefetched.remove(&(nid, aid.clone())))
-                        .or_else(|| prefetched.remove(&(nid, cs.class_name.clone())))
-                        .unwrap_or_else(|| base.clone());
-                    let effective_name_matches = effective.name.eq_ignore_ascii_case(name_query);
-                    let compat_rank =
-                        passive_class_compat_rank(&effective, cs, base_asc_id.as_deref());
-                    ranked.push((nid, effective_name_matches, compat_rank, effective, base));
-                }
-
-                if !ranked.is_empty() {
-                    ranked.sort_by(|a, b| {
-                        b.1.cmp(&a.1)
-                            .then_with(|| a.2.cmp(&b.2))
-                            .then_with(|| {
-                                passive_priority(&a.3.json).cmp(&passive_priority(&b.3.json))
-                            })
-                            .then_with(|| a.0.cmp(&b.0))
-                    });
-                    let (nid, _, _, eff, base) = ranked.remove(0);
-                    let others = ranked
-                        .into_iter()
-                        .map(|(onid, _, _, oeff, _)| entity_to_match_ref(onid, oeff))
-                        .collect();
-                    return Ok((nid, eff, base, others));
-                }
-            }
+            matches = self.rank_passives_for_class(name_query, cs, &matches)?;
         } else {
-            let mut base_matches = Vec::new();
-            let mut override_matches = Vec::new();
-            for row in raw_matches {
-                if let Ok(nid) = row.id.parse::<u32>() {
-                    if row.scope.is_empty() {
-                        base_matches.push((nid, row));
-                    } else {
-                        override_matches.push((nid, row));
-                    }
-                }
+            if matches.iter().any(|(_, row)| row.scope.is_empty()) {
+                matches.retain(|(_, row)| row.scope.is_empty());
             }
-            let (mut chosen, is_override) = if !base_matches.is_empty() {
-                (base_matches, false)
-            } else {
-                (override_matches, true)
-            };
-            if !chosen.is_empty() {
-                chosen.sort_by(|a, b| {
-                    passive_priority(&a.1.json)
-                        .cmp(&passive_priority(&b.1.json))
-                        .then_with(|| a.1.scope.cmp(&b.1.scope))
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-                let (nid, eff) = chosen.remove(0);
-                let base = if is_override {
-                    self.get_entity("passive", &eff.id, "")?
-                        .unwrap_or_else(|| eff.clone())
-                } else {
-                    eff.clone()
-                };
-                let others = chosen
-                    .into_iter()
-                    .map(|(onid, orow)| entity_to_match_ref(onid, orow))
-                    .collect();
-                return Ok((nid, eff, base, others));
-            }
+            matches.sort_by_cached_key(|(id, row)| {
+                (passive_priority(&row.json), row.scope.clone(), *id)
+            });
         }
 
-        let suggestions = self
+        let mut matches = matches.into_iter();
+        if let Some((node_id, effective)) = matches.next() {
+            let base = self
+                .get_entity("passive", &effective.id, "")?
+                .unwrap_or_else(|| effective.clone());
+            let others = matches
+                .map(|(node_id, row)| NodeMatchRef {
+                    node_id,
+                    passive_kind: row_passive_kind(&row).to_string(),
+                    name: row.name,
+                    scope: row.scope,
+                })
+                .collect();
+            return Ok((node_id, effective, base, others));
+        }
+
+        let suggestions: Vec<String> = self
             .query(
                 name_query,
                 &QueryOptions {
@@ -881,78 +492,97 @@ impl IndexDb {
                     limit: 5,
                 },
             )
-            .map(|resp| {
-                resp.hits
-                    .into_iter()
-                    .map(|h| {
-                        if h.scope.is_empty() {
-                            format!("{} ({})", h.name, h.id)
-                        } else {
-                            format!("{} ({}, {})", h.name, h.id, h.scope)
-                        }
-                    })
-                    .collect::<Vec<_>>()
+            .map(|resp| resp.hits)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| {
+                if h.scope.is_empty() {
+                    format!("{} ({})", h.name, h.id)
+                } else {
+                    format!("{} ({}, {})", h.name, h.id, h.scope)
+                }
             })
-            .unwrap_or_default();
-
+            .collect();
         if suggestions.is_empty() {
             bail!("passive node '{}' not found", name_query);
-        } else {
-            bail!(
-                "passive node '{}' not found; closest matches: {}",
-                name_query,
-                suggestions.join(", ")
-            );
         }
+        bail!(
+            "passive node '{}' not found; closest matches: {}",
+            name_query,
+            suggestions.join(", ")
+        );
     }
 
-    fn lookup_base_ascendancy_id(&self, ascendancy_id: &str) -> Result<Option<String>> {
-        let mut stmt = self.connection().prepare_cached(
-            "SELECT json FROM entities WHERE kind = 'ascendancy' AND LOWER(id) = LOWER(?1) LIMIT 1",
-        )?;
-        let json_str: Option<String> = stmt
-            .query_row(params![ascendancy_id], |r| r.get(0))
-            .optional()?;
-        let Some(json_str) = json_str else {
-            return Ok(None);
-        };
-        let val: JsonValue = serde_json::from_str(&json_str)?;
-        Ok(val
-            .get("base_ascendancy_id")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string))
+    /// Resolves name matches visible to `cs` to their effective rows, best class fit first.
+    fn rank_passives_for_class(
+        &self,
+        name_query: &str,
+        cs: &ResolvedClassScope,
+        matches: &[(u32, EntityRow)],
+    ) -> Result<Vec<(u32, EntityRow)>> {
+        let base_asc_id: Option<String> = cs.ascendancy_id.as_deref().and_then(|asc_id| {
+            self.connection()
+                .query_row(
+                    "SELECT json_extract(json, '$.base_ascendancy_id') FROM entities \
+                     WHERE kind = 'ascendancy' AND id = ?1",
+                    [asc_id],
+                    |r| r.get(0),
+                )
+                .ok()
+        });
+        let candidate_ids: BTreeSet<u32> = matches
+            .iter()
+            .filter(|(_, row)| {
+                row.scope.is_empty()
+                    || row.scope.eq_ignore_ascii_case(&cs.class_name)
+                    || cs
+                        .ascendancy_id
+                        .as_deref()
+                        .is_some_and(|a| row.scope.eq_ignore_ascii_case(a))
+            })
+            .map(|(node_id, _)| *node_id)
+            .collect();
+
+        let mut ranked = Vec::with_capacity(candidate_ids.len());
+        for node_id in candidate_ids {
+            let Some(row) = self.effective_passive(&node_id.to_string(), Some(cs))? else {
+                continue;
+            };
+            let sort_key = (
+                !row.name.eq_ignore_ascii_case(name_query),
+                passive_class_compat_rank(&row, cs, base_asc_id.as_deref()),
+                passive_priority(&row.json),
+                node_id,
+            );
+            ranked.push((sort_key, row));
+        }
+        ranked.sort_by_key(|(sort_key, _)| *sort_key);
+        Ok(ranked
+            .into_iter()
+            .map(|((_, _, _, node_id), row)| (node_id, row))
+            .collect())
     }
 
     fn list_passive_overrides(&self, id_str: &str) -> Result<Vec<NodeOverrideSummary>> {
-        let mut stmt = self.connection().prepare_cached(
-            "SELECT name, scope, json FROM entities \
+        let rows: Vec<RawEntityRow> = self.rows(
+            "SELECT kind, id, name, scope, json FROM entities \
              WHERE kind = 'passive' AND id = ?1 AND scope != '' \
              ORDER BY scope",
+            [id_str],
         )?;
-        let rows = stmt.query_map(params![id_str], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (name, scope, raw_json) = row?;
-            let val: JsonValue = serde_json::from_str(&raw_json)?;
-            let obj = val.as_object();
-            out.push(NodeOverrideSummary {
-                scope,
-                scope_kind: obj
-                    .and_then(|o| json_str(o, "scope_kind"))
-                    .map(ToString::to_string),
-                name,
-                stats: obj.map(extract_passive_clean_stats).unwrap_or_default(),
-                override_skill: obj.and_then(|o| json_u32(o, "override_skill")),
-            });
-        }
-        Ok(out)
+        rows.into_iter()
+            .map(|raw| {
+                let row = decode_entity_row(raw)?;
+                let obj = row.json.as_object();
+                Ok(NodeOverrideSummary {
+                    scope_kind: obj.and_then(|o| json_string(o, "scope_kind")),
+                    stats: obj.map(extract_passive_clean_stats).unwrap_or_default(),
+                    override_skill: obj.and_then(|o| json_u32(o, "override_skill")),
+                    scope: row.scope,
+                    name: row.name,
+                })
+            })
+            .collect()
     }
 
     fn extract_unlock_constraint(
@@ -962,74 +592,36 @@ impl IndexDb {
         let Some(uc) = obj.get("unlockConstraint").and_then(JsonValue::as_object) else {
             return Ok(None);
         };
-        let ascendancy = json_str(uc, "ascendancy").map(ToString::to_string);
-        let mut req_ids: Vec<u32> = Vec::new();
-        if let Some(arr) = uc.get("nodes").and_then(JsonValue::as_array) {
-            for val in arr {
-                let req_id = match val {
-                    JsonValue::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()),
-                    JsonValue::String(s) => s.parse::<u32>().ok(),
-                    _ => None,
-                };
-                if let Some(rid) = req_id {
-                    req_ids.push(rid);
-                }
-            }
-        }
-        let mut names_by_id: HashMap<u32, String> = HashMap::with_capacity(req_ids.len());
-        if !req_ids.is_empty() {
-            let fetched = self.fetch_passive_rows_batch(&req_ids, &[""])?;
-            for ((nid, _), row) in fetched {
-                names_by_id.insert(nid, row.name);
-            }
-            let missing: Vec<u32> = req_ids
-                .iter()
-                .copied()
-                .filter(|id| !names_by_id.contains_key(id))
-                .collect();
-            if !missing.is_empty() {
-                let mut vstmt = self.connection().prepare_cached(
-                    "SELECT name, json FROM entities \
-                     WHERE kind = 'passive' AND scope = '' AND json LIKE '%\"variantEffects\"%'",
-                )?;
-                let vrows = vstmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-                for row in vrows {
-                    let (parent_name, json_str) = row?;
-                    if let Ok(val) = serde_json::from_str::<JsonValue>(&json_str)
-                        && let Some(veffs) = val.get("variantEffects").and_then(JsonValue::as_array)
-                    {
-                        for eff in veffs {
-                            if let Some(eid) = eff
-                                .get("effect")
-                                .and_then(JsonValue::as_u64)
-                                .and_then(|x| u32::try_from(x).ok())
-                                && missing.contains(&eid)
-                            {
-                                let vname = eff
-                                    .get("variant_name")
-                                    .and_then(JsonValue::as_str)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| parent_name.clone());
-                                names_by_id.insert(eid, vname);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let required_nodes = req_ids
+        let mut required_nodes = Vec::new();
+        for id in uc
+            .get("nodes")
+            .and_then(JsonValue::as_array)
             .into_iter()
-            .map(|id| UnlockRequirementNode {
-                name: names_by_id.get(&id).cloned(),
-                id,
-            })
-            .collect();
+            .flatten()
+            .filter_map(value_as_u32)
+        {
+            let name = match self.get_entity("passive", &id.to_string(), "")? {
+                Some(row) => Some(row.name),
+                None => self.variant_effect_name(id)?,
+            };
+            required_nodes.push(UnlockRequirementNode { id, name });
+        }
         Ok(Some(UnlockConstraintInfo {
-            ascendancy,
+            ascendancy: json_string(uc, "ascendancy"),
             required_nodes,
         }))
+    }
+
+    /// Names a variant effect that has no passive row of its own, falling back to its parent node.
+    fn variant_effect_name(&self, effect_id: u32) -> Result<Option<String>> {
+        let rows = self.rows(
+            "SELECT COALESCE(NULLIF(json_extract(eff.value, '$.variant_name'), ''), e.name) \
+             FROM entities e, json_each(e.json, '$.variantEffects') eff \
+             WHERE e.kind = 'passive' AND e.scope = '' AND e.json LIKE '%\"variantEffects\"%' \
+               AND json_extract(eff.value, '$.effect') = ?1",
+            [effect_id],
+        )?;
+        Ok(rows.into_iter().next().map(|(name,)| name))
     }
 
     fn extract_variants(
@@ -1037,55 +629,27 @@ impl IndexDb {
         id_str: &str,
         obj: &JsonMap<String, JsonValue>,
     ) -> Result<Vec<NodeVariantInfo>> {
-        let Some(arr) = obj.get("variantEffects").and_then(JsonValue::as_array) else {
-            return Ok(Vec::new());
-        };
-        let mut cov_by_scope: HashMap<String, Vec<CoverageRow>> = HashMap::new();
-        {
-            let mut stmt = self.connection().prepare_cached(
-                "SELECT kind, id, scope, line, status FROM coverage \
-                 WHERE kind = 'passive' AND id = ?1 AND scope >= 'variant:' AND scope < 'variant;' \
-                 ORDER BY rowid",
-            )?;
-            let rows = stmt.query_map(params![id_str], super::map_coverage_row)?;
-            for row in rows {
-                let cov = row?;
-                cov_by_scope.entry(cov.scope.clone()).or_default().push(cov);
-            }
-        }
         let mut out = Vec::new();
-        for eff in arr {
-            let Some(eff_obj) = eff.as_object() else {
-                continue;
-            };
+        for eff_obj in obj
+            .get("variantEffects")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(JsonValue::as_object)
+        {
             let Some(effect_id) = json_u32(eff_obj, "effect") else {
                 continue;
             };
-            let granted_skill_name = eff_obj
-                .get("grantedSkill")
-                .and_then(JsonValue::as_object)
-                .and_then(|gs| json_str(gs, "typeLine"))
-                .map(ToString::to_string);
-            let stats = eff_obj
-                .get("stats")
-                .and_then(JsonValue::as_array)
-                .map(|sarr| {
-                    sarr.iter()
-                        .filter_map(JsonValue::as_str)
-                        .map(clean_skilltree_stat_text)
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let vscope = format!("variant:{effect_id}");
-            let cov_rows = cov_by_scope.remove(&vscope).unwrap_or_default();
-            let (coverage_status, coverage_counts) = summarize_coverage(&cov_rows);
-            let coverage_lines = cov_rows.into_iter().map(CoverageLine::from).collect();
-
+            let coverage_lines =
+                self.entity_coverage("passive", id_str, &format!("variant:{effect_id}"))?;
+            let (coverage_status, coverage_counts) = summarize_coverage(&coverage_lines);
             out.push(NodeVariantInfo {
                 effect_id,
-                granted_skill_name,
-                stats,
+                granted_skill_name: eff_obj
+                    .get("grantedSkill")
+                    .and_then(JsonValue::as_object)
+                    .and_then(|gs| json_string(gs, "typeLine")),
+                stats: extract_passive_clean_stats(eff_obj),
                 coverage_status,
                 coverage_counts,
                 coverage_lines,
@@ -1096,46 +660,20 @@ impl IndexDb {
     }
 }
 
-fn build_query_hit_with_coverage(
-    kind: String,
-    id: String,
-    name: String,
-    scope: String,
-    score: f64,
-    json_val: &JsonValue,
-    cov_rows: Vec<CoverageRow>,
-) -> QueryHit {
-    let (coverage_status, coverage_counts) = summarize_coverage(&cov_rows);
-    let coverage_lines = cov_rows.into_iter().map(CoverageLine::from).collect();
-    let tags = extract_entity_tags(&kind, &scope, json_val);
-    let stats = extract_entity_stats(&kind, json_val);
-    let metadata = build_entity_metadata(&kind, json_val);
-
+fn build_query_hit(row: EntityRow, score: f64, coverage_lines: Vec<CoverageLine>) -> QueryHit {
+    let (coverage_status, coverage_counts) = summarize_coverage(&coverage_lines);
     QueryHit {
-        kind,
-        id,
-        name,
-        scope,
+        tags: extract_entity_tags(&row.kind, &row.scope, &row.json),
+        stats: extract_entity_stats(&row.kind, &row.json),
+        metadata: build_entity_metadata(&row.kind, &row.json),
+        kind: row.kind,
+        id: row.id,
+        name: row.name,
+        scope: row.scope,
         score: round_score(score),
-        tags,
-        stats,
         coverage_status,
         coverage_counts,
         coverage_lines,
-        metadata,
-    }
-}
-
-fn entity_to_match_ref(node_id: u32, row: EntityRow) -> NodeMatchRef {
-    NodeMatchRef {
-        node_id,
-        name: row.name,
-        scope: row.scope,
-        passive_kind: row
-            .json
-            .as_object()
-            .map(|o| classify_passive_kind(o).to_string())
-            .unwrap_or_else(|| "small".to_string()),
     }
 }
 
@@ -1155,6 +693,19 @@ pub(crate) fn json_str<'a>(obj: &'a JsonMap<String, JsonValue>, key: &str) -> Op
     obj.get(key)
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
+}
+
+fn json_string(obj: &JsonMap<String, JsonValue>, key: &str) -> Option<String> {
+    json_str(obj, key).map(ToString::to_string)
+}
+
+/// Reads a node ID that GGG and PoB2 exports write either as a number or as a numeric string.
+pub(crate) fn value_as_u32(value: &JsonValue) -> Option<u32> {
+    match value {
+        JsonValue::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+        JsonValue::String(s) => s.parse().ok(),
+        _ => None,
+    }
 }
 
 fn json_u32(obj: &JsonMap<String, JsonValue>, key: &str) -> Option<u32> {
@@ -1220,6 +771,10 @@ pub(crate) fn classify_passive_kind(obj: &JsonMap<String, JsonValue>) -> &'stati
     } else {
         "small"
     }
+}
+
+fn row_passive_kind(row: &EntityRow) -> &'static str {
+    row.json.as_object().map_or("small", classify_passive_kind)
 }
 
 fn passive_priority(json_val: &JsonValue) -> u8 {

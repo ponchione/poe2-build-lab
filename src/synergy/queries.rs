@@ -39,7 +39,8 @@ const fn q_def(
     }
 }
 
-pub(crate) const SAVED_MECHANIC_QUERIES: &[SavedMechanicQuery] = &[
+/// All built-in saved SQLite/FTS5 mechanic queries.
+pub const SAVED_MECHANIC_QUERIES: &[SavedMechanicQuery] = &[
     q(
         "armour-break",
         "Armour Break",
@@ -290,11 +291,6 @@ pub(crate) const SAVED_MECHANIC_QUERIES: &[SavedMechanicQuery] = &[
         &["command skill", "minion command"],
     ),
 ];
-
-/// Returns all built-in saved SQLite/FTS5 mechanic queries.
-pub fn saved_mechanic_queries() -> &'static [SavedMechanicQuery] {
-    SAVED_MECHANIC_QUERIES
-}
 
 /// Resolves a user-provided mechanic string against the saved queries by ID, label, or alias.
 pub fn resolve_saved_mechanic(term: &str) -> Option<&'static SavedMechanicQuery> {

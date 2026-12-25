@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::db::{CoverageRow, CoverageStatusCounts};
+use crate::db::{CoverageLine, CoverageStatusCounts};
 use crate::pob::headline::ReportDetail;
 
 /// Maximum stat lines retained per hit in [`QueryHeadlineReport`].
@@ -38,22 +38,6 @@ impl CoverageOverallStatus {
     }
 }
 
-/// Single line of PoB2 parse coverage recorded in `data/poe2.db`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CoverageLine {
-    pub line: String,
-    pub status: String,
-}
-
-impl From<CoverageRow> for CoverageLine {
-    fn from(row: CoverageRow) -> Self {
-        Self {
-            line: row.line,
-            status: row.status,
-        }
-    }
-}
-
 impl std::ops::AddAssign<&CoverageStatusCounts> for CoverageStatusCounts {
     fn add_assign(&mut self, other: &CoverageStatusCounts) {
         self.full += other.full;
@@ -76,16 +60,11 @@ impl CoverageStatusCounts {
     }
 }
 
-/// Computes overall coverage status and per-status counts from coverage rows.
-pub fn summarize_coverage(rows: &[CoverageRow]) -> (CoverageOverallStatus, CoverageStatusCounts) {
+/// Computes overall coverage status and per-status counts from coverage lines.
+pub fn summarize_coverage(lines: &[CoverageLine]) -> (CoverageOverallStatus, CoverageStatusCounts) {
     let mut counts = CoverageStatusCounts::default();
-    for row in rows {
-        match row.status.as_str() {
-            "full" => counts.full += 1,
-            "partial" => counts.partial += 1,
-            "none" => counts.none += 1,
-            _ => {}
-        }
+    for line in lines {
+        counts.record(&line.status);
     }
     (counts.overall_status(), counts)
 }

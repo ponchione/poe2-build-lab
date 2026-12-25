@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -129,15 +129,13 @@ impl PobTreeJson {
 
     pub fn ascendancy_name_to_internal_id(&self) -> HashMap<String, String> {
         let mut map = HashMap::new();
-        for cls in &self.classes {
-            for asc in &cls.ascendancies {
-                if let Some(ref internal) = asc.internal_id {
-                    if !asc.name.is_empty() {
-                        map.insert(asc.name.clone(), internal.clone());
-                    }
-                    if !asc.id.is_empty() {
-                        map.insert(asc.id.clone(), internal.clone());
-                    }
+        for asc in self.classes.iter().flat_map(|cls| &cls.ascendancies) {
+            let Some(internal) = &asc.internal_id else {
+                continue;
+            };
+            for key in [&asc.name, &asc.id] {
+                if !key.is_empty() {
+                    map.insert(key.clone(), internal.clone());
                 }
             }
         }
@@ -161,13 +159,10 @@ impl PobTreeJson {
     }
 
     pub fn numeric_nodes(&self) -> BTreeMap<u32, &PobTreeNode> {
-        let mut out = BTreeMap::new();
-        for (k, node) in &self.nodes {
-            if let Ok(id) = k.parse::<u32>() {
-                out.insert(id, node);
-            }
-        }
-        out
+        self.nodes
+            .iter()
+            .filter_map(|(key, node)| Some((key.parse().ok()?, node)))
+            .collect()
     }
 
     pub fn multiple_choice_parents(
@@ -194,26 +189,16 @@ impl PobTreeJson {
 
 /// Extract granted passive skill points from stat lines such as `"Grants 4 Passive Skill Point"`.
 pub fn parse_granted_passive_points_from_stats(stats: &[String]) -> Option<u32> {
-    for line in stats {
+    stats.iter().find_map(|line| {
         let trimmed = line.trim();
         let rest = trimmed
             .strip_prefix("Grants ")
-            .or_else(|| trimmed.strip_prefix("grants "));
-        let Some(rest) = rest else {
-            continue;
-        };
-        let mut parts = rest.split_whitespace();
-        let Some(num_tok) = parts.next() else {
-            continue;
-        };
-        let tail = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-        if tail.starts_with("passive skill point")
-            && let Ok(val) = num_tok.parse::<u32>()
-        {
-            return Some(val);
-        }
-    }
-    None
+            .or_else(|| trimmed.strip_prefix("grants "))?;
+        let mut words = rest.split_whitespace();
+        let points = words.next()?.parse().ok()?;
+        let tail = words.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        tail.starts_with("passive skill point").then_some(points)
+    })
 }
 
 /// Reconcile a `SkilltreeExport` loaded from `poe2-skilltree-export/data.json` with PoB2's
@@ -222,13 +207,12 @@ pub(super) fn reconcile_skilltree_export(skilltree: &mut SkilltreeExport, pob: &
     let numeric = pob.numeric_nodes();
     let asc_map = pob.ascendancy_name_to_internal_id();
     let mc_parents = pob.multiple_choice_parents(&numeric);
-    let valid_ids: HashSet<u32> = numeric.keys().copied().collect();
 
-    let mut incoming: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut incoming: HashMap<u32, Vec<String>> = HashMap::new();
     for (&u, pnode) in &numeric {
         for conn in &pnode.connections {
-            if conn.id != u && valid_ids.contains(&conn.id) {
-                incoming.entry(conn.id).or_default().push(u);
+            if conn.id != u && numeric.contains_key(&conn.id) {
+                incoming.entry(conn.id).or_default().push(u.to_string());
             }
         }
     }
@@ -240,117 +224,111 @@ pub(super) fn reconcile_skilltree_export(skilltree: &mut SkilltreeExport, pob: &
         let Some(obj) = val.as_object() else {
             return false;
         };
-        if obj.get("id").is_none_or(JsonValue::is_null) {
-            return true;
-        }
-        k.parse::<u32>().is_ok_and(|id| valid_ids.contains(&id))
+        obj.get("id").is_none_or(JsonValue::is_null)
+            || k.parse().is_ok_and(|id: u32| numeric.contains_key(&id))
     });
 
-    for (&nid, pnode) in &numeric {
-        let key = nid.to_string();
-        let out_ids: Vec<JsonValue> = pnode
+    for (&nid, &pnode) in &numeric {
+        let mut obj = match skilltree.nodes.remove(&nid.to_string()) {
+            Some(JsonValue::Object(mut obj)) => {
+                for (key, flag) in [
+                    ("isFree", pnode.is_free_allocate),
+                    ("isMultipleChoice", pnode.is_multiple_choice),
+                    ("isMultipleChoiceOption", pnode.is_multiple_choice_option),
+                    ("isMultipleChoiceVariant", pnode.is_multiple_choice_variant),
+                ] {
+                    obj.insert(key.to_string(), json!(flag));
+                }
+                if !pnode.is_multiple_choice_variant {
+                    obj.remove("variantEffects");
+                }
+                obj
+            }
+            _ => pob_only_node(pob, nid, pnode, &asc_map),
+        };
+        let out_ids: Vec<String> = pnode
             .connections
             .iter()
-            .filter(|c| c.id != nid && valid_ids.contains(&c.id))
-            .map(|c| json!(c.id.to_string()))
+            .filter(|c| c.id != nid && numeric.contains_key(&c.id))
+            .map(|c| c.id.to_string())
             .collect();
-        let in_ids: Vec<JsonValue> = incoming
-            .get(&nid)
-            .map(|vs| vs.iter().map(|v| json!(v.to_string())).collect())
-            .unwrap_or_default();
+        obj.insert("out".to_string(), json!(out_ids));
+        obj.insert(
+            "in".to_string(),
+            json!(incoming.remove(&nid).unwrap_or_default()),
+        );
+        if let Some(pid) = mc_parents.get(&nid) {
+            obj.insert("multipleChoiceParent".to_string(), json!(pid));
+        }
+        skilltree
+            .nodes
+            .insert(nid.to_string(), JsonValue::Object(obj));
+    }
+}
 
-        if let Some(JsonValue::Object(obj)) = skilltree.nodes.get_mut(&key) {
-            obj.insert("out".to_string(), JsonValue::Array(out_ids));
-            obj.insert("in".to_string(), JsonValue::Array(in_ids));
-            obj.insert("isFree".to_string(), json!(pnode.is_free_allocate));
-            obj.insert(
-                "isMultipleChoice".to_string(),
-                json!(pnode.is_multiple_choice),
-            );
-            obj.insert(
-                "isMultipleChoiceOption".to_string(),
-                json!(pnode.is_multiple_choice_option),
-            );
-            obj.insert(
-                "isMultipleChoiceVariant".to_string(),
-                json!(pnode.is_multiple_choice_variant),
-            );
-            if !pnode.is_multiple_choice_variant {
-                obj.remove("variantEffects");
-            }
-            if let Some(&pid) = mc_parents.get(&nid) {
-                obj.insert("multipleChoiceParent".to_string(), json!(pid));
-            }
-        } else {
-            let mut obj = JsonMap::new();
-            let sid = pnode
-                .string_id
-                .clone()
-                .unwrap_or_else(|| format!("pob_node_{nid}"));
-            obj.insert("id".to_string(), json!(sid));
-            obj.insert("skill".to_string(), json!(nid));
-            obj.insert("name".to_string(), json!(pnode.name));
-            if let Some(ref aname) = pnode.ascendancy_name
-                && let Some(aid) = asc_map.get(aname)
-            {
-                obj.insert("ascendancyId".to_string(), json!(aid));
-            }
-            for (flag, key) in [
-                (pnode.is_ascendancy_start, "isAscendancyStart"),
-                (pnode.is_notable, "isNotable"),
-                (pnode.is_keystone, "isKeystone"),
-                (pnode.is_jewel_socket, "isJewelSocket"),
-                (pnode.is_only_image, "isMastery"),
-                (pnode.is_attribute, "isGenericAttribute"),
-                (pnode.is_free_allocate, "isFree"),
-                (pnode.is_multiple_choice, "isMultipleChoice"),
-                (pnode.is_multiple_choice_option, "isMultipleChoiceOption"),
-            ] {
-                if flag {
-                    obj.insert(key.to_string(), json!(true));
-                }
-            }
-            if let Some(&pid) = mc_parents.get(&nid) {
-                obj.insert("multipleChoiceParent".to_string(), json!(pid));
-            }
-            if pnode.is_multiple_choice_variant {
-                obj.insert("isMultipleChoiceVariant".to_string(), json!(true));
-                let ve: Vec<JsonValue> = pnode
-                    .variant_options()
-                    .into_iter()
-                    .map(|opt| {
-                        json!({
-                            "effect": opt.effect_id,
-                            "name": opt.name,
-                            "stats": opt.stats,
-                        })
-                    })
-                    .collect();
-                obj.insert("variantEffects".to_string(), JsonValue::Array(ve));
-            }
-            if let Some(pts) = parse_granted_passive_points_from_stats(&pnode.stats) {
-                obj.insert("grantedPassivePoints".to_string(), json!(pts));
-            }
-            obj.insert("stats".to_string(), json!(pnode.stats));
-            if !pnode.recipe.is_empty() {
-                obj.insert("recipe".to_string(), json!(pnode.recipe));
-            }
-            if let Some(g) = pnode.group {
-                obj.insert("group".to_string(), json!(g));
-            }
-            if let Some(o) = pnode.orbit {
-                obj.insert("orbit".to_string(), json!(o));
-            }
-            if let Some(oi) = pnode.orbit_index {
-                obj.insert("orbitIndex".to_string(), json!(oi));
-            }
-            if let Some((x, y)) = pob.node_position(pnode) {
-                obj.insert("x".to_string(), json!(x));
-                obj.insert("y".to_string(), json!(y));
-            }
-            obj.insert("out".to_string(), JsonValue::Array(out_ids));
-            obj.insert("in".to_string(), JsonValue::Array(in_ids));
-            skilltree.nodes.insert(key, JsonValue::Object(obj));
+/// Builds a `data.json`-shaped payload for a node that only PoB2's tree has.
+fn pob_only_node(
+    pob: &PobTreeJson,
+    nid: u32,
+    pnode: &PobTreeNode,
+    asc_map: &HashMap<String, String>,
+) -> JsonMap<String, JsonValue> {
+    let mut obj = JsonMap::new();
+    let sid = pnode
+        .string_id
+        .clone()
+        .unwrap_or_else(|| format!("pob_node_{nid}"));
+    obj.insert("id".to_string(), json!(sid));
+    obj.insert("skill".to_string(), json!(nid));
+    obj.insert("name".to_string(), json!(pnode.name));
+    obj.insert("stats".to_string(), json!(pnode.stats));
+    for (key, flag) in [
+        ("isAscendancyStart", pnode.is_ascendancy_start),
+        ("isNotable", pnode.is_notable),
+        ("isKeystone", pnode.is_keystone),
+        ("isJewelSocket", pnode.is_jewel_socket),
+        ("isMastery", pnode.is_only_image),
+        ("isGenericAttribute", pnode.is_attribute),
+        ("isFree", pnode.is_free_allocate),
+        ("isMultipleChoice", pnode.is_multiple_choice),
+        ("isMultipleChoiceOption", pnode.is_multiple_choice_option),
+        ("isMultipleChoiceVariant", pnode.is_multiple_choice_variant),
+    ] {
+        if flag {
+            obj.insert(key.to_string(), json!(true));
         }
     }
+    let asc_id = pnode.ascendancy_name.as_ref().and_then(|n| asc_map.get(n));
+    if let Some(asc_id) = asc_id {
+        obj.insert("ascendancyId".to_string(), json!(asc_id));
+    }
+    if pnode.is_multiple_choice_variant {
+        let effects: Vec<JsonValue> = pnode
+            .variant_options()
+            .into_iter()
+            .map(|opt| json!({"effect": opt.effect_id, "name": opt.name, "stats": opt.stats}))
+            .collect();
+        obj.insert("variantEffects".to_string(), json!(effects));
+    }
+    if !pnode.recipe.is_empty() {
+        obj.insert("recipe".to_string(), json!(pnode.recipe));
+    }
+    for (key, value) in [
+        (
+            "grantedPassivePoints",
+            parse_granted_passive_points_from_stats(&pnode.stats),
+        ),
+        ("group", pnode.group),
+        ("orbit", pnode.orbit),
+        ("orbitIndex", pnode.orbit_index),
+    ] {
+        if let Some(value) = value {
+            obj.insert(key.to_string(), json!(value));
+        }
+    }
+    if let Some((x, y)) = pob.node_position(pnode) {
+        obj.insert("x".to_string(), json!(x));
+        obj.insert("y".to_string(), json!(y));
+    }
+    obj
 }

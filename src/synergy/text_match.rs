@@ -1,3 +1,5 @@
+use crate::ingest::push_unique;
+
 pub(super) fn strip_support_restriction_sentences(lower: &str) -> String {
     lower
         .split(['.', ';'])
@@ -264,10 +266,7 @@ pub(super) fn extract_custom_match_terms(raw: &str) -> Vec<String> {
     let cleaned = lower.replace(['"', '*'], "");
     for tok in cleaned.split(|c: char| !c.is_alphanumeric()) {
         if tok.len() >= 2 && !matches!(tok, "and" | "or" | "of" | "the" | "to" | "on" | "in") {
-            let s = tok.to_string();
-            if !terms.contains(&s) {
-                terms.push(s);
-            }
+            push_unique(&mut terms, tok);
         }
     }
     if terms.is_empty() && !cleaned.trim().is_empty() {

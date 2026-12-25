@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "radar-live")]
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ pub const DEFAULT_LEAGUE: &str = "Conquerors of Wraeclast";
 const DEFAULT_POE_NINJA_BASE_URL: &str = "https://poe.ninja";
 
 #[cfg(feature = "radar-live")]
-const DEFAULT_CACHE_TTL_SECS: u64 = 300;
+const CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[cfg(feature = "radar-live")]
 const RADAR_USER_AGENT: &str = "poe2-build-lab/0.1.0 (local PoE 2 build-crafting toolkit)";
@@ -269,45 +269,6 @@ pub struct ExchangeRawItem {
     pub category: String,
 }
 
-struct RadarQueryCtx {
-    live_feature_enabled: bool,
-    league: String,
-    skill_query: Option<String>,
-    unique_query: Option<String>,
-    local_matches: LocalIndexLookup,
-    api_shape_notes: Vec<String>,
-}
-
-impl RadarQueryCtx {
-    fn into_report(
-        self,
-        status: RadarStatus,
-        build_ladder: Option<LadderSnapshot>,
-        economy: Option<EconomySnapshot>,
-        warnings: Vec<String>,
-    ) -> RadarReport {
-        RadarReport {
-            status,
-            live_feature_enabled: self.live_feature_enabled,
-            league: self.league,
-            skill_query: self.skill_query,
-            unique_query: self.unique_query,
-            local_matches: self.local_matches,
-            build_ladder,
-            economy,
-            api_shape_notes: self.api_shape_notes,
-            warnings,
-        }
-    }
-}
-
-struct RadarPayloads<'a> {
-    build_state: Option<&'a BuildIndexStatePayload>,
-    exchange_overviews: &'a BTreeMap<String, ExchangeOverviewPayload>,
-    ladder_source: &'a str,
-    economy_source: &'a str,
-}
-
 /// Runs `poe2lab radar`, cross-referencing `data/poe2.db` and (when enabled & reachable)
 /// querying `poe.ninja`'s PoE 2 v1.0 endpoints with clean offline/degraded fallback (§6.11, Q11).
 pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarReport> {
@@ -330,16 +291,20 @@ pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarRep
         skill_query.as_deref(),
         unique_query.as_deref(),
     );
-    let ctx = RadarQueryCtx {
+    let mut report = RadarReport {
+        status: RadarStatus::Offline,
         live_feature_enabled: cfg!(feature = "radar-live"),
         league,
         skill_query,
         unique_query,
         local_matches,
+        build_ladder: None,
+        economy: None,
         api_shape_notes: vec![
             "Q11 PoE 2 poe.ninja endpoints: /poe2/api/data/build-index-state (league totals & class/ascendancy popularity) and /poe2/api/economy/exchange/current/overview (Currency Exchange pricing).".to_string(),
             "Per-skill character search on poe.ninja is closed/undocumented for third-party APIs; stash-tab unique equipment pricing is currently unpopulated on PoE 2 exchange.".to_string(),
         ],
+        warnings: Vec::new(),
     };
 
     if let Some(snapshot_path) = opts.snapshot.as_deref() {
@@ -352,89 +317,70 @@ pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarRep
                 snapshot_path.display()
             )
         })?;
-        return Ok(assemble_from_payloads(
-            RadarStatus::Snapshot,
-            ctx,
-            RadarPayloads {
-                build_state: bundle.build_index_state.as_ref(),
-                exchange_overviews: &bundle.exchange_overviews,
-                ladder_source: "snapshot",
-                economy_source: "snapshot",
-            },
-            Vec::new(),
-        ));
+        report.status = RadarStatus::Snapshot;
+        apply_payloads(&mut report, &bundle, "snapshot", "snapshot");
+    } else if opts.offline {
+        report.warnings.push(
+            "Offline mode requested (--offline); skipped live poe.ninja HTTP queries.".to_string(),
+        );
+    } else {
+        #[cfg(feature = "radar-live")]
+        fetch_live_or_degraded(paths, opts, &mut report);
+        #[cfg(not(feature = "radar-live"))]
+        report.warnings.push(
+            "Built without optional 'radar-live' feature (reqwest); running in clean offline mode. Rebuild with `--features radar-live` to query live poe.ninja endpoints.".to_string(),
+        );
     }
-
-    if opts.offline || !ctx.live_feature_enabled {
-        let warning = if opts.offline {
-            "Offline mode requested (--offline); skipped live poe.ninja HTTP queries."
-        } else {
-            "Built without optional 'radar-live' feature (reqwest); running in clean offline mode. Rebuild with `--features radar-live` to query live poe.ninja endpoints."
-        };
-        return Ok(ctx.into_report(RadarStatus::Offline, None, None, vec![warning.to_string()]));
-    }
-
-    #[cfg(feature = "radar-live")]
-    {
-        Ok(fetch_live_or_degraded(paths, opts, ctx))
-    }
-
-    #[cfg(not(feature = "radar-live"))]
-    unreachable!("handled by !live_feature_enabled branch above")
+    Ok(report)
 }
 
-fn assemble_from_payloads(
-    base_status: RadarStatus,
-    ctx: RadarQueryCtx,
-    payloads: RadarPayloads<'_>,
-    mut warnings: Vec<String>,
-) -> RadarReport {
-    let build_ladder = payloads.build_state.and_then(|payload| {
-        let parsed = parse_build_index_state(
+/// Fills the ladder and economy sections of `report` from `bundle`, downgrading a non-snapshot
+/// status to `Degraded` when a requested section is missing.
+fn apply_payloads(
+    report: &mut RadarReport,
+    bundle: &RadarSnapshotBundle,
+    ladder_source: &str,
+    economy_source: &str,
+) {
+    if let Some(payload) = &bundle.build_index_state {
+        report.build_ladder = parse_build_index_state(
             payload,
-            &ctx.league,
-            ctx.skill_query.as_deref(),
-            payloads.ladder_source,
+            &report.league,
+            report.skill_query.as_deref(),
+            ladder_source,
         );
-        if parsed.is_none() {
-            warnings.push(format!(
+        if report.build_ladder.is_none() {
+            report.warnings.push(format!(
                 "League '{}' not found in poe.ninja build-index-state (available leagues may differ or not yet be indexed).",
-                ctx.league
+                report.league
             ));
         }
-        parsed
-    });
-
-    let economy = (!payloads.exchange_overviews.is_empty()).then(|| {
-        parse_exchange_overviews(
-            payloads.exchange_overviews,
-            ctx.skill_query.as_deref(),
-            ctx.unique_query.as_deref(),
-            payloads.economy_source,
-        )
-    });
-
-    if let (Some(econ), Some(uq)) = (&economy, ctx.unique_query.as_deref())
-        && econ.matched_items.is_empty()
-    {
-        warnings.push(format!(
-            "No live poe.ninja Currency Exchange pricing matched '{uq}'; PoE 2 unique equipment pricing is currently {}.",
-            econ.unique_pricing_status
-        ));
     }
 
-    let status = if base_status == RadarStatus::Snapshot {
-        RadarStatus::Snapshot
-    } else if base_status == RadarStatus::Degraded
-        || (build_ladder.is_none() && economy.is_none())
-        || (!warnings.is_empty() && (build_ladder.is_none() || economy.is_none()))
-    {
-        RadarStatus::Degraded
-    } else {
-        base_status
-    };
+    if !bundle.exchange_overviews.is_empty() {
+        let economy = parse_exchange_overviews(
+            &bundle.exchange_overviews,
+            report.skill_query.as_deref(),
+            report.unique_query.as_deref(),
+            economy_source,
+        );
+        if let Some(uq) = &report.unique_query
+            && economy.matched_items.is_empty()
+        {
+            report.warnings.push(format!(
+                "No live poe.ninja Currency Exchange pricing matched '{uq}'; PoE 2 unique equipment pricing is currently {}.",
+                economy.unique_pricing_status
+            ));
+        }
+        report.economy = Some(economy);
+    }
 
-    ctx.into_report(status, build_ladder, economy, warnings)
+    let (no_ladder, no_economy) = (report.build_ladder.is_none(), report.economy.is_none());
+    if report.status != RadarStatus::Snapshot
+        && ((no_ladder && no_economy) || (!report.warnings.is_empty() && (no_ladder || no_economy)))
+    {
+        report.status = RadarStatus::Degraded;
+    }
 }
 
 fn parse_build_index_state(
@@ -465,17 +411,16 @@ fn parse_build_index_state(
             .then_with(|| a.class_name.cmp(&b.class_name))
     });
 
-    let matching_classes: Vec<ClassShare> = match skill_query {
-        Some(q) => {
-            let needle = q.trim().to_ascii_lowercase();
-            class_distribution
-                .iter()
-                .filter(|c| c.class_name.to_ascii_lowercase().contains(&needle))
-                .cloned()
-                .collect()
-        }
-        None => Vec::new(),
-    };
+    let needle = skill_query.map(|q| q.trim().to_ascii_lowercase());
+    let matching_classes = class_distribution
+        .iter()
+        .filter(|c| {
+            needle
+                .as_ref()
+                .is_some_and(|n| c.class_name.to_ascii_lowercase().contains(n))
+        })
+        .cloned()
+        .collect();
 
     Some(LadderSnapshot {
         league_name: entry.league_name.clone(),
@@ -498,92 +443,61 @@ pub fn parse_exchange_overviews(
     unique_query: Option<&str>,
     source: &str,
 ) -> EconomySnapshot {
-    let anchor_payload = overviews
+    let is_populated =
+        |p: &&ExchangeOverviewPayload| !p.core.primary.is_empty() && !p.lines.is_empty();
+    let anchor = overviews
         .get("Currency")
-        .filter(|p| !p.core.primary.is_empty() && !p.lines.is_empty())
-        .or_else(|| {
-            overviews
-                .values()
-                .find(|p| !p.core.primary.is_empty() && !p.lines.is_empty())
-        });
-    let (primary_currency, secondary_currency) = if let Some(anchor) = anchor_payload {
-        (
-            anchor.core.primary.clone(),
-            if anchor.core.secondary.is_empty() {
-                "exalted".to_string()
-            } else {
-                anchor.core.secondary.clone()
-            },
-        )
-    } else {
-        ("divine".to_string(), "exalted".to_string())
-    };
+        .filter(is_populated)
+        .or_else(|| overviews.values().find(is_populated));
+    let primary_currency = anchor.map_or("divine", |p| p.core.primary.as_str());
+    let secondary_currency = anchor
+        .map(|p| p.core.secondary.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("exalted");
     let mut rates: BTreeMap<String, f64> = BTreeMap::new();
-    let mut categories_queried: Vec<String> = Vec::new();
-    let mut all_lines: Vec<ExchangePriceLine> = Vec::new();
-    let mut unique_category_populated = false;
+    let mut matched_items: Vec<ExchangePriceLine> = Vec::new();
 
     for (cat, payload) in overviews {
-        categories_queried.push(cat.clone());
-        if anchor_payload.is_some()
-            && !payload.core.primary.is_empty()
-            && !payload.lines.is_empty()
-            && payload.core.primary.eq_ignore_ascii_case(&primary_currency)
-        {
-            for (k, &v) in &payload.core.rates {
-                rates.insert(k.clone(), round_2(v));
-            }
-        }
-        if cat.starts_with("Unique") && !payload.lines.is_empty() {
-            unique_category_populated = true;
+        let core = &payload.core;
+        if is_populated(&payload) && core.primary.eq_ignore_ascii_case(primary_currency) {
+            rates.extend(core.rates.iter().map(|(k, &v)| (k.clone(), round_2(v))));
         }
 
-        let mut item_meta: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
-        for item in &payload.items {
-            item_meta.insert(
-                item.id.as_str(),
-                (item.name.as_str(), item.category.as_str()),
-            );
-        }
-        for item in &payload.core.items {
-            item_meta
-                .entry(item.id.as_str())
-                .or_insert((item.name.as_str(), item.category.as_str()));
-        }
+        let item_meta: BTreeMap<&str, &ExchangeRawItem> = core
+            .items
+            .iter()
+            .rev()
+            .chain(&payload.items)
+            .map(|item| (item.id.as_str(), item))
+            .collect();
 
-        let ex_rate = payload.core.rates.get("exalted").copied();
-        let ch_rate = payload.core.rates.get("chaos").copied();
-        let prim = if payload.core.primary.is_empty() {
-            primary_currency.as_str()
+        let prim = if core.primary.is_empty() {
+            primary_currency
         } else {
-            payload.core.primary.as_str()
+            core.primary.as_str()
         };
-
-        let convert = |target_cur: &str, rate: Option<f64>, val: f64| {
-            if prim.eq_ignore_ascii_case(target_cur) {
+        let convert = |target: &str, val: f64| {
+            if prim.eq_ignore_ascii_case(target) {
                 Some(round_2(val))
             } else {
-                rate.map(|r| round_2(val * r))
+                core.rates.get(target).map(|r| round_2(val * r))
             }
         };
 
         for line in &payload.lines {
-            let (name, item_cat) = item_meta
-                .get(line.id.as_str())
-                .copied()
-                .unwrap_or((line.id.as_str(), cat.as_str()));
-            all_lines.push(ExchangePriceLine {
+            let meta = item_meta.get(line.id.as_str());
+            matched_items.push(ExchangePriceLine {
                 id: line.id.clone(),
-                name: name.to_string(),
-                category: if item_cat.is_empty() {
-                    cat.clone()
-                } else {
-                    item_cat.to_string()
-                },
+                name: meta.map_or(&line.id, |m| &m.name).clone(),
+                category: meta
+                    .map(|m| &m.category)
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or(cat)
+                    .clone(),
                 primary_value: round_4(line.primary_value),
                 primary_currency: prim.to_string(),
-                exalted_value: convert("exalted", ex_rate, line.primary_value),
-                chaos_value: convert("chaos", ch_rate, line.primary_value),
+                exalted_value: convert("exalted", line.primary_value),
+                chaos_value: convert("chaos", line.primary_value),
                 volume_primary_value: line.volume_primary_value.map(round_2),
                 change_pct: line
                     .sparkline
@@ -600,21 +514,13 @@ pub fn parse_exchange_overviews(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-
-    let mut matched_items: Vec<ExchangePriceLine> = if !filters.is_empty() {
-        all_lines
-            .into_iter()
-            .filter(|line| {
-                let name_low = line.name.to_ascii_lowercase();
-                let id_low = line.id.to_ascii_lowercase();
-                filters
-                    .iter()
-                    .any(|f| name_low.contains(f) || id_low.contains(f))
-            })
-            .collect()
-    } else {
-        all_lines
-    };
+    if !filters.is_empty() {
+        matched_items.retain(|line| {
+            let name = line.name.to_ascii_lowercase();
+            let id = line.id.to_ascii_lowercase();
+            filters.iter().any(|f| name.contains(f) || id.contains(f))
+        });
+    }
 
     matched_items.sort_by(|a, b| {
         b.volume_primary_value
@@ -625,19 +531,22 @@ pub fn parse_exchange_overviews(
     });
     matched_items.truncate(15);
 
-    let unique_pricing_status = if unique_category_populated {
-        "populated".to_string()
+    let unique_pricing_status = if overviews
+        .iter()
+        .any(|(cat, p)| cat.starts_with("Unique") && !p.lines.is_empty())
+    {
+        "populated"
     } else {
-        "unpopulated_on_poe2_exchange".to_string()
+        "unpopulated_on_poe2_exchange"
     };
 
     EconomySnapshot {
-        primary_currency,
-        secondary_currency,
+        primary_currency: primary_currency.to_string(),
+        secondary_currency: secondary_currency.to_string(),
         rates,
-        categories_queried,
+        categories_queried: overviews.keys().cloned().collect(),
         matched_items,
-        unique_pricing_status,
+        unique_pricing_status: unique_pricing_status.to_string(),
         source: source.to_string(),
     }
 }
@@ -676,12 +585,7 @@ fn lookup_local_index(
     skill_query: Option<&str>,
     unique_query: Option<&str>,
 ) -> LocalIndexLookup {
-    let db_path = db_override
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_db_path(paths));
-    if !db_path.exists() {
-        return LocalIndexLookup::default();
-    }
+    let db_path = db_override.map_or_else(|| default_db_path(paths), PathBuf::from);
     let Ok(db) = IndexDb::open_readonly(&db_path) else {
         return LocalIndexLookup::default();
     };
@@ -761,14 +665,11 @@ fn local_match_relevance_tier(query: &str, name: &str, id: &str) -> u8 {
 }
 
 #[cfg(feature = "radar-live")]
-fn read_fresh_cache(path: &Path, ttl: Duration) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?;
-    let age = SystemTime::now().duration_since(modified).ok()?;
-    if age > ttl {
-        return None;
-    }
-    fs::read_to_string(path).ok()
+fn read_fresh_cache(path: &Path) -> Option<String> {
+    let age = fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()?;
+    (age <= CACHE_TTL)
+        .then(|| fs::read_to_string(path).ok())
+        .flatten()
 }
 
 #[cfg(feature = "radar-live")]
@@ -780,11 +681,7 @@ fn write_cache_best_effort(path: &Path, body: &str) {
 }
 
 #[cfg(feature = "radar-live")]
-fn fetch_live_or_degraded(
-    paths: &WorkspacePaths,
-    opts: &RadarOptions,
-    ctx: RadarQueryCtx,
-) -> RadarReport {
+fn fetch_live_or_degraded(paths: &WorkspacePaths, opts: &RadarOptions, report: &mut RadarReport) {
     let base_url = opts
         .base_url
         .as_deref()
@@ -794,7 +691,6 @@ fn fetch_live_or_degraded(
         .cache_dir
         .clone()
         .unwrap_or_else(|| paths.root.join("data").join("cache").join("poe_ninja"));
-    let ttl = Duration::from_secs(DEFAULT_CACHE_TTL_SECS);
 
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(opts.timeout_secs.max(1)))
@@ -803,47 +699,38 @@ fn fetch_live_or_degraded(
     {
         Ok(c) => c,
         Err(err) => {
-            return ctx.into_report(
-                RadarStatus::Degraded,
-                None,
-                None,
-                vec![format!(
-                    "Failed to initialize HTTP client for poe.ninja radar: {err}"
-                )],
-            );
+            report.status = RadarStatus::Degraded;
+            report.warnings.push(format!(
+                "Failed to initialize HTTP client for poe.ninja radar: {err}"
+            ));
+            return;
         }
     };
 
-    let mut warnings = Vec::new();
-    let (mut used_live, mut used_cache, mut any_fetch_failed) = (false, false, false);
-
-    let ladder_url = format!("{base_url}/poe2/api/data/build-index-state");
-    let ladder_cache = cache_dir.join("build-index-state.json");
-    let (build_state, ladder_source): (Option<BuildIndexStatePayload>, &'static str) =
-        match fetch_json_cached(&client, &ladder_url, &ladder_cache, ttl, opts.no_cache) {
-            Ok((payload, from_cache)) => {
-                if from_cache {
-                    used_cache = true;
-                    (Some(payload), "cache")
-                } else {
-                    used_live = true;
-                    (Some(payload), "live")
-                }
-            }
-            Err(err) => {
-                any_fetch_failed = true;
-                warnings.push(format!(
-                    "poe.ninja build-index-state unavailable ({err}); degrading cleanly."
-                ));
-                (None, "unavailable")
-            }
-        };
+    let mut bundle = RadarSnapshotBundle::default();
+    let ladder_source = match fetch_json_cached(
+        &client,
+        &format!("{base_url}/poe2/api/data/build-index-state"),
+        &cache_dir.join("build-index-state.json"),
+        opts.no_cache,
+    ) {
+        Ok((payload, from_cache)) => {
+            bundle.build_index_state = Some(payload);
+            if from_cache { "cache" } else { "live" }
+        }
+        Err(err) => {
+            report.warnings.push(format!(
+                "poe.ninja build-index-state unavailable ({err}); degrading cleanly."
+            ));
+            "unavailable"
+        }
+    };
 
     let mut categories: Vec<&str> = vec!["Currency"];
-    if ctx.skill_query.is_some() || ctx.unique_query.is_some() {
+    if report.skill_query.is_some() || report.unique_query.is_some() {
         categories.extend(["LineageSupportGems", "UncutGems"]);
     }
-    if ctx.unique_query.is_some() {
+    if report.unique_query.is_some() {
         categories.extend([
             "UniqueArmour",
             "UniqueWeapon",
@@ -853,39 +740,24 @@ fn fetch_live_or_degraded(
         ]);
     }
 
-    let mut exchange_overviews = BTreeMap::new();
     let (mut econ_from_live, mut econ_from_cache) = (false, false);
-    let slug = sanitize_cache_key(&ctx.league);
-    let encoded_league = url_encode_query_component(&ctx.league);
+    let slug = sanitize_cache_key(&report.league);
+    let encoded_league = url_encode_query_component(&report.league);
 
     for cat in categories {
         let url = format!(
             "{base_url}/poe2/api/economy/exchange/current/overview?league={encoded_league}&type={cat}"
         );
         let cache_file = cache_dir.join(format!("exchange_{slug}_{cat}.json"));
-        match fetch_json_cached::<ExchangeOverviewPayload>(
-            &client,
-            &url,
-            &cache_file,
-            ttl,
-            opts.no_cache,
-        ) {
+        match fetch_json_cached(&client, &url, &cache_file, opts.no_cache) {
             Ok((payload, from_cache)) => {
-                if from_cache {
-                    econ_from_cache = true;
-                    used_cache = true;
-                } else {
-                    econ_from_live = true;
-                    used_live = true;
-                }
-                exchange_overviews.insert(cat.to_string(), payload);
+                econ_from_cache |= from_cache;
+                econ_from_live |= !from_cache;
+                bundle.exchange_overviews.insert(cat.to_string(), payload);
             }
-            Err(err) => {
-                any_fetch_failed = true;
-                warnings.push(format!(
-                    "poe.ninja exchange overview ({cat}) unavailable ({err}); degrading cleanly."
-                ));
-            }
+            Err(err) => report.warnings.push(format!(
+                "poe.ninja exchange overview ({cat}) unavailable ({err}); degrading cleanly."
+            )),
         }
     }
 
@@ -896,27 +768,14 @@ fn fetch_live_or_degraded(
         (false, false) => "unavailable",
     };
 
-    let base_status = if any_fetch_failed {
+    report.status = if !report.warnings.is_empty() {
         RadarStatus::Degraded
-    } else if used_live {
+    } else if ladder_source == "live" || econ_from_live {
         RadarStatus::Live
-    } else if used_cache {
-        RadarStatus::Cached
     } else {
-        RadarStatus::Degraded
+        RadarStatus::Cached
     };
-
-    assemble_from_payloads(
-        base_status,
-        ctx,
-        RadarPayloads {
-            build_state: build_state.as_ref(),
-            exchange_overviews: &exchange_overviews,
-            ladder_source,
-            economy_source,
-        },
-        warnings,
-    )
+    apply_payloads(report, &bundle, ladder_source, economy_source);
 }
 
 #[cfg(feature = "radar-live")]
@@ -924,11 +783,10 @@ fn fetch_json_cached<T: for<'de> Deserialize<'de>>(
     client: &reqwest::blocking::Client,
     url: &str,
     cache_path: &Path,
-    ttl: Duration,
     no_cache: bool,
 ) -> Result<(T, bool)> {
     if !no_cache
-        && let Some(cached) = read_fresh_cache(cache_path, ttl)
+        && let Some(cached) = read_fresh_cache(cache_path)
         && let Ok(parsed) = serde_json::from_str::<T>(&cached)
     {
         return Ok((parsed, true));

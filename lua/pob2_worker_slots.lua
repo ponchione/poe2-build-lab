@@ -1,3 +1,6 @@
+local worker_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local pob2_common = dofile(worker_dir .. "pob2_common.lua")
+
 local M = {}
 
 local COST_POOL_PAIRS = {
@@ -10,8 +13,7 @@ local PCT_COST_POOL_PAIRS = {
 
 function M.populate_env_cost_warnings(build, calcs, env)
 	local mode, output = env.mode, env.player.output
-	local cache = GlobalCache and GlobalCache.cachedData and GlobalCache.cachedData[mode]
-	if not cache then return end
+	local cache = GlobalCache.cachedData[mode]
 	for _, skill in ipairs(env.player.activeSkillList or {}) do
 		local uuid = cacheSkillUUID(skill, env)
 		local group = skill.socketGroup
@@ -56,30 +58,71 @@ function M.populate_env_cost_warnings(build, calcs, env)
 	end
 end
 
-function M.locked_slot_reason(slot, mod_db, worker_fast)
+function M.effective_weapon_set_count(mod_db)
+	return mod_db:Flag(nil, "AdditionalWeaponSet") and 3 or 2
+end
+
+function M.effective_charm_limit(mod_db)
+	local limit = mod_db:Override(nil, "CharmLimit") or mod_db:Sum("BASE", nil, "CharmLimit") or 0
+	return math.floor(math.max(0, math.min(6, limit)))
+end
+
+function M.weapon_flag_state_for_ws(ws, main_env)
+	local env = ws ~= main_env.weaponSet and main_env.weaponSetEnvs and main_env.weaponSetEnvs[ws] or main_env
+	return {
+		giantsBlood = not not env.modDB:Flag(nil, "GiantsBlood"),
+		instrumentsOfPower = not not env.modDB:Flag(nil, "InstrumentsOfPower"),
+		lordOfTheWilds = not not env.modDB:Flag(nil, "LordOfTheWilds"),
+		arcaneArchery = not not env.modDB:Flag(nil, "ArcaneArchery"),
+	}
+end
+
+function M.parent_slot_socket_error(slot, items_tab, mod_db)
+	if not slot.parentSlot then return nil end
+	local parent_slot_name = slot.parentSlot.slotName
+	if parent_slot_name == "Ring 3" and not mod_db:Flag(nil, "AdditionalRingSlot") then
+		return "parent slot 'Ring 3' requires AdditionalRingSlot"
+	end
+	local parent_slot = items_tab.slots[parent_slot_name]
+	local parent_item = parent_slot and items_tab.items[parent_slot.selItemId]
+	local socket_count = (parent_item and parent_item.jewelSocketCount) or 0
+	local slot_num = slot.slotNum or tonumber(slot.slotName:match("(%d+)$")) or 1
+	if not parent_item or socket_count < slot_num then
+		return string.format("parent slot '%s' has %d jewel socket(s), cannot hold socket #%d", parent_slot_name, socket_count, slot_num)
+	end
+end
+
+function M.locked_slot_reason(slot, mod_db)
 	local slot_name = slot.slotName
-	local weapon_set_count = worker_fast.effective_weapon_set_count(mod_db)
+	local weapon_set_count = M.effective_weapon_set_count(mod_db)
 	if slot.weaponSet and slot.weaponSet > weapon_set_count then
 		return string.format("slot requires weapon set %d, but build only has %d weapon sets", slot.weaponSet, weapon_set_count)
-	elseif slot_name == "Ring 3" and not (mod_db and mod_db:Flag(nil, "AdditionalRingSlot")) then
+	elseif slot_name == "Ring 3" and not mod_db:Flag(nil, "AdditionalRingSlot") then
 		return "Ring 3 requires AdditionalRingSlot"
-	elseif slot_name:match("^Prospero's Coin") and not (mod_db and mod_db:Flag(nil, "EnableProsperosCoins")) then
+	elseif slot_name:match("^Prospero's Coin") and not mod_db:Flag(nil, "EnableProsperosCoins") then
 		return slot_name .. " requires EnableProsperosCoins"
 	elseif slot_name:match("^Charm ") and slot.slotNum > 3 then
-		local charm_limit = worker_fast.effective_charm_limit(mod_db)
+		local charm_limit = M.effective_charm_limit(mod_db)
 		if slot.slotNum > charm_limit then
 			return string.format("%s requires %d charm slots, but build only has %d", slot_name, slot.slotNum, charm_limit)
 		end
 	end
 end
 
-function M.collect_valid_slots_info(build, item, parent_slot_socket_error, worker_fast, json_array, json_object)
-	local items_tab = build.itemsTab
+local function describe_item(item)
+	return {
+		base_name = tostring(item.baseName or ""),
+		item_type = tostring(item.type or ""),
+		sub_type = item.base.subType and tostring(item.base.subType) or nil,
+		is_two_handed = not not (item.base.tags and item.base.tags.twohand),
+		rarity = tostring(item.rarity or ""),
+	}
+end
+
+function M.collect_valid_slots_info(build, item)
+	local items_tab, main_env = build.itemsTab, build.calcsTab.mainEnv
+	local mod_db = main_env.modDB
 	items_tab:UpdateSockets()
-	local main_env = build.calcsTab and build.calcsTab.mainEnv
-	local main_mod_db = main_env and main_env.modDB
-	local weapon_set_count = worker_fast.effective_weapon_set_count(main_mod_db)
-	local charm_limit = worker_fast.effective_charm_limit(main_mod_db)
 	local active_charm_count = 0
 	for ci = 1, 6 do
 		local cslot = items_tab.slots["Charm " .. ci]
@@ -88,57 +131,43 @@ function M.collect_valid_slots_info(build, item, parent_slot_socket_error, worke
 		end
 	end
 
-	local valid_slots = json_array()
-	for _, slot in ipairs(items_tab.orderedSlots or {}) do
-		local slot_name = slot.slotName
-		local eligible = not slot.inactive and not M.locked_slot_reason(slot, main_mod_db, worker_fast)
-		if eligible and slot.nodeId and not (build.spec and build.spec.allocNodes and build.spec.allocNodes[slot.nodeId]) then eligible = false end
-		if eligible and slot.parentSlot and parent_slot_socket_error(slot, items_tab, main_mod_db) ~= nil then eligible = false end
-		if eligible then
-			local ws_flags = slot.weaponSet and worker_fast.weapon_flag_state_for_ws(build, slot.weaponSet, main_env) or nil
-			if items_tab:IsItemValidForSlot(item, slot_name, nil, ws_flags) then
-				valid_slots[#valid_slots + 1] = slot_name
+	local valid_slots = pob2_common.json_array()
+	for _, slot in ipairs(items_tab.orderedSlots) do
+		if not slot.inactive and not M.locked_slot_reason(slot, mod_db)
+			and (not slot.nodeId or build.spec.allocNodes[slot.nodeId])
+			and not M.parent_slot_socket_error(slot, items_tab, mod_db)
+		then
+			local ws_flags = slot.weaponSet and M.weapon_flag_state_for_ws(slot.weaponSet, main_env) or nil
+			if items_tab:IsItemValidForSlot(item, slot.slotName, nil, ws_flags) then
+				valid_slots[#valid_slots + 1] = slot.slotName
 			end
 		end
 	end
 
-	local main_flags = worker_fast.weapon_flag_state_for_ws(build, main_env and main_env.weaponSet, main_env)
-	local equipped_weapon2 = json_object()
-	local w2_names = { [1] = "Weapon 2", [2] = "Weapon 2 Swap", [3] = "Weapon 2 Set 3" }
-	for ws = 1, weapon_set_count do
+	local equipped_weapon2 = pob2_common.json_object()
+	local w2_names = { "Weapon 2", "Weapon 2 Swap", "Weapon 2 Set 3" }
+	for ws = 1, M.effective_weapon_set_count(mod_db) do
 		local w2_slot = items_tab.slots[w2_names[ws]]
-		local w2_item = w2_slot and w2_slot.selItemId and w2_slot.selItemId > 0 and items_tab.items[w2_slot.selItemId]
-		if w2_item and w2_item.base then
-			equipped_weapon2[tostring(ws)] = {
-				base_name = tostring(w2_item.baseName or ""),
-				item_type = tostring(w2_item.type or ""),
-				sub_type = w2_item.base.subType and tostring(w2_item.base.subType) or nil,
-				is_two_handed = not not (w2_item.base.tags and w2_item.base.tags.twohand),
-				rarity = tostring(w2_item.rarity or ""),
-			}
-		end
+		local w2_item = w2_slot and w2_slot.selItemId > 0 and items_tab.items[w2_slot.selItemId]
+		if w2_item and w2_item.base then equipped_weapon2[tostring(ws)] = describe_item(w2_item) end
 	end
 
-	return {
-		item_name = tostring(item.name or item.title or ""),
-		base_name = tostring(item.baseName or ""),
-		item_type = tostring(item.type or ""),
-		sub_type = item.base and item.base.subType and tostring(item.base.subType) or nil,
-		rarity = tostring(item.rarity or ""),
-		is_two_handed = not not (item.base and item.base.tags and item.base.tags.twohand),
-		level_req = math.floor(tonumber(item.requirements and item.requirements.level) or 0),
-		valid_slots = valid_slots,
-		has_radius = item.jewelRadiusIndex ~= nil,
-		charm_limit = charm_limit,
-		active_charm_count = active_charm_count,
-		flag_state = {
-			giants_blood = main_flags.giantsBlood,
-			instruments_of_power = main_flags.instrumentsOfPower,
-			lord_of_the_wilds = main_flags.lordOfTheWilds,
-			arcane_archery = main_flags.arcaneArchery,
-		},
-		equipped_weapon2 = equipped_weapon2,
+	local info = describe_item(item)
+	local main_flags = M.weapon_flag_state_for_ws(main_env.weaponSet, main_env)
+	info.item_name = tostring(item.name or item.title or "")
+	info.level_req = math.floor(tonumber(item.requirements and item.requirements.level) or 0)
+	info.valid_slots = valid_slots
+	info.has_radius = item.jewelRadiusIndex ~= nil
+	info.charm_limit = M.effective_charm_limit(mod_db)
+	info.active_charm_count = active_charm_count
+	info.flag_state = {
+		giants_blood = main_flags.giantsBlood,
+		instruments_of_power = main_flags.instrumentsOfPower,
+		lord_of_the_wilds = main_flags.lordOfTheWilds,
+		arcane_archery = main_flags.arcaneArchery,
 	}
+	info.equipped_weapon2 = equipped_weapon2
+	return info
 end
 
 local function first_gem_matches(req_gem, app_gem)

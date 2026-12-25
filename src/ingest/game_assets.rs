@@ -10,7 +10,7 @@ use super::bundles::{BundleArchive, discover_poe2_install_dir, normalize_virtual
 use super::dat64::{Dat64Table, DatSpecCatalog};
 use super::game_assets_decode::extract_dds_icons_parallel;
 use super::game_assets_manifest::{
-    PendingMappings, bridge_poe2_db_aliases, finalize_manifest, norm_key,
+    PendingMappings, bridge_poe2_db_aliases, finalize_manifest, map_if_absent, norm_key,
 };
 
 pub use super::game_assets_manifest::{
@@ -24,8 +24,8 @@ fn read_dat_bytes(archive: &BundleArchive, table_name: &str) -> Result<Vec<u8>> 
         format!("data/balance/{lower}.datc64"),
         format!("data/{lower}.datc64"),
     ] {
-        if archive.contains(&path) {
-            return archive.read_file(&path);
+        if let Some(entry) = archive.lookup(&path) {
+            return archive.read_entry(entry);
         }
     }
     bail!("table '{table_name}.datc64' not found in PoE 2 Bundles2 archive");
@@ -35,7 +35,7 @@ fn is_equipment_dds(norm_dds: &str) -> bool {
     if !norm_dds.ends_with(".dds") || !norm_dds.starts_with("art/2ditems/") {
         return false;
     }
-    for skip in [
+    ![
         "/microtransactions/",
         "/hideout/",
         "/questitems/",
@@ -45,21 +45,21 @@ fn is_equipment_dds(norm_dds: &str) -> bool {
         "/maps/",
         "/currency/sanctum",
         "/effects/",
-    ] {
-        if norm_dds.contains(skip) {
-            return false;
-        }
-    }
-    true
+    ]
+    .into_iter()
+    .any(|skip| norm_dds.contains(skip))
 }
 
 fn parse_ui_images(archive: &BundleArchive) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Ok(bytes) = archive.read_file("art/uiimages1.txt") else {
+    let Some(Ok(bytes)) = archive
+        .lookup("art/uiimages1.txt")
+        .map(|entry| archive.read_entry(entry))
+    else {
         return map;
     };
-    let text = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let units: Vec<u16> = bytes[2..]
+    let text = if let Some(utf16) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = utf16
             .as_chunks::<2>()
             .0
             .iter()
@@ -71,10 +71,7 @@ fn parse_ui_images(archive: &BundleArchive) -> HashMap<String, String> {
     };
     for line in text.lines() {
         let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else {
-            continue;
-        };
-        let Some(path) = parts.next() else {
+        let (Some(name), Some(path)) = (parts.next(), parts.next()) else {
             continue;
         };
         let norm_path = normalize_virtual_path(path);
@@ -87,9 +84,6 @@ fn parse_ui_images(archive: &BundleArchive) -> HashMap<String, String> {
 
 fn resolve_dds_ref(raw: &str, ui_images: &HashMap<String, String>) -> Option<String> {
     let norm = normalize_virtual_path(raw);
-    if norm.is_empty() {
-        return None;
-    }
     if norm.ends_with(".dds") {
         return Some(norm);
     }
@@ -121,38 +115,26 @@ pub fn extract_game_assets(
     let archive = BundleArchive::open(&game_dir)?;
     let ui_images = parse_ui_images(&archive);
 
-    let b_ivi = read_dat_bytes(&archive, "itemvisualidentity")?;
-    let b_bit = read_dat_bytes(&archive, "baseitemtypes")?;
-    let b_usl = read_dat_bytes(&archive, "uniquestashlayout")?;
-    let b_words = read_dat_bytes(&archive, "words")?;
-    let b_act = read_dat_bytes(&archive, "activeskills")?;
-    let b_ge = read_dat_bytes(&archive, "grantedeffects")?;
-    let b_gemef = read_dat_bytes(&archive, "gemeffects")?;
-    let b_sg = read_dat_bytes(&archive, "skillgems")?;
-    let b_sup = read_dat_bytes(&archive, "supportgems")?;
-    let b_supvis = read_dat_bytes(&archive, "supportgemsocketedvisualidentity")?;
-    let b_sc = read_dat_bytes(&archive, "soulcores")?;
-
-    let t_ivi = Dat64Table::parse(&b_ivi, specs.columns("itemvisualidentity")?)?;
-    let t_bit = Dat64Table::parse(&b_bit, specs.columns("baseitemtypes")?)?;
-    let t_usl = Dat64Table::parse(&b_usl, specs.columns("uniquestashlayout")?)?;
-    let t_words = Dat64Table::parse(&b_words, specs.columns("words")?)?;
-    let t_act = Dat64Table::parse(&b_act, specs.columns("activeskills")?)?;
-    let t_ge = Dat64Table::parse(&b_ge, specs.columns("grantedeffects")?)?;
-    let t_gemef = Dat64Table::parse(&b_gemef, specs.columns("gemeffects")?)?;
-    let t_sg = Dat64Table::parse(&b_sg, specs.columns("skillgems")?)?;
-    let t_sup = Dat64Table::parse(&b_sup, specs.columns("supportgems")?)?;
-    let t_supvis = Dat64Table::parse(
-        &b_supvis,
-        specs.columns("supportgemsocketedvisualidentity")?,
-    )?;
-    let t_sc = Dat64Table::parse(&b_sc, specs.columns("soulcores")?)?;
-
-    let ivi_dds = |idx: usize| -> Option<String> {
-        t_ivi
-            .string(idx, "DDSFile")
-            .and_then(|s| resolve_dds_ref(&s, &ui_images))
+    let load_table = |name: &str| {
+        let bytes = read_dat_bytes(&archive, name)?;
+        Dat64Table::parse(bytes, specs.columns(name)?)
     };
+    let t_ivi = load_table("itemvisualidentity")?;
+    let t_bit = load_table("baseitemtypes")?;
+    let t_usl = load_table("uniquestashlayout")?;
+    let t_words = load_table("words")?;
+    let t_act = load_table("activeskills")?;
+    let t_ge = load_table("grantedeffects")?;
+    let t_gemef = load_table("gemeffects")?;
+    let t_sg = load_table("skillgems")?;
+    let t_sup = load_table("supportgems")?;
+    let t_supvis = load_table("supportgemsocketedvisualidentity")?;
+    let t_sc = load_table("soulcores")?;
+
+    let dds_cell = |table: &Dat64Table, row: usize, col: &str| {
+        resolve_dds_ref(&table.string(row, col)?, &ui_images)
+    };
+    let ivi_dds = |idx: usize| dds_cell(&t_ivi, idx, "DDSFile");
 
     let mut pending = PendingMappings::default();
     let mut bit_info: Vec<(String, String, u8, u8, Option<String>)> =
@@ -163,21 +145,14 @@ pub fn extract_game_assets(
         let w = t_bit.int(row, "Width").unwrap_or(1).clamp(1, 4) as u8;
         let h = t_bit.int(row, "Height").unwrap_or(1).clamp(1, 6) as u8;
         let dds = t_bit.key(row, "ItemVisualIdentityKey").and_then(ivi_dds);
-        if let Some(ref d) = dds
-            && is_equipment_dds(d)
+        if let Some(dds) = &dds
+            && is_equipment_dds(dds)
         {
-            if !name.is_empty() && !name.starts_with('[') {
-                pending
-                    .bases
-                    .entry(norm_key(&name))
-                    .or_insert_with(|| (d.clone(), w, h));
+            let art = (dds.clone(), w, h);
+            if !name.starts_with('[') {
+                map_if_absent(&mut pending.bases, &name, &art);
             }
-            if !id.is_empty() {
-                pending
-                    .base_ids
-                    .entry(norm_key(&id))
-                    .or_insert_with(|| (d.clone(), w, h));
-            }
+            map_if_absent(&mut pending.base_ids, &id, &art);
         }
         bit_info.push((id, name, w, h, dds));
     }
@@ -187,23 +162,10 @@ pub fn extract_game_assets(
             continue;
         };
         if let Some((id, name, w, h, Some(dds))) = bit_info.get(bit_idx) {
-            if !name.is_empty() {
-                let k = norm_key(name);
-                pending
-                    .runes
-                    .entry(k.clone())
-                    .or_insert_with(|| dds.clone());
-                pending
-                    .bases
-                    .entry(k)
-                    .or_insert_with(|| (dds.clone(), *w, *h));
-            }
-            if !id.is_empty() {
-                pending
-                    .base_ids
-                    .entry(norm_key(id))
-                    .or_insert_with(|| (dds.clone(), *w, *h));
-            }
+            let art = (dds.clone(), *w, *h);
+            map_if_absent(&mut pending.runes, name, dds);
+            map_if_absent(&mut pending.bases, name, &art);
+            map_if_absent(&mut pending.base_ids, id, &art);
         }
     }
 
@@ -217,7 +179,7 @@ pub fn extract_game_assets(
         let Some(ivi_idx) = t_usl.key(row, "ItemVisualIdentity") else {
             continue;
         };
-        let Some(word_text) = t_words.string(word_idx, "Text").filter(|s| !s.is_empty()) else {
+        let Some(name) = t_words.string(word_idx, "Text") else {
             continue;
         };
         let Some(dds) = ivi_dds(ivi_idx) else {
@@ -225,52 +187,33 @@ pub fn extract_game_assets(
         };
         let w = t_usl.int(row, "OverrideWidth").unwrap_or(0).clamp(0, 4) as u8;
         let h = t_usl.int(row, "OverrideHeight").unwrap_or(0).clamp(0, 6) as u8;
-        pending
-            .uniques
-            .entry(norm_key(&word_text))
-            .or_insert_with(|| (dds, w, h));
+        map_if_absent(&mut pending.uniques, &name, &(dds, w, h));
     }
 
-    let mut act_icon: Vec<(String, String, Option<String>)> = Vec::with_capacity(t_act.row_count());
+    let mut act_icons: Vec<Option<String>> = Vec::with_capacity(t_act.row_count());
     for row in 0..t_act.row_count() {
-        let id = t_act.string(row, "Id").unwrap_or_default();
-        let disp = t_act.string(row, "DisplayName").unwrap_or_default();
-        let icon = t_act
-            .string(row, "Icon")
-            .and_then(|s| resolve_dds_ref(&s, &ui_images));
-        if let Some(ref dds) = icon {
-            if !disp.is_empty() && !disp.contains("DNT") && !disp.contains("UNUSED") {
-                pending
-                    .skills
-                    .entry(norm_key(&disp))
-                    .or_insert_with(|| dds.clone());
+        let icon = dds_cell(&t_act, row, "Icon");
+        if let Some(dds) = &icon {
+            let name = t_act.string(row, "DisplayName").unwrap_or_default();
+            if !name.contains("DNT") && !name.contains("UNUSED") {
+                map_if_absent(&mut pending.skills, &name, dds);
             }
-            if !id.is_empty() {
-                pending
-                    .skills
-                    .entry(norm_key(&id))
-                    .or_insert_with(|| dds.clone());
-            }
+            let id = t_act.string(row, "Id").unwrap_or_default();
+            map_if_absent(&mut pending.skills, &id, dds);
         }
-        act_icon.push((id, disp, icon));
+        act_icons.push(icon);
     }
 
-    let mut ge_to_icon: HashMap<usize, (String, Option<String>)> = HashMap::new();
+    let mut granted_effects: Vec<(String, Option<String>)> = Vec::with_capacity(t_ge.row_count());
     for row in 0..t_ge.row_count() {
-        let ge_id = t_ge.string(row, "Id").unwrap_or_default();
+        let id = t_ge.string(row, "Id").unwrap_or_default();
         let icon = t_ge
             .key(row, "ActiveSkill")
-            .and_then(|ai| act_icon.get(ai))
-            .and_then(|(_, _, ic)| ic.clone());
-        if let Some(ref dds) = icon
-            && !ge_id.is_empty()
-        {
-            pending
-                .skills
-                .entry(norm_key(&ge_id))
-                .or_insert_with(|| dds.clone());
+            .and_then(|skill| act_icons.get(skill)?.clone());
+        if let Some(dds) = &icon {
+            map_if_absent(&mut pending.skills, &id, dds);
         }
-        ge_to_icon.insert(row, (ge_id, icon));
+        granted_effects.push((id, icon));
     }
 
     let mut support_by_sg: HashMap<usize, (Option<String>, bool)> = HashMap::new();
@@ -279,21 +222,11 @@ pub fn extract_game_assets(
             continue;
         };
         let lineage = t_sup.bool(row, "Lineage").unwrap_or(false);
-        let dds = t_sup
-            .string(row, "DDS")
-            .and_then(|s| resolve_dds_ref(&s, &ui_images))
-            .or_else(|| {
-                t_sup.key(row, "SocketVisual").and_then(|sv| {
-                    t_supvis
-                        .string(sv, "ItemIcon")
-                        .and_then(|s| resolve_dds_ref(&s, &ui_images))
-                        .or_else(|| {
-                            t_supvis
-                                .string(sv, "BackingIcon")
-                                .and_then(|s| resolve_dds_ref(&s, &ui_images))
-                        })
-                })
-            });
+        let dds = dds_cell(&t_sup, row, "DDS").or_else(|| {
+            let visual = t_sup.key(row, "SocketVisual")?;
+            dds_cell(&t_supvis, visual, "ItemIcon")
+                .or_else(|| dds_cell(&t_supvis, visual, "BackingIcon"))
+        });
         support_by_sg.insert(sg_idx, (dds, lineage));
     }
 
@@ -303,85 +236,55 @@ pub fn extract_game_assets(
         let bit_entry = t_sg
             .key(row, "BaseItemType")
             .and_then(|bi| bit_info.get(bi));
-        let effect_idxs = t_sg.key_list(row, "GemEffects");
 
         let mut aliases: Vec<String> = Vec::new();
         let mut skill_dds: Option<String> = None;
         if let Some((bit_id, bit_name, _, _, _)) = bit_entry {
-            if !bit_id.is_empty() {
-                aliases.push(norm_key(bit_id));
-                if bit_id.contains("/Gems/") {
-                    aliases.push(norm_key(&bit_id.replace("/Gems/", "/Gem/")));
-                }
-            }
-            if !bit_name.is_empty() {
-                aliases.push(norm_key(bit_name));
-            }
+            aliases.push(bit_id.clone());
+            aliases.push(bit_id.replace("/Gems/", "/Gem/"));
+            aliases.push(bit_name.clone());
         }
-        for eff_idx in effect_idxs {
-            if let Some(en) = t_gemef.string(eff_idx, "Name").filter(|s| !s.is_empty()) {
-                aliases.push(norm_key(&en));
-            }
-            if let Some(eid) = t_gemef.string(eff_idx, "Id").filter(|s| !s.is_empty()) {
-                aliases.push(norm_key(&eid));
-            }
-            if let Some(ge_idx) = t_gemef.key(eff_idx, "GrantedEffect")
-                && let Some((ge_id, ge_icon)) = ge_to_icon.get(&ge_idx)
+        for eff_idx in t_sg.key_list(row, "GemEffects") {
+            aliases.extend(t_gemef.string(eff_idx, "Name"));
+            aliases.extend(t_gemef.string(eff_idx, "Id"));
+            if let Some((ge_id, ge_icon)) = t_gemef
+                .key(eff_idx, "GrantedEffect")
+                .and_then(|idx| granted_effects.get(idx))
             {
-                if !ge_id.is_empty() {
-                    aliases.push(norm_key(ge_id));
-                }
-                if skill_dds.is_none() {
-                    skill_dds = ge_icon.clone();
-                }
+                aliases.push(ge_id.clone());
+                skill_dds = skill_dds.or_else(|| ge_icon.clone());
             }
         }
+        let base_dds = bit_entry.and_then(|(_, _, _, _, dds)| dds.clone());
 
         if is_support {
-            let (sup_dds, lineage) = support_by_sg.get(&row).cloned().unwrap_or((None, false));
-            let chosen = sup_dds
-                .or_else(|| bit_entry.and_then(|b| b.4.clone()))
-                .or(skill_dds);
-            if let Some(dds) = chosen {
-                for a in aliases {
-                    pending
-                        .supports
-                        .entry(a)
-                        .or_insert_with(|| (dds.clone(), lineage));
+            let (sup_dds, lineage) = support_by_sg.get(&row).cloned().unwrap_or_default();
+            if let Some(dds) = sup_dds.or(base_dds).or(skill_dds) {
+                let art = (dds, lineage);
+                for alias in &aliases {
+                    map_if_absent(&mut pending.supports, alias, &art);
                 }
             }
-        } else if let Some(dds) = skill_dds.or_else(|| bit_entry.and_then(|b| b.4.clone())) {
-            for a in aliases {
-                pending.skills.entry(a).or_insert_with(|| dds.clone());
+        } else if let Some(dds) = skill_dds.or(base_dds) {
+            for alias in &aliases {
+                map_if_absent(&mut pending.skills, alias, &dds);
             }
         }
     }
 
     bridge_poe2_db_aliases(paths, &mut pending);
 
-    let mut dds_set: BTreeSet<String> = BTreeSet::new();
-    for (d, _, _) in pending.bases.values() {
-        dds_set.insert(d.clone());
-    }
-    for (d, _, _) in pending.base_ids.values() {
-        dds_set.insert(d.clone());
-    }
-    for (d, _, _) in pending.uniques.values() {
-        dds_set.insert(d.clone());
-    }
-    for d in pending.skills.values() {
-        dds_set.insert(d.clone());
-    }
-    for (d, _) in pending.supports.values() {
-        dds_set.insert(d.clone());
-    }
-    for d in pending.runes.values() {
-        dds_set.insert(d.clone());
-    }
-
-    let dds_list: Vec<String> = dds_set.into_iter().collect();
+    let item_dds = [&pending.bases, &pending.base_ids, &pending.uniques]
+        .into_iter()
+        .flat_map(|items| items.values().map(|(dds, _, _)| dds));
+    let dds_paths: BTreeSet<String> = item_dds
+        .chain(pending.skills.values())
+        .chain(pending.supports.values().map(|(dds, _)| dds))
+        .chain(pending.runes.values())
+        .cloned()
+        .collect();
     let (resolved, decode_stats) =
-        extract_dds_icons_parallel(&archive, &dds_list, &out_dir, options.force)?;
+        extract_dds_icons_parallel(&archive, dds_paths, &out_dir, options.force)?;
 
     let manifest = finalize_manifest(
         pending,
@@ -402,7 +305,7 @@ pub fn extract_game_assets(
         out_dir: out_dir.display().to_string(),
         manifest_path: manifest_path.display().to_string(),
         source_dir: game_dir.display().to_string(),
-        bundle_files_indexed: archive.len(),
+        bundle_files_indexed: archive.file_count(),
         icons_decoded: decode_stats.decoded,
         icons_reused: decode_stats.reused,
         icons_missing: decode_stats.missing,

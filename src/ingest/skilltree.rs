@@ -1,18 +1,19 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::db::CoverageStatusCounts;
+use crate::db::query::{json_bool, value_as_u32};
 
+use super::lua_dump::json_str;
 use super::skilltree_overrides::insert_overrides_and_ascendancies;
 use super::skilltree_schema::{
     LuaNodeCoverage, LuaTreeDump, SkilltreeExport, build_passive_tags, compute_passive_mat_cols,
-    extract_clean_stats, is_json_true, tally_passive_flags,
+    extract_clean_stats, tally_passive_flags,
 };
-use super::tables::{EntityMatCols, TableInserter};
-use super::types::PassiveCounts;
+use super::tables::TableInserter;
 use super::util::clean_skilltree_stat_text;
 
 pub(super) struct BasePassiveIndex<'a> {
@@ -20,23 +21,39 @@ pub(super) struct BasePassiveIndex<'a> {
     pub(super) asc_id_to_meta: HashMap<&'a str, (&'a str, &'a str)>,
     pub(super) asc_nodes_by_id: HashMap<String, BTreeSet<u32>>,
     pub(super) asc_start_nodes: HashMap<String, u32>,
-    pub(super) asc_cov_counts: HashMap<String, CoverageStatusCounts>,
+    /// Coverage of each node, including the skills it grants.
     pub(super) node_cov_by_id: HashMap<u32, CoverageStatusCounts>,
     pub(super) gem_cov_by_effect: HashMap<String, CoverageStatusCounts>,
 }
 
-pub(super) fn granted_skill_cov(
-    gem_cov_by_effect: &HashMap<String, CoverageStatusCounts>,
+/// Records a node's coverage lines and its `coverage_summary`. Returns the coverage of the node's
+/// own lines, then the same with the skills it grants added.
+pub(super) fn record_node_coverage(
+    inserter: &mut TableInserter<'_, '_>,
+    (id, scope): (&str, &str),
     node: &LuaNodeCoverage,
-) -> Result<CoverageStatusCounts> {
-    let mut total = CoverageStatusCounts::default();
+    payload: &mut JsonMap<String, JsonValue>,
+    gem_cov_by_effect: &HashMap<String, CoverageStatusCounts>,
+) -> Result<(CoverageStatusCounts, CoverageStatusCounts)> {
+    let own = inserter.record_coverage("passive", id, scope, &node.lines)?;
+    payload.insert(
+        "coverage_summary".to_string(),
+        json!({
+            "unknown": node.unknown,
+            "extra": node.extra,
+            "full": own.full,
+            "partial": own.partial,
+            "none": own.none,
+        }),
+    );
+    let mut total = own.clone();
     for skill_id in &node.granted_skill_ids {
         let Some(cov) = gem_cov_by_effect.get(skill_id) else {
             bail!("passive grants skill {skill_id}, which has no gem row in the index");
         };
         total += cov;
     }
-    Ok(total)
+    Ok((own, total))
 }
 
 fn load_gem_cov_by_effect(conn: &Connection) -> Result<HashMap<String, CoverageStatusCounts>> {
@@ -62,61 +79,37 @@ pub(super) fn insert_skilltree(
     mut skilltree: SkilltreeExport,
     lua_tree: &LuaTreeDump,
     inserter: &mut TableInserter<'_, '_>,
-) -> Result<(PassiveCounts, usize, usize)> {
-    let mut counts = PassiveCounts::default();
+) -> Result<()> {
+    let real_nodes = collect_real_nodes(std::mem::take(&mut skilltree.nodes), inserter)?;
+    insert_passive_edges(conn, &real_nodes, inserter)?;
 
     let mut asc_id_to_meta: HashMap<&str, (&str, &str)> = HashMap::new();
-    let mut override_target_ids: HashSet<u32> = HashSet::with_capacity(256);
     for cls in &skilltree.classes {
-        for target_str in cls.override_pairs.keys() {
-            if let Ok(tid) = target_str.parse::<u32>() {
-                override_target_ids.insert(tid);
-            }
-        }
         for asc in &cls.ascendancies {
             if let Some(asc_name) = asc.name.as_deref()
                 && !asc_name.is_empty()
             {
-                asc_id_to_meta.insert(asc.id.as_str(), (asc_name, cls.name.as_str()));
-            }
-            for target_str in asc.override_pairs.keys() {
-                if let Ok(tid) = target_str.parse::<u32>() {
-                    override_target_ids.insert(tid);
-                }
+                asc_id_to_meta.insert(&asc.id, (asc_name, &cls.name));
             }
         }
     }
-
-    let real_nodes = collect_real_nodes(std::mem::take(&mut skilltree.nodes), &mut counts)?;
-    insert_passive_edges(conn, &real_nodes, inserter)?;
-
     let mut index = BasePassiveIndex {
         real_nodes,
         asc_id_to_meta,
         asc_nodes_by_id: HashMap::new(),
         asc_start_nodes: HashMap::new(),
-        asc_cov_counts: HashMap::new(),
         node_cov_by_id: HashMap::new(),
         gem_cov_by_effect: load_gem_cov_by_effect(conn)?,
     };
-
-    insert_base_passives(
-        lua_tree,
-        &override_target_ids,
-        &mut index,
-        &mut counts,
-        inserter,
-    )?;
-    let (playable_classes, ascendancy_count) =
-        insert_overrides_and_ascendancies(&skilltree, lua_tree, &index, &mut counts, inserter)?;
-
-    Ok((counts, playable_classes, ascendancy_count))
+    insert_base_passives(lua_tree, &mut index, inserter)?;
+    insert_overrides_and_ascendancies(&skilltree, lua_tree, &index, inserter)
 }
 
 fn collect_real_nodes(
     raw_nodes: BTreeMap<String, JsonValue>,
-    counts: &mut PassiveCounts,
+    inserter: &mut TableInserter<'_, '_>,
 ) -> Result<BTreeMap<u32, JsonMap<String, JsonValue>>> {
+    let counts = &mut inserter.tally.passives;
     let mut real_nodes: BTreeMap<u32, JsonMap<String, JsonValue>> = BTreeMap::new();
     for (key, val) in raw_nodes {
         if key == "root" {
@@ -146,24 +139,17 @@ fn insert_passive_edges(
 ) -> Result<()> {
     let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
     for (&u, obj) in real_nodes {
-        if is_json_true(obj, "isMastery") {
+        if json_bool(obj, "isMastery") {
             continue;
         }
         for field in ["in", "out"] {
-            if let Some(arr) = obj.get(field).and_then(JsonValue::as_array) {
-                for target_val in arr {
-                    let target_id = match target_val {
-                        JsonValue::String(s) => s.parse::<u32>().ok(),
-                        JsonValue::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
-                        _ => None,
-                    };
-                    if let Some(v) = target_id
-                        && v != u
-                        && let Some(other) = real_nodes.get(&v)
-                        && !is_json_true(other, "isMastery")
-                    {
-                        edges.insert((u.min(v), u.max(v)));
-                    }
+            let targets = obj.get(field).and_then(JsonValue::as_array);
+            for v in targets.into_iter().flatten().filter_map(value_as_u32) {
+                if v != u
+                    && let Some(other) = real_nodes.get(&v)
+                    && !json_bool(other, "isMastery")
+                {
+                    edges.insert((u.min(v), u.max(v)));
                 }
             }
         }
@@ -174,182 +160,116 @@ fn insert_passive_edges(
     for (a, b) in &edges {
         edge_stmt.execute(params![*a, *b])?;
     }
-    inserter.record_passive_edges(edges.len());
+    inserter.tally.passive_edges = edges.len();
     Ok(())
 }
 
 fn insert_base_passives(
     lua_tree: &LuaTreeDump,
-    override_target_ids: &HashSet<u32>,
     index: &mut BasePassiveIndex<'_>,
-    counts: &mut PassiveCounts,
     inserter: &mut TableInserter<'_, '_>,
 ) -> Result<()> {
-    for (&skill_id, base_obj) in &mut index.real_nodes {
-        tally_passive_flags(base_obj, counts);
+    for (&skill_id, base_obj) in &index.real_nodes {
+        tally_passive_flags(base_obj, &mut inserter.tally.passives);
 
         let id_str = skill_id.to_string();
-        let raw_name = base_obj
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        let name = clean_skilltree_stat_text(raw_name);
-        let name_changed = name != raw_name;
-
-        let preserve_base = override_target_ids.contains(&skill_id);
-        let mut cloned_buf = if preserve_base {
-            Some(base_obj.clone())
-        } else {
-            None
-        };
-        let enriched = cloned_buf.as_mut().unwrap_or(base_obj);
-        if name_changed {
-            enriched.insert("name".to_string(), json!(&name));
+        let mut enriched = base_obj.clone();
+        let name = clean_skilltree_stat_text(json_str(base_obj, "name"));
+        if base_obj.contains_key("name") {
+            enriched.insert("name".to_string(), json!(name));
         }
-
-        let clean_stats = extract_clean_stats(enriched);
+        let clean_stats = extract_clean_stats(base_obj);
         enriched.insert("clean_stats".to_string(), json!(clean_stats));
 
+        let is_class_start = base_obj
+            .get("classStartIndex")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|a| !a.is_empty());
         let is_blank_placeholder = name.is_empty()
             && clean_stats.is_empty()
-            && !is_json_true(enriched, "isJewelSocket")
-            && !is_json_true(enriched, "isMastery")
-            && !is_json_true(enriched, "isAscendancyStart")
-            && !enriched
-                .get("classStartIndex")
-                .and_then(JsonValue::as_array)
-                .is_some_and(|a| !a.is_empty());
+            && !is_class_start
+            && !["isJewelSocket", "isMastery", "isAscendancyStart"]
+                .into_iter()
+                .any(|flag| json_bool(base_obj, flag));
         if is_blank_placeholder {
             enriched.insert("is_blank_placeholder".to_string(), json!(true));
         }
 
-        let asc_id = enriched
-            .get("ascendancyId")
-            .and_then(JsonValue::as_str)
-            .map(ToString::to_string);
-        if let Some(ref aid) = asc_id {
+        if let Some(asc_id) = base_obj.get("ascendancyId").and_then(JsonValue::as_str) {
             index
                 .asc_nodes_by_id
-                .entry(aid.clone())
+                .entry(asc_id.to_string())
                 .or_default()
                 .insert(skill_id);
-            if is_json_true(enriched, "isAscendancyStart") {
-                index.asc_start_nodes.entry(aid.clone()).or_insert(skill_id);
+            if json_bool(base_obj, "isAscendancyStart") {
+                index
+                    .asc_start_nodes
+                    .entry(asc_id.to_string())
+                    .or_insert(skill_id);
             }
-            if let Some((asc_name, cls_name)) = index.asc_id_to_meta.get(aid.as_str()) {
+            if let Some((asc_name, cls_name)) = index.asc_id_to_meta.get(asc_id) {
                 enriched.insert("ascendancy_name".to_string(), json!(asc_name));
                 enriched.insert("ascendancy_class".to_string(), json!(cls_name));
             }
         }
 
-        let mut variant_body_lines: Vec<String> = Vec::new();
+        let mut body_lines = clean_stats.clone();
         let mut cov_counts = CoverageStatusCounts::default();
-        if let Some(node_cov) = lua_tree.passive_coverage.get(&id_str) {
+        let node_cov = lua_tree.passive_coverage.get(&id_str);
+        if let Some(node_cov) = node_cov {
             if node_cov.no_radius {
                 enriched.insert("no_radius".to_string(), json!(true));
             }
             if node_cov.contain_jewel_socket {
                 enriched.insert("contain_jewel_socket".to_string(), json!(true));
             }
-            let summary = inserter.record_coverage(
-                "passive",
-                &id_str,
-                "",
-                node_cov
-                    .lines
-                    .iter()
-                    .map(|l| (l.line.as_str(), l.status.as_str())),
+            let (own_cov, total_cov) = record_node_coverage(
+                inserter,
+                (&id_str, ""),
+                node_cov,
+                &mut enriched,
+                &index.gem_cov_by_effect,
             )?;
-            cov_counts = summary.clone();
-            let mut asc_summary = summary.clone();
-            asc_summary += &granted_skill_cov(&index.gem_cov_by_effect, node_cov)?;
-            if let Some(ref aid) = asc_id {
-                *index.asc_cov_counts.entry(aid.clone()).or_default() += &asc_summary;
-            }
-            index.node_cov_by_id.insert(skill_id, asc_summary);
-            enriched.insert(
-                "coverage_summary".to_string(),
-                json!({
-                    "unknown": node_cov.unknown,
-                    "extra": node_cov.extra,
-                    "full": summary.full,
-                    "partial": summary.partial,
-                    "none": summary.none,
-                }),
-            );
+            cov_counts = own_cov;
+            index.node_cov_by_id.insert(skill_id, total_cov);
 
-            let mut variant_ids: Vec<&String> = node_cov.variants.keys().collect();
-            variant_ids.sort();
-            for eff_id in variant_ids {
-                let vcov = &node_cov.variants[eff_id];
-                let vscope = format!("variant:{eff_id}");
-                if !vcov.name.is_empty() {
-                    variant_body_lines.push(vcov.name.clone());
+            for (eff_id, variant) in &node_cov.variants {
+                if !variant.name.is_empty() {
+                    body_lines.push(variant.name.clone());
                 }
-                inserter.record_coverage(
-                    "passive",
-                    &id_str,
-                    &vscope,
-                    vcov.lines
-                        .iter()
-                        .map(|l| (l.line.as_str(), l.status.as_str())),
-                )?;
-                variant_body_lines.extend(vcov.lines.iter().map(|l| l.line.clone()));
+                let scope = format!("variant:{eff_id}");
+                inserter.record_coverage("passive", &id_str, &scope, &variant.lines)?;
+                body_lines.extend(variant.lines.iter().map(|l| l.line.clone()));
             }
         }
 
-        if let Some(veffs) = enriched
+        let variant_effects = enriched
             .get_mut("variantEffects")
-            .and_then(JsonValue::as_array_mut)
+            .and_then(JsonValue::as_array_mut);
+        for eff_obj in variant_effects
+            .into_iter()
+            .flatten()
+            .filter_map(JsonValue::as_object_mut)
         {
-            let lua_variants = lua_tree
-                .passive_coverage
-                .get(&id_str)
-                .map(|nc| &nc.variants);
-            for eff in veffs {
-                if let Some(eff_obj) = eff.as_object_mut() {
-                    if let Some(eff_id) = eff_obj.get("effect").and_then(JsonValue::as_u64)
-                        && let Some(vcov) = lua_variants.and_then(|v| v.get(&eff_id.to_string()))
-                        && !vcov.name.is_empty()
-                    {
-                        eff_obj.insert("variant_name".to_string(), json!(&vcov.name));
-                    }
-                    if let Some(stats) = eff_obj.get("stats").and_then(JsonValue::as_array) {
-                        for st in stats {
-                            if let Some(s) = st.as_str() {
-                                for piece in s.split('\n') {
-                                    let cleaned = clean_skilltree_stat_text(piece.trim());
-                                    if !cleaned.is_empty() {
-                                        variant_body_lines.push(cleaned);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(eff_id) = eff_obj.get("effect").and_then(JsonValue::as_u64)
+                && let Some(variant) = node_cov.and_then(|n| n.variants.get(&eff_id.to_string()))
+                && !variant.name.is_empty()
+            {
+                eff_obj.insert("variant_name".to_string(), json!(variant.name));
             }
+            body_lines.extend(extract_clean_stats(eff_obj));
         }
 
-        let (rank_tier, flags) = compute_passive_mat_cols(enriched, &clean_stats);
-        let ggg_id = enriched.get("id").and_then(JsonValue::as_str).unwrap_or("");
-        let payload = serde_json::to_string(enriched)?;
-        let tags_str = build_passive_tags(enriched, asc_id.as_deref(), &index.asc_id_to_meta, None);
-        let mut body_lines = clean_stats;
-        body_lines.extend(variant_body_lines);
-        let body_str = body_lines.join("\n");
         inserter.record_entity_and_fts(
             ("passive", &id_str, ""),
             (&name, &name),
-            EntityMatCols {
-                rank_tier,
-                flags,
-                pob_id: ggg_id,
-                full_name: "",
-                ascendancy_id: asc_id.as_deref().unwrap_or(""),
-            },
-            &payload,
+            compute_passive_mat_cols(&enriched, &clean_stats),
+            &enriched,
             &cov_counts,
-            (&tags_str, &body_str),
+            (
+                &build_passive_tags(&enriched, &index.asc_id_to_meta, None),
+                &body_lines.join("\n"),
+            ),
         )?;
     }
 

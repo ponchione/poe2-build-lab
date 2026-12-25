@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 use crate::db::{CoverageOverallStatus, matches_support_type_rules};
 
 use super::conflicts::entities_conflict;
+use super::evaluate::MechanicEvalParams;
 use super::extract::materialize_domain_terms;
 use super::ranking::{
-    EntityDedupKey, compare_scored_pairs, compare_side_candidates, select_diverse_scored,
-    select_side_candidates,
+    compare_scored_pairs, compare_side_candidates, select_diverse_scored, select_side_candidates,
 };
 use super::types::{
     CandidateRecord, PassiveOverrideMap, ScoredPair, SynergyEntity, SynergyPair, SynergyRole,
@@ -24,11 +24,7 @@ pub(super) struct PairedMechanicResult {
 pub(super) fn pair_mechanic_candidates(
     candidates: &[CandidateRecord],
     passive_overrides: &PassiveOverrideMap,
-    mechanic_id: &str,
-    include_unverified: bool,
-    pair_limit: usize,
-    max_per_entity: usize,
-    side_return_limit: usize,
+    params: &MechanicEvalParams<'_>,
 ) -> PairedMechanicResult {
     let mut enabler_indices: Vec<usize> = Vec::new();
     let mut payoff_indices: Vec<usize> = Vec::new();
@@ -48,7 +44,7 @@ pub(super) fn pair_mechanic_candidates(
 
     const MAX_SIDE_CANDIDATES: usize = 60;
     const MAX_UNVERIFIED_SIDE: usize = 30;
-    let unverified_cap = if include_unverified {
+    let unverified_cap = if params.include_unverified {
         MAX_UNVERIFIED_SIDE
     } else {
         0
@@ -98,7 +94,7 @@ pub(super) fn pair_mechanic_candidates(
                 continue;
             };
 
-            let unordered = if ei < pi { (ei, pi) } else { (pi, ei) };
+            let unordered = (ei.min(pi), ei.max(pi));
             if let Some(&existing_idx) = seen_unordered.get(&unordered) {
                 if compare_scored_pairs(candidates, &scored, &raw_pairs[existing_idx]).is_lt() {
                     raw_pairs[existing_idx] = scored;
@@ -113,29 +109,26 @@ pub(super) fn pair_mechanic_candidates(
 
     raw_pairs.sort_by(|a, b| compare_scored_pairs(candidates, a, b));
 
-    let mut seen_named_pairs: HashSet<(&EntityDedupKey, &EntityDedupKey)> =
-        HashSet::with_capacity(raw_pairs.len());
-    let mut deduped: Vec<ScoredPair> = Vec::with_capacity(raw_pairs.len());
-    for entry in raw_pairs {
-        if seen_named_pairs.insert((
-            &candidates[entry.en_idx].dedup_key,
-            &candidates[entry.py_idx].dedup_key,
-        )) {
-            deduped.push(entry);
-        }
-    }
+    let mut seen_named_pairs = HashSet::with_capacity(raw_pairs.len());
+    raw_pairs.retain(|pair| {
+        seen_named_pairs.insert((
+            &candidates[pair.en_idx].extract.dedup_key,
+            &candidates[pair.py_idx].extract.dedup_key,
+        ))
+    });
+    let deduped = raw_pairs;
 
     let pairs_found = deduped.len();
-    let selected = select_diverse_scored(&deduped, pair_limit, max_per_entity);
+    let selected = select_diverse_scored(&deduped, params.pair_limit, params.max_per_entity);
     let pairs = selected
         .into_iter()
-        .map(|s| materialize_synergy_pair(mechanic_id, candidates, s))
+        .map(|s| materialize_synergy_pair(&params.query.id, candidates, s))
         .collect();
 
     let take_side = |indices: &[usize]| -> Vec<SynergyEntity> {
         indices
             .iter()
-            .take(side_return_limit)
+            .take(params.side_return_limit)
             .map(|&i| candidates[i].entity.clone())
             .collect()
     };
@@ -167,10 +160,11 @@ fn score_synergy_pair(
     }
 
     let shared_tags_count = en
+        .extract
         .significant_tags
-        .intersection(&py.significant_tags)
+        .intersection(&py.extract.significant_tags)
         .count();
-    let shared_terms_mask = en.domain_terms_mask & py.domain_terms_mask;
+    let shared_terms_mask = en.extract.domain_terms_mask & py.extract.domain_terms_mask;
     let shared_terms_count = shared_terms_mask.count_ones() as usize;
 
     let mut score = en.enabler_score + py.payoff_score;
@@ -225,13 +219,14 @@ fn score_synergy_pair(
 fn materialize_synergy_pair(
     mechanic_id: &str,
     candidates: &[CandidateRecord],
-    s: ScoredPair,
+    s: &ScoredPair,
 ) -> SynergyPair {
     let en = &candidates[s.en_idx];
     let py = &candidates[s.py_idx];
     let shared_tags: Vec<String> = en
+        .extract
         .significant_tags
-        .intersection(&py.significant_tags)
+        .intersection(&py.extract.significant_tags)
         .cloned()
         .collect();
     let shared_terms = materialize_domain_terms(s.shared_terms_mask);
@@ -298,10 +293,10 @@ fn check_gem_support_compatibility(en: &CandidateRecord, py: &CandidateRecord) -
         ("support", "gem") => (py, en),
         _ => return None,
     };
-    if gem.active_effects.is_empty() {
+    if gem.extract.active_effects.is_empty() {
         return None;
     }
-    let compatible = gem.active_effects.iter().any(|eff| {
+    let compatible = gem.extract.active_effects.iter().any(|eff| {
         if eff.cannot_be_supported {
             return false;
         }
@@ -311,9 +306,9 @@ fn check_gem_support_compatibility(en: &CandidateRecord, py: &CandidateRecord) -
             Some(&eff.minion_skill_types)
         };
         matches_support_type_rules(
-            &sup.require_skill_types,
-            &sup.exclude_skill_types,
-            sup.ignore_minion_types,
+            &sup.extract.require_skill_types,
+            &sup.extract.exclude_skill_types,
+            sup.extract.ignore_minion_types,
             &eff.skill_types,
             minion_types,
         )

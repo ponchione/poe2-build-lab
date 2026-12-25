@@ -39,6 +39,10 @@ impl DatColKind {
         }
     }
 
+    fn is_key(self) -> bool {
+        matches!(self, Self::Key | Self::ShortKey)
+    }
+
     fn element_size(self) -> usize {
         match self {
             Self::Bool => 1,
@@ -153,16 +157,16 @@ impl DatSpecCatalog {
 }
 
 /// Binary reader over an in-memory PoE 2 `.datc64` data table.
-pub struct Dat64Table<'a> {
-    raw: &'a [u8],
+pub struct Dat64Table {
+    raw: Vec<u8>,
     row_count: usize,
     row_size: usize,
     data_offset: usize,
     col_by_name: HashMap<String, DatColSpec>,
 }
 
-impl<'a> Dat64Table<'a> {
-    pub fn parse(raw: &'a [u8], cols: &[DatColSpec]) -> Result<Self> {
+impl Dat64Table {
+    pub fn parse(raw: Vec<u8>, cols: &[DatColSpec]) -> Result<Self> {
         if raw.len() < 12 {
             bail!("datc64 buffer too small ({} bytes)", raw.len());
         }
@@ -194,33 +198,29 @@ impl<'a> Dat64Table<'a> {
         self.row_count
     }
 
-    fn cell_offset(&self, row: usize, col_name: &str) -> Option<(usize, &DatColSpec)> {
+    fn cell(&self, row: usize, col_name: &str, list: bool) -> Option<(usize, DatColKind)> {
         if row >= self.row_count {
             return None;
         }
         let col = self.col_by_name.get(col_name)?;
         let base = 4 + row * self.row_size + col.offset;
-        let width = if col.list {
-            16
-        } else {
-            col.kind.element_size()
-        };
-        if base + width > self.data_offset {
-            return None;
-        }
-        Some((base, col))
+        let width = if list { 16 } else { col.kind.element_size() };
+        (col.list == list && base + width <= self.data_offset).then_some((base, col.kind))
+    }
+
+    fn scalar_offset(&self, row: usize, col_name: &str, kind: DatColKind) -> Option<usize> {
+        let (base, cell_kind) = self.cell(row, col_name, false)?;
+        (cell_kind == kind).then_some(base)
     }
 
     fn read_u64(&self, at: usize) -> Option<u64> {
-        let slice = self.raw.get(at..at + 8)?;
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(slice);
-        Some(u64::from_le_bytes(buf))
+        let bytes = self.raw.get(at..)?.first_chunk()?;
+        Some(u64::from_le_bytes(*bytes))
     }
 
-    fn read_i32(&self, at: usize) -> Option<i32> {
-        let slice = self.raw.get(at..at + 4)?;
-        Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    fn read_key(&self, at: usize) -> Option<usize> {
+        let idx = self.read_u64(at)?;
+        (idx != NULL_KEY_32 && idx != NULL_KEY_64).then(|| usize::try_from(idx).ok())?
     }
 
     fn decode_utf16_at(&self, rel_offset: u64) -> Option<String> {
@@ -230,91 +230,53 @@ impl<'a> Dat64Table<'a> {
         if start >= self.raw.len() {
             return None;
         }
-        let mut units = Vec::new();
-        let mut pos = start;
-        while pos + 2 <= self.raw.len() {
-            let u = u16::from_le_bytes([self.raw[pos], self.raw[pos + 1]]);
-            if u == 0 {
-                break;
-            }
-            units.push(u);
-            pos += 2;
-        }
+        let (chars, _) = self.raw[start..].as_chunks::<2>();
+        let units: Vec<u16> = chars
+            .iter()
+            .map(|&unit| u16::from_le_bytes(unit))
+            .take_while(|&unit| unit != 0)
+            .collect();
         Some(String::from_utf16_lossy(&units))
     }
 
     pub fn string(&self, row: usize, col_name: &str) -> Option<String> {
-        let (base, col) = self.cell_offset(row, col_name)?;
-        if col.list || col.kind != DatColKind::String {
-            return None;
-        }
-        let rel = self.read_u64(base)?;
-        self.decode_utf16_at(rel)
+        let at = self.scalar_offset(row, col_name, DatColKind::String)?;
+        self.decode_utf16_at(self.read_u64(at)?)
     }
 
     pub fn int(&self, row: usize, col_name: &str) -> Option<i32> {
-        let (base, col) = self.cell_offset(row, col_name)?;
-        if col.list || col.kind != DatColKind::Int {
-            return None;
-        }
-        self.read_i32(base)
+        let at = self.scalar_offset(row, col_name, DatColKind::Int)?;
+        let bytes = self.raw.get(at..)?.first_chunk()?;
+        Some(i32::from_le_bytes(*bytes))
     }
 
     pub fn bool(&self, row: usize, col_name: &str) -> Option<bool> {
-        let (base, col) = self.cell_offset(row, col_name)?;
-        if col.list || col.kind != DatColKind::Bool {
-            return None;
-        }
-        Some(self.raw.get(base).copied().unwrap_or(0) == 1)
+        let at = self.scalar_offset(row, col_name, DatColKind::Bool)?;
+        Some(self.raw.get(at) == Some(&1))
     }
 
     pub fn key(&self, row: usize, col_name: &str) -> Option<usize> {
-        let (base, col) = self.cell_offset(row, col_name)?;
-        if col.list || !matches!(col.kind, DatColKind::Key | DatColKind::ShortKey) {
-            return None;
-        }
-        let idx = self.read_u64(base)?;
-        if idx == NULL_KEY_32 || idx == NULL_KEY_64 {
-            return None;
-        }
-        usize::try_from(idx).ok()
+        let (at, kind) = self.cell(row, col_name, false)?;
+        kind.is_key().then(|| self.read_key(at))?
     }
 
     pub fn key_list(&self, row: usize, col_name: &str) -> Vec<usize> {
-        let Some((base, col)) = self.cell_offset(row, col_name) else {
-            return Vec::new();
-        };
-        if !col.list || !matches!(col.kind, DatColKind::Key | DatColKind::ShortKey) {
-            return Vec::new();
+        self.key_list_offsets(row, col_name)
+            .into_iter()
+            .flatten()
+            .filter_map(|at| self.read_key(at))
+            .collect()
+    }
+
+    fn key_list_offsets(&self, row: usize, col_name: &str) -> Option<impl Iterator<Item = usize>> {
+        let (base, kind) = self.cell(row, col_name, true)?;
+        if !kind.is_key() {
+            return None;
         }
-        let Some(count) = self.read_u64(base) else {
-            return Vec::new();
-        };
-        let Some(rel) = self.read_u64(base + 8) else {
-            return Vec::new();
-        };
-        let Ok(rel_usize) = usize::try_from(rel) else {
-            return Vec::new();
-        };
-        let elem_sz = col.kind.element_size();
-        let capped = count.min(256) as usize;
-        let mut out = Vec::with_capacity(capped);
-        let Some(mut ptr) = self.data_offset.checked_add(rel_usize) else {
-            return out;
-        };
-        for _ in 0..capped {
-            let Some(idx) = self.read_u64(ptr) else {
-                break;
-            };
-            if idx != NULL_KEY_32
-                && idx != NULL_KEY_64
-                && let Ok(v) = usize::try_from(idx)
-            {
-                out.push(v);
-            }
-            ptr += elem_sz;
-        }
-        out
+        let count = self.read_u64(base)?.min(256) as usize;
+        let rel = usize::try_from(self.read_u64(base + 8)?).ok()?;
+        let first = self.data_offset.checked_add(rel)?;
+        Some((0..count).map(move |i| first + i * kind.element_size()))
     }
 }
 
@@ -386,7 +348,7 @@ return {\n\
         raw.extend_from_slice(&0u64.to_le_bytes());
         raw.extend_from_slice(&data_sec);
 
-        let table = Dat64Table::parse(&raw, cols).expect("parse dat64");
+        let table = Dat64Table::parse(raw, cols).expect("parse dat64");
         assert_eq!(table.row_count(), 2);
         assert_eq!(table.string(0, "Id").as_deref(), Some("Recurve Bow"));
         assert_eq!(table.int(0, "Width"), Some(2));

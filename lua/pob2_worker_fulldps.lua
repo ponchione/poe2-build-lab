@@ -36,9 +36,28 @@ local MERGE_STATS_SPEC = {
 	{ key = "CullMultiplier", target = "cullingMulti", mode = "cull" },
 }
 
+function M.preserve_accelerated_item_mods(env)
+	if env._worker_accel_items_synced then return end
+	local item_db, mod_db = env.itemModDB, env.modDB
+	for _, mod_name in ipairs({ "Spirit", "CharmLimit" }) do
+		local existing = {}
+		for _, m in ipairs(item_db.mods[mod_name] or {}) do existing[m] = true end
+		for _, m in ipairs(mod_db.mods[mod_name] or {}) do
+			if not existing[m] and type(m.source) == "string" and m.source:sub(1, 5) == "Item:" then
+				item_db:AddMod(m)
+			end
+		end
+	end
+	for _, mult_name in ipairs({ "CorruptedMagicJewelEffect", "CorruptedRareJewelEffect" }) do
+		local mv = mod_db.multipliers[mult_name]
+		if mv and mv ~= 0 then item_db.multipliers[mult_name] = mv end
+	end
+	env._worker_accel_items_synced = true
+end
+
 local function init_env_with_node_count_deltas(calcs, build, mode, override, spec_env)
-	local spec = build and build.spec
-	if not (spec and override and (override.addNodes or override.removeNodes)) then
+	local spec = build.spec
+	if not (override.addNodes or override.removeNodes) then
 		return calcs.initEnv(build, mode, override, spec_env)
 	end
 	local prev_notable = spec.allocatedNotableCount or 0
@@ -110,8 +129,8 @@ local function capture_fields(output)
 	return captured
 end
 
-local function merge_full_dps_pass(full_dps, sources, pass)
-	for _, actor in ipairs(pass.actors) do
+local function merge_full_dps_pass(full_dps, sources, actors)
+	for _, actor in ipairs(actors) do
 		local out, count, dot_scale = actor.out, actor.count, actor.dotScale
 		local total_dps = out.TotalDPS or 0
 		if total_dps > 0 then
@@ -155,13 +174,11 @@ end
 local function harvest_skill_pass(calcs, skill_env, active_skill, active_skill_count)
 	local skill_name = calcs.getActiveSkillDisplayName(active_skill)
 	local dot_can_stack = active_skill.activeEffect.statSet.skillFlags.DotCanStack
-	local pass = { actors = {} }
-	local minion_out = nil
+	local actors, minion_out = {}, nil
 	if active_skill.minion or skill_env.minion then
 		minion_out = capture_fields(skill_env.minion.output)
-		local prefix = (active_skill.minion and active_skill.minion.minionData.name .. ": ")
-			or (skill_env.minion and skill_env.minion.minionData.name .. ": ") or ""
-		t_insert(pass.actors, {
+		local prefix = (active_skill.minion or skill_env.minion).minionData.name .. ": "
+		t_insert(actors, {
 			out = minion_out, name = skill_name, count = active_skill_count,
 			trigger = active_skill.infoTrigger, skillPart = prefix .. (active_skill.skillPartName or ""),
 			sourceName = skill_name, dotScale = 1,
@@ -175,16 +192,16 @@ local function harvest_skill_pass(calcs, skill_env, active_skill, active_skill_c
 	end
 	local player_out = capture_fields(skill_env.player.output)
 	local minion_contributed = minion_out and minion_out.TotalDPS and minion_out.TotalDPS > 0
-	t_insert(pass.actors, {
+	t_insert(actors, {
 		out = player_out, name = skill_name, count = active_skill_count,
 		trigger = active_skill.infoTrigger,
 		skillPart = minion_contributed and active_skill.infoMessage2 or active_skill.skillPartName,
 		sourceName = skill_name, dotScale = dot_can_stack and active_skill_count or 1,
 	})
-	return pass
+	return actors
 end
 
-local function finalize_full_dps(full_dps, sources, dot_dps_cap)
+local function finalize_full_dps(full_dps, sources)
 	full_dps.TotalDotDPS = 0
 	local dot_entries = {
 		{ "bleedDPS", "Best Bleed DPS", true }, { "corruptingBloodDPS", "Best Corr. Blood DPS", true },
@@ -203,7 +220,7 @@ local function finalize_full_dps(full_dps, sources, dot_dps_cap)
 		t_insert(full_dps.skills, { name = "Full Impale DPS", dps = full_dps.impaleDPS, count = 1 })
 		full_dps.combinedDPS = full_dps.combinedDPS + full_dps.impaleDPS
 	end
-	full_dps.TotalDotDPS = m_min(full_dps.TotalDotDPS, dot_dps_cap or 35791394)
+	full_dps.TotalDotDPS = m_min(full_dps.TotalDotDPS, data.misc.DotDpsCap)
 	full_dps.combinedDPS = full_dps.combinedDPS + full_dps.TotalDotDPS
 	if full_dps.cullingMulti > 0 then
 		full_dps.cullingDPS = full_dps.combinedDPS * (full_dps.cullingMulti - 1)
@@ -213,7 +230,7 @@ local function finalize_full_dps(full_dps, sources, dot_dps_cap)
 	return full_dps
 end
 
-function M.calc_full_dps_fast(build, calcs, override, base_env, cached_player_db, cached_enemy_db, cached_minion_db, preserve_item_mods, preserve_base_env)
+local function calc_full_dps(build, calcs, override, base_env, cached_player_db, cached_enemy_db, cached_minion_db, preserve_base_env)
 	local full_dps = {
 		combinedDPS = 0, TotalDotDPS = 0, skills = {},
 		poisonDPS = 0, causticGroundDPS = 0, impaleDPS = 0,
@@ -221,7 +238,7 @@ function M.calc_full_dps_fast(build, calcs, override, base_env, cached_player_db
 		corruptingBloodDPS = 0, decayDPS = 0, dotDPS = 0, cullingMulti = 0,
 	}
 	local sources = {}
-	local active_list = base_env.player and base_env.player.activeSkillList or {}
+	local active_list = base_env.player.activeSkillList or {}
 	local groups_by_ws, ws_order = {}, {}
 	local base_ws, total_skills = base_env.weaponSet, 0
 
@@ -276,15 +293,12 @@ function M.calc_full_dps_fast(build, calcs, override, base_env, cached_player_db
 				set_env = base_env
 				set_dirty = true
 			end
-		else
-			if not preserve_base_env and base_env.weaponSetEnvs and base_env.weaponSetEnvs[ws] then
-				set_env = base_env.weaponSetEnvs[ws]
-				set_env.triggerSourceCache = base_env.triggerSourceCache
-				set_dirty = false
-				set_override = copyTable(override or {}, true)
-				set_override.weaponSet = ws
-				set_override.skipWeaponSetContexts = true
-			end
+		elseif not preserve_base_env and base_env.weaponSetEnvs and base_env.weaponSetEnvs[ws] then
+			set_env = base_env.weaponSetEnvs[ws]
+			set_env.triggerSourceCache = base_env.triggerSourceCache
+			set_override = copyTable(override, true)
+			set_override.weaponSet = ws
+			set_override.skipWeaponSetContexts = true
 		end
 
 		for bi = 1, #bucket do
@@ -296,7 +310,7 @@ function M.calc_full_dps_fast(build, calcs, override, base_env, cached_player_db
 				end
 			else
 				if not set_env then
-					local sk_override = copyTable(override or {}, true)
+					local sk_override = copyTable(override, true)
 					sk_override.weaponSet = ws
 					sk_override.mainSocketGroup = isValueInArray(build.skillsTab.socketGroupList, source_skill.socketGroup)
 					if not base_env.weaponSetEnvs then
@@ -311,7 +325,7 @@ function M.calc_full_dps_fast(build, calcs, override, base_env, cached_player_db
 					set_override = sk_override
 					set_dirty = false
 				elseif set_dirty then
-					if preserve_item_mods then preserve_item_mods(set_env) end
+					M.preserve_accelerated_item_mods(set_env)
 					set_env = init_env_with_node_count_deltas(calcs, build, "CALCULATOR", set_override, {
 						cachedPlayerDB = cached_player_db,
 						cachedEnemyDB = cached_enemy_db,
@@ -335,7 +349,13 @@ function M.calc_full_dps_fast(build, calcs, override, base_env, cached_player_db
 		end
 	end
 
-	return finalize_full_dps(full_dps, sources, build.data and build.data.misc and build.data.misc.DotDpsCap)
+	return finalize_full_dps(full_dps, sources)
+end
+
+function M.apply_full_dps(build, calcs, override, base_env, cached_player_db, cached_enemy_db, cached_minion_db, preserve_base_env)
+	local output = base_env.player.output
+	local full_dps = calc_full_dps(build, calcs, override, base_env, cached_player_db, cached_enemy_db, cached_minion_db, preserve_base_env)
+	output.SkillDPS, output.FullDPS, output.FullDotDPS = full_dps.skills, full_dps.combinedDPS, full_dps.TotalDotDPS
 end
 
 return M

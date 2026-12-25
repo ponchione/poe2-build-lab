@@ -32,6 +32,13 @@ pub fn fold_diacritics_lower(input: &str) -> String {
     out
 }
 
+/// Appends `value` unless it is empty or already listed.
+pub(crate) fn push_unique(list: &mut Vec<String>, value: &str) {
+    if !value.is_empty() && !list.iter().any(|existing| existing == value) {
+        list.push(value.to_string());
+    }
+}
+
 /// Strips PoE 2 `data.json` tooltip markup from passive stat lines:
 /// - `[Key|Display]` -> `Display`
 /// - `[Term]` -> `Term`

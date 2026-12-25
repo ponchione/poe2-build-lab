@@ -7,76 +7,38 @@ use serde_json::Value as JsonValue;
 
 use crate::db::IndexDb;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LeanLevelReq {
-    #[serde(default, rename = "levelRequirement")]
-    level_requirement: Option<u64>,
+    #[serde(rename = "levelRequirement")]
+    level_requirement: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LeanBaseReq {
-    #[serde(default)]
-    level: Option<u64>,
+    level: u64,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct LeanActFilterJson<'a> {
     tier: Option<f64>,
-    is_lineage: Option<bool>,
-    legacy: Option<bool>,
-    hidden: Option<bool>,
-    level_1: Option<LeanLevelReq>,
-    req: Option<LeanBaseReq>,
+    is_lineage: bool,
+    legacy: bool,
+    hidden: bool,
+    level_1: LeanLevelReq,
+    req: LeanBaseReq,
     #[serde(borrow)]
-    raw: Option<Cow<'a, str>>,
+    raw: Cow<'a, str>,
     #[serde(borrow)]
-    base_name: Option<Cow<'a, str>>,
-    level: Option<u64>,
-    act: Option<u64>,
+    base_name: Cow<'a, str>,
+    level: u64,
+    act: u64,
     #[serde(borrow, rename = "ascendancyId")]
-    ascendancy_id: Option<Cow<'a, str>>,
+    ascendancy_id: Cow<'a, str>,
     #[serde(borrow, rename = "ascendancyName")]
-    ascendancy_name: Option<Cow<'a, str>>,
-}
-
-impl<'a> LeanActFilterJson<'a> {
-    fn from_value(json: &'a JsonValue) -> Self {
-        Self {
-            tier: json.get("tier").and_then(JsonValue::as_f64),
-            is_lineage: json.get("is_lineage").and_then(JsonValue::as_bool),
-            legacy: json.get("legacy").and_then(JsonValue::as_bool),
-            hidden: json.get("hidden").and_then(JsonValue::as_bool),
-            level_1: json
-                .pointer("/level_1/levelRequirement")
-                .and_then(JsonValue::as_u64)
-                .map(|level_requirement| LeanLevelReq {
-                    level_requirement: Some(level_requirement),
-                }),
-            req: json
-                .pointer("/req/level")
-                .and_then(JsonValue::as_u64)
-                .map(|level| LeanBaseReq { level: Some(level) }),
-            raw: json
-                .get("raw")
-                .and_then(JsonValue::as_str)
-                .map(Cow::Borrowed),
-            base_name: json
-                .get("base_name")
-                .and_then(JsonValue::as_str)
-                .map(Cow::Borrowed),
-            level: json.get("level").and_then(JsonValue::as_u64),
-            act: json.get("act").and_then(JsonValue::as_u64),
-            ascendancy_id: json
-                .get("ascendancyId")
-                .and_then(JsonValue::as_str)
-                .map(Cow::Borrowed),
-            ascendancy_name: json
-                .get("ascendancyName")
-                .and_then(JsonValue::as_str)
-                .map(Cow::Borrowed),
-        }
-    }
+    ascendancy_name: Cow<'a, str>,
 }
 
 /// Act-level availability bounds derived from a canonical milestone profile.
@@ -133,9 +95,7 @@ impl ActFilter {
         json: &JsonValue,
         base_levels: Option<&HashMap<String, u8>>,
     ) -> bool {
-        self.fast_path(kind).unwrap_or_else(|| {
-            self.allows_lean(kind, &LeanActFilterJson::from_value(json), base_levels)
-        })
+        self.allows_parsed(kind, || LeanActFilterJson::deserialize(json), base_levels)
     }
 
     /// Parses raw JSON via a lean borrowed projection only for entity kinds that require inspection.
@@ -145,78 +105,45 @@ impl ActFilter {
         json_str: &str,
         base_levels: Option<&HashMap<String, u8>>,
     ) -> bool {
+        self.allows_parsed(kind, || serde_json::from_str(json_str), base_levels)
+    }
+
+    fn allows_parsed<'a>(
+        &self,
+        kind: &str,
+        parse: impl FnOnce() -> serde_json::Result<LeanActFilterJson<'a>>,
+        base_levels: Option<&HashMap<String, u8>>,
+    ) -> bool {
         if let Some(res) = self.fast_path(kind) {
             return res;
         }
-        let Ok(val) = serde_json::from_str::<LeanActFilterJson<'_>>(json_str) else {
+        let Ok(val) = parse() else {
             return true;
         };
-        self.allows_lean(kind, &val, base_levels)
-    }
-
-    fn allows_lean(
-        &self,
-        kind: &str,
-        val: &LeanActFilterJson<'_>,
-        base_levels: Option<&HashMap<String, u8>>,
-    ) -> bool {
         match kind {
             "gem" => {
-                let tier = val.tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
-                if tier > 0 && tier > self.max_gem_level {
-                    return false;
-                }
-                val.level_1
-                    .as_ref()
-                    .and_then(|l| l.level_requirement)
-                    .unwrap_or(0)
-                    <= u64::from(self.max_level)
+                val.tier.unwrap_or(0.0).round() <= f64::from(self.max_gem_level)
+                    && val.level_1.level_requirement <= u64::from(self.max_level)
             }
             "support" => {
-                if val.legacy.unwrap_or(false)
-                    || val.hidden.unwrap_or(false)
-                    || !self.allows_support_tier(val.tier, val.is_lineage.unwrap_or(false))
-                {
-                    return false;
-                }
-                val.level_1
-                    .as_ref()
-                    .and_then(|l| l.level_requirement)
-                    .unwrap_or(0)
-                    <= u64::from(self.max_level)
+                !val.legacy
+                    && !val.hidden
+                    && self.allows_support_tier(val.tier, val.is_lineage)
+                    && val.level_1.level_requirement <= u64::from(self.max_level)
             }
-            "base" => {
-                val.req.as_ref().and_then(|r| r.level).unwrap_or(0) <= u64::from(self.max_level)
-            }
+            "base" => val.req.level <= u64::from(self.max_level),
             "unique" => {
-                let raw_lvl = val
-                    .raw
-                    .as_deref()
-                    .and_then(parse_raw_level_requirement)
-                    .unwrap_or(0);
+                let raw_lvl = parse_raw_level_requirement(&val.raw).unwrap_or(0);
                 let base_lvl = base_levels
-                    .and_then(|map| {
-                        val.base_name
-                            .as_deref()
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .and_then(|k| map.get(&k).copied())
-                    })
+                    .and_then(|map| map.get(&val.base_name.trim().to_ascii_lowercase()))
+                    .copied()
                     .unwrap_or(0);
                 raw_lvl.max(base_lvl) <= self.max_level
             }
-            "mod" => val.level.unwrap_or(0) <= u64::from(self.max_level),
-            "quest_reward" => {
-                let q_act = val.act.unwrap_or(0);
-                q_act == 0 || q_act <= u64::from(self.act)
-            }
+            "mod" => val.level <= u64::from(self.max_level),
+            "quest_reward" => val.act <= u64::from(self.act),
             "passive" => {
-                val.ascendancy_id
-                    .as_deref()
-                    .is_none_or(|s| s.trim().is_empty())
-                    && val
-                        .ascendancy_name
-                        .as_deref()
-                        .is_none_or(|s| s.trim().is_empty())
+                val.ascendancy_id.trim().is_empty() && val.ascendancy_name.trim().is_empty()
             }
             _ => true,
         }
@@ -225,24 +152,17 @@ impl ActFilter {
 
 /// Loads lowercase base-item name to required character level mapping for unique-item act filtering.
 pub fn load_base_level_requirements(db: &IndexDb) -> Result<HashMap<String, u8>> {
-    let mut stmt = db.connection().prepare_cached(
-        "SELECT name, json_extract(json, '$.req.level') FROM entities WHERE kind = 'base' AND scope = ''",
+    let rows: Vec<(String, i64)> = db.rows(
+        "SELECT name, json_extract(json, '$.req.level') AS level FROM entities \
+         WHERE kind = 'base' AND scope = '' AND level > 0",
+        [],
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
-    })?;
     let mut map = HashMap::with_capacity(2048);
-    for row in rows {
-        let (name, lvl_opt) = row?;
-        if let Some(lvl) = lvl_opt
-            && lvl > 0
-        {
-            let clamped = lvl.min(100) as u8;
-            let key = name.trim().to_ascii_lowercase();
-            map.entry(key)
-                .and_modify(|cur: &mut u8| *cur = (*cur).min(clamped))
-                .or_insert(clamped);
-        }
+    for (name, level) in rows {
+        let clamped = level.min(100) as u8;
+        map.entry(name.trim().to_ascii_lowercase())
+            .and_modify(|cur: &mut u8| *cur = (*cur).min(clamped))
+            .or_insert(clamped);
     }
     Ok(map)
 }

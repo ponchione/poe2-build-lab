@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use image::codecs::webp::WebPEncoder;
@@ -10,7 +10,7 @@ use image::imageops::FilterType;
 use image::{ColorType, DynamicImage, ImageEncoder};
 use image_dds::ddsfile::Dds;
 
-use super::bundles::{BundleArchive, BundleFileEntry, normalize_virtual_path};
+use super::bundles::{BundleArchive, BundleFileEntry};
 use super::util::sha256_hex;
 
 const MAX_ICON_DIMENSION: u32 = 256;
@@ -27,9 +27,8 @@ pub struct DecodeStats {
 
 /// Maps a normalized game virtual DDS path (e.g. `art/2dart/skillicons/foo.dds`) to its relative
 /// WebP cache path (`icons/<hash>.webp`).
-pub fn icon_rel_path_for_dds(dds_virtual_path: &str) -> String {
-    let norm = normalize_virtual_path(dds_virtual_path);
-    let digest = sha256_hex(norm.as_bytes());
+fn icon_rel_path_for_dds(norm_dds_path: &str) -> String {
+    let digest = sha256_hex(norm_dds_path.as_bytes());
     format!("icons/{}.webp", &digest[..16])
 }
 
@@ -85,12 +84,12 @@ pub fn dds_bytes_to_webp(dds_bytes: &[u8], virtual_path: &str) -> Result<Vec<u8>
     Ok(out)
 }
 
-/// Extracts and decodes all requested virtual DDS paths in parallel into `out_dir/icons/`.
+/// Extracts and decodes all requested normalized DDS paths in parallel into `out_dir/icons/`.
 /// Returns a map from normalized DDS virtual path to relative icon path (`icons/<hash>.webp`)
 /// for every texture that succeeded or already existed on disk.
 pub fn extract_dds_icons_parallel(
     archive: &BundleArchive,
-    dds_paths: &[String],
+    dds_paths: BTreeSet<String>,
     out_dir: &Path,
     force: bool,
 ) -> Result<(BTreeMap<String, String>, DecodeStats)> {
@@ -101,13 +100,8 @@ pub fn extract_dds_icons_parallel(
     let mut work: Vec<(String, String, BundleFileEntry)> = Vec::new();
     let mut resolved: BTreeMap<String, String> = BTreeMap::new();
     let mut stats = DecodeStats::default();
-    let mut seen: HashMap<String, ()> = HashMap::new();
 
-    for raw in dds_paths {
-        let norm = normalize_virtual_path(raw);
-        if norm.is_empty() || seen.insert(norm.clone(), ()).is_some() {
-            continue;
-        }
+    for norm in dds_paths {
         let rel = icon_rel_path_for_dds(&norm);
         let full = out_dir.join(&rel);
         if !force && full.is_file() {
@@ -124,76 +118,46 @@ pub fn extract_dds_icons_parallel(
 
     work.sort_by_key(|(_, _, e)| (e.bundle_index, e.offset));
 
-    type DecodeItem = (String, String, BundleFileEntry);
-    let mut groups: Vec<(u32, Vec<DecodeItem>)> = Vec::new();
-    for item in work {
-        let bidx = item.2.bundle_index;
-        if let Some(last) = groups.last_mut()
-            && last.0 == bidx
-        {
-            last.1.push(item);
-        } else {
-            groups.push((bidx, vec![item]));
-        }
-    }
+    let groups: Vec<_> = work
+        .chunk_by(|(_, _, a), (_, _, b)| a.bundle_index == b.bundle_index)
+        .collect();
 
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4);
-    let next_group = std::sync::atomic::AtomicUsize::new(0);
-    let ok_map: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
-    let fail_count = std::sync::atomic::AtomicUsize::new(0);
-
+    let next_group = AtomicUsize::new(0);
+    let decode_groups = || {
+        let mut written: Vec<(String, String, u64)> = Vec::new();
+        while let Some(&items) = groups.get(next_group.fetch_add(1, Ordering::Relaxed)) {
+            let entries: Vec<BundleFileEntry> = items.iter().map(|(_, _, e)| *e).collect();
+            let Ok(raw_results) = archive.read_bundle_entries(entries[0].bundle_index, &entries)
+            else {
+                continue;
+            };
+            for ((norm, rel, _), raw_res) in items.iter().zip(raw_results) {
+                let nbytes = raw_res.and_then(|raw| {
+                    let webp = dds_bytes_to_webp(&raw, norm)?;
+                    fs::write(out_dir.join(rel), &webp)?;
+                    Ok(webp.len() as u64)
+                });
+                if let Ok(nbytes) = nbytes {
+                    written.push((norm.clone(), rel.clone(), nbytes));
+                }
+            }
+        }
+        written
+    };
     std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                let mut local_ok: Vec<(String, String, u64)> = Vec::new();
-                loop {
-                    let g = next_group.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((bidx, items)) = groups.get(g) else {
-                        break;
-                    };
-                    let entries: Vec<BundleFileEntry> = items.iter().map(|(_, _, e)| *e).collect();
-                    let raw_results = match archive.read_bundle_entries(*bidx, &entries) {
-                        Ok(r) => r,
-                        Err(_) => {
-                            fail_count.fetch_add(items.len(), std::sync::atomic::Ordering::Relaxed);
-                            continue;
-                        }
-                    };
-                    for ((norm, rel, _), raw_res) in items.iter().zip(raw_results) {
-                        let res = raw_res
-                            .and_then(|raw| dds_bytes_to_webp(&raw, norm))
-                            .and_then(|webp| {
-                                let dst = out_dir.join(rel);
-                                fs::write(&dst, &webp)?;
-                                Ok(webp.len() as u64)
-                            });
-                        match res {
-                            Ok(nbytes) => local_ok.push((norm.clone(), rel.clone(), nbytes)),
-                            Err(_) => {
-                                fail_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-                if !local_ok.is_empty()
-                    && let Ok(mut guard) = ok_map.lock()
-                {
-                    guard.extend(local_ok);
-                }
-            });
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(decode_groups)).collect();
+        for worker in workers {
+            for (norm, rel, nbytes) in worker.join().expect("icon decode thread panicked") {
+                stats.decoded += 1;
+                stats.bytes_written += nbytes;
+                resolved.insert(norm, rel);
+            }
         }
     });
-
-    if let Ok(done) = ok_map.into_inner() {
-        for (norm, rel, nbytes) in done {
-            stats.decoded += 1;
-            stats.bytes_written += nbytes;
-            resolved.insert(norm, rel);
-        }
-    }
-    stats.failed = fail_count.load(std::sync::atomic::Ordering::Relaxed);
+    stats.failed = work.len() - stats.decoded;
 
     Ok((resolved, stats))
 }

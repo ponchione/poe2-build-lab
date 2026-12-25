@@ -41,10 +41,7 @@ fn normalize_kind_validates_known_kinds() {
 
 #[test]
 fn summarize_coverage_classifies_all_states() {
-    let mk = |status: &str| CoverageRow {
-        kind: "passive".to_string(),
-        id: "1".to_string(),
-        scope: String::new(),
+    let mk = |status: &str| CoverageLine {
         line: "x".to_string(),
         status: status.to_string(),
     };

@@ -3,150 +3,88 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use crate::db::query::{
     classify_passive_kind, extract_passive_clean_stats, json_bool, json_str, json_str_vec,
 };
-use crate::ingest::{clean_skilltree_stat_text, extract_overlay_unique_lines_from_raw};
+use crate::ingest::{
+    clean_skilltree_stat_text, extract_overlay_unique_lines_from_raw, push_unique,
+};
 
 pub(crate) fn extract_entity_tags(kind: &str, scope: &str, json_val: &JsonValue) -> Vec<String> {
     let Some(obj) = json_val.as_object() else {
         return Vec::new();
     };
     let mut tags: Vec<String> = Vec::new();
-    let mut push_unique = |val: &str| {
-        if !val.is_empty() && !tags.iter().any(|t| t == val) {
-            tags.push(val.to_string());
+    let push_fields = |tags: &mut Vec<String>, keys: &[&str]| {
+        for key in keys {
+            push_unique(tags, json_str(obj, key).unwrap_or(""));
+            for tag in json_str_vec(obj, key) {
+                push_unique(tags, &tag);
+            }
         }
     };
 
     match kind {
-        "gem" | "support" => {
-            if let Some(gt) = json_str(obj, "gem_type") {
-                push_unique(gt);
-            }
-            for t in json_str_vec(obj, "tags") {
-                push_unique(&t);
-            }
-        }
+        "gem" | "support" => push_fields(&mut tags, &["gem_type", "tags"]),
         "skill" => {
             if json_bool(obj, "is_support") {
-                push_unique("support");
+                push_unique(&mut tags, "support");
             }
             if json_bool(obj, "from_item") {
-                push_unique("from_item");
+                push_unique(&mut tags, "from_item");
             }
-            for t in json_str_vec(obj, "skill_types") {
-                push_unique(&t);
-            }
+            push_fields(&mut tags, &["skill_types"]);
         }
-        "unique" => {
-            for key in ["category", "item_type", "base_name", "league"] {
-                if let Some(v) = json_str(obj, key) {
-                    push_unique(v);
-                }
-            }
-            for t in json_str_vec(obj, "tags") {
-                push_unique(&t);
-            }
-        }
-        "base" => {
-            if let Some(v) = json_str(obj, "type") {
-                push_unique(v);
-            }
-            if let Some(v) = json_str(obj, "sub_type") {
-                push_unique(v);
-            }
-            for t in json_str_vec(obj, "tags") {
-                push_unique(&t);
-            }
-        }
-        "mod" => {
-            for key in ["category", "mod_type", "group"] {
-                if let Some(v) = json_str(obj, key) {
-                    push_unique(v);
-                }
-            }
-            for t in json_str_vec(obj, "mod_tags") {
-                push_unique(&t);
-            }
-        }
+        "unique" => push_fields(
+            &mut tags,
+            &["category", "item_type", "base_name", "league", "tags"],
+        ),
+        "base" => push_fields(&mut tags, &["type", "sub_type", "tags"]),
+        "mod" => push_fields(&mut tags, &["category", "mod_type", "group", "mod_tags"]),
         "passive" => {
-            push_unique(classify_passive_kind(obj));
-            if json_bool(obj, "isBlighted") {
-                push_unique("blighted");
-            }
-            if json_bool(obj, "isFree") {
-                push_unique("free");
-            }
-            if json_bool(obj, "isMultipleChoiceVariant") {
-                push_unique("variant");
+            push_unique(&mut tags, classify_passive_kind(obj));
+            for (key, tag) in [
+                ("isBlighted", "blighted"),
+                ("isFree", "free"),
+                ("isMultipleChoiceVariant", "variant"),
+            ] {
+                if json_bool(obj, key) {
+                    push_unique(&mut tags, tag);
+                }
             }
             if obj.get("unlockConstraint").is_some_and(|v| !v.is_null()) {
-                push_unique("unlock_constraint");
+                push_unique(&mut tags, "unlock_constraint");
             }
             if obj
                 .get("recipe")
                 .and_then(JsonValue::as_array)
                 .is_some_and(|a| !a.is_empty())
             {
-                push_unique("anointable");
+                push_unique(&mut tags, "anointable");
             }
-            if let Some(aid) = json_str(obj, "ascendancyId") {
-                push_unique("ascendancy");
-                push_unique(aid);
+            if json_str(obj, "ascendancyId").is_some() {
+                push_unique(&mut tags, "ascendancy");
             }
-            if let Some(aname) = json_str(obj, "ascendancy_name") {
-                push_unique(aname);
-            }
+            push_fields(&mut tags, &["ascendancyId", "ascendancy_name"]);
             if !scope.is_empty() {
-                push_unique("override");
-                push_unique(scope);
+                push_unique(&mut tags, "override");
+                push_unique(&mut tags, scope);
             }
         }
         "ascendancy" => {
-            push_unique("ascendancy");
-            if let Some(c) = json_str(obj, "class") {
-                push_unique(c);
-            }
-            if let Some(id) = json_str(obj, "id") {
-                push_unique(id);
-            }
+            push_unique(&mut tags, "ascendancy");
+            push_fields(&mut tags, &["class", "id"]);
         }
-        "quest_reward" => {
-            if let Some(d) = json_str(obj, "description") {
-                push_unique(d);
-            }
-            if let Some(a) = json_str(obj, "area") {
-                push_unique(a);
-            }
-        }
-        "config_option" => {
-            if let Some(s) = json_str(obj, "section") {
-                push_unique(s);
-            }
-            if let Some(t) = json_str(obj, "type") {
-                push_unique(t);
-            }
-        }
+        "quest_reward" => push_fields(&mut tags, &["description", "area"]),
+        "config_option" => push_fields(&mut tags, &["section", "type"]),
         "inventory_slot" => {
-            push_unique("slot");
-            if let Some(id) = json_str(obj, "id") {
-                push_unique(id);
-            }
+            push_unique(&mut tags, "slot");
+            push_fields(&mut tags, &["id"]);
         }
-        "world_area" => {
-            if let Some(cat) = json_str(obj, "category") {
-                push_unique(cat);
-            }
-            for t in json_str_vec(obj, "tags") {
-                push_unique(&t);
-            }
-        }
+        "world_area" => push_fields(&mut tags, &["category", "tags"]),
         _ => {}
     }
 
     if obj.contains_key("_overlay") {
-        for t in json_str_vec(obj, "tags") {
-            push_unique(&t);
-        }
-        push_unique("overlay");
+        push_fields(&mut tags, &["tags"]);
+        push_unique(&mut tags, "overlay");
     }
     tags
 }
@@ -179,23 +117,17 @@ pub(crate) fn extract_entity_stats(kind: &str, json_val: &JsonValue) -> Vec<Stri
         }
         "gem" | "support" | "skill" => {
             let mut out = Vec::new();
-            if let Some(desc) = json_str(obj, "description") {
-                out.push(desc.to_string());
-            }
+            push_unique(&mut out, json_str(obj, "description").unwrap_or(""));
             for desc in json_str_vec(obj, "additional_descriptions") {
-                if !out.iter().any(|existing| existing == &desc) {
-                    out.push(desc);
-                }
+                push_unique(&mut out, &desc);
             }
-            if let Some(stat_sets) = obj.get("stat_sets").and_then(JsonValue::as_array) {
-                for ss in stat_sets {
-                    if let Some(lines) = ss.get("described_lines").and_then(JsonValue::as_array) {
-                        for line in lines.iter().filter_map(JsonValue::as_str) {
-                            if !line.is_empty() && !out.iter().any(|existing| existing == line) {
-                                out.push(line.to_string());
-                            }
-                        }
-                    }
+            let stat_sets = obj.get("stat_sets").and_then(JsonValue::as_array);
+            for stat_set in stat_sets.into_iter().flatten() {
+                let lines = stat_set
+                    .get("described_lines")
+                    .and_then(JsonValue::as_array);
+                for line in lines.into_iter().flatten().filter_map(JsonValue::as_str) {
+                    push_unique(&mut out, line);
                 }
             }
             out
@@ -210,9 +142,7 @@ pub(crate) fn extract_entity_stats(kind: &str, json_val: &JsonValue) -> Vec<Stri
                 "explicit_lines",
             ] {
                 for line in json_str_vec(obj, key) {
-                    if !out.iter().any(|existing| existing == &line) {
-                        out.push(line);
-                    }
+                    push_unique(&mut out, &line);
                 }
             }
             if out.is_empty()
@@ -221,10 +151,8 @@ pub(crate) fn extract_entity_stats(kind: &str, json_val: &JsonValue) -> Vec<Stri
                 let name = json_str(obj, "name").unwrap_or("");
                 let base_name = json_str(obj, "base_name");
                 let (imp, exp) = extract_overlay_unique_lines_from_raw(raw, name, base_name);
-                for line in imp.into_iter().chain(exp) {
-                    if !out.iter().any(|existing| existing == &line) {
-                        out.push(line);
-                    }
+                for line in imp.iter().chain(&exp) {
+                    push_unique(&mut out, line);
                 }
             }
             out
@@ -269,16 +197,11 @@ pub(crate) fn extract_entity_stats(kind: &str, json_val: &JsonValue) -> Vec<Stri
             }
             out
         }
-        "config_option" => {
-            let mut out = Vec::new();
-            if let Some(lbl) = json_str(obj, "clean_label") {
-                out.push(lbl.to_string());
-            }
-            if let Some(tip) = json_str(obj, "tooltip") {
-                out.push(tip.to_string());
-            }
-            out
-        }
+        "config_option" => ["clean_label", "tooltip"]
+            .into_iter()
+            .filter_map(|key| json_str(obj, key))
+            .map(ToString::to_string)
+            .collect(),
         "inventory_slot" => {
             let inv_id = json_str(obj, "id").unwrap_or("");
             let slot_x = obj.get("slot_x").and_then(JsonValue::as_u64).unwrap_or(0);
@@ -294,21 +217,11 @@ pub(crate) fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonVal
     };
     let mut meta = JsonMap::new();
 
-    let copy_pairs = |dst: &mut JsonMap<String, JsonValue>, pairs: &[(&str, &str)]| {
-        for &(src_key, dst_key) in pairs {
-            if let Some(v) = obj.get(src_key)
-                && !v.is_null()
-            {
-                dst.insert(dst_key.to_string(), v.clone());
-            }
-        }
-    };
-    let copy_same = |dst: &mut JsonMap<String, JsonValue>, keys_ws: &str| {
-        for k in keys_ws.split_whitespace() {
-            if let Some(v) = obj.get(k)
-                && !v.is_null()
-            {
-                dst.insert(k.to_string(), v.clone());
+    let copy_fields = |meta: &mut JsonMap<String, JsonValue>, fields: &str| {
+        for field in fields.split_whitespace() {
+            let (src, dst) = field.split_once('>').unwrap_or((field, field));
+            if let Some(v) = obj.get(src).filter(|v| !v.is_null()) {
+                meta.insert(dst.to_string(), v.clone());
             }
         }
     };
@@ -319,49 +232,30 @@ pub(crate) fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonVal
                 "passive_kind".to_string(),
                 json!(classify_passive_kind(obj)),
             );
-            copy_pairs(
+            copy_fields(
                 &mut meta,
-                &[
-                    ("skill", "node_id"),
-                    ("id", "ggg_id"),
-                    ("ascendancyId", "ascendancy_id"),
-                    ("ascendancy_name", "ascendancy_name"),
-                    ("ascendancy_class", "ascendancy_class"),
-                    ("recipe", "anoint_recipe"),
-                    ("unlockConstraint", "unlock_constraint"),
-                    ("base_name", "base_name"),
-                    ("override_skill", "override_skill"),
-                    ("grantedPassivePoints", "granted_passive_points"),
-                    (
-                        "weaponPassivePointsGranted",
-                        "weapon_passive_points_granted",
-                    ),
-                    ("coverage_summary", "coverage_summary"),
-                ],
+                "skill>node_id id>ggg_id ascendancyId>ascendancy_id ascendancy_name ascendancy_class recipe>anoint_recipe unlockConstraint>unlock_constraint base_name override_skill grantedPassivePoints>granted_passive_points weaponPassivePointsGranted>weapon_passive_points_granted coverage_summary",
             );
         }
-        "gem" | "support" => copy_same(
+        "gem" | "support" => copy_fields(
             &mut meta,
             "pob_id granted_effect_id additional_granted_effect_ids gem_type gem_family tier is_support req_str req_dex req_int natural_max_level cast_time tag_string skill_types minion_skill_types ignore_minion_types support_gems_only cannot_be_supported is_trigger",
         ),
-        "skill" => copy_same(
+        "skill" => copy_fields(
             &mut meta,
             "is_support from_item cast_time levels_count skill_types minion_skill_types ignore_minion_types support_gems_only cannot_be_supported is_trigger",
         ),
-        "unique" => copy_same(
+        "unique" => copy_fields(
             &mut meta,
             "full_name base_name item_type category league variants",
         ),
-        "base" => {
-            copy_pairs(&mut meta, &[("type", "item_type")]);
-            copy_same(
-                &mut meta,
-                "sub_type socket_limit quality hidden req weapon armour flask charm",
-            );
-        }
-        "mod" => copy_same(&mut meta, "category mod_type affix group level mod_tags"),
+        "base" => copy_fields(
+            &mut meta,
+            "type>item_type sub_type socket_limit quality hidden req weapon armour flask charm",
+        ),
+        "mod" => copy_fields(&mut meta, "category mod_type affix group level mod_tags"),
         "ascendancy" => {
-            copy_same(
+            copy_fields(
                 &mut meta,
                 "class base_ascendancy_id class_integer_id class_start_node_id ascend_class_id start_node_id node_count coverage_summary",
             );
@@ -369,25 +263,19 @@ pub(crate) fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonVal
                 meta.insert("override_count".to_string(), json!(op.len()));
             }
         }
-        "quest_reward" => copy_same(
+        "quest_reward" => copy_fields(
             &mut meta,
             "act area info quest_points area_level passive_node_id passive_string_id",
         ),
-        "config_option" => copy_pairs(
+        "config_option" => copy_fields(
             &mut meta,
-            &[
-                ("section", "section"),
-                ("var", "var"),
-                ("type", "option_type"),
-                ("default_state", "default_state"),
-                ("default_index", "default_index"),
-            ],
+            "section var type>option_type default_state default_index",
         ),
-        "inventory_slot" => copy_pairs(&mut meta, &[("id", "inventory_id"), ("slot_x", "slot_x")]),
-        "world_area" => copy_same(&mut meta, "act level is_map is_hideout is_town category"),
+        "inventory_slot" => copy_fields(&mut meta, "id>inventory_id slot_x"),
+        "world_area" => copy_fields(&mut meta, "act level is_map is_hideout is_town category"),
         _ => {}
     }
 
-    copy_pairs(&mut meta, &[("_overlay", "overlay")]);
+    copy_fields(&mut meta, "_overlay>overlay");
     JsonValue::Object(meta)
 }

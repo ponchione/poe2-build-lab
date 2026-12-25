@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 use crate::db::CoverageOverallStatus;
 
@@ -70,17 +71,12 @@ pub(super) fn select_side_candidates(
     for &idx in sorted_indices {
         let c = &candidates[idx];
         let is_full = c.entity.coverage_status == CoverageOverallStatus::Full;
-        let counter = if is_full {
-            &mut verified_taken
+        let (counter, limit) = if is_full {
+            (&mut verified_taken, max_verified)
         } else {
-            &mut unverified_taken
+            (&mut unverified_taken, max_unverified)
         };
-        let limit = if is_full {
-            max_verified
-        } else {
-            max_unverified
-        };
-        if *counter >= limit || !seen_dedup.insert(&c.dedup_key) {
+        if *counter >= limit || !seen_dedup.insert(&c.extract.dedup_key) {
             continue;
         }
         *counter += 1;
@@ -122,55 +118,49 @@ pub(super) fn compare_pairs(a: &SynergyPair, b: &SynergyPair) -> std::cmp::Order
         })
 }
 
-fn fill_diverse_bucket<T: Copy>(
-    items: impl IntoIterator<Item = T>,
+/// Selects up to `limit` pairs, the first `verified` ones ahead of the rest. Within each group,
+/// pairs that `try_take` accepts come before the ones it turns down.
+fn select_verified_first<'a, T>(
+    sorted_pairs: &'a [T],
+    verified: usize,
     limit: usize,
-    selected: &mut Vec<T>,
-    try_take: &mut impl FnMut(T) -> bool,
-) {
-    let mut deferred = Vec::new();
-    for item in items {
-        if selected.len() >= limit {
-            return;
+    mut try_take: impl FnMut(&'a T) -> bool,
+) -> Vec<&'a T> {
+    let (verified, unverified) = sorted_pairs.split_at(verified);
+    let mut selected = Vec::new();
+    for bucket in [verified, unverified] {
+        let mut deferred = Vec::new();
+        for pair in bucket {
+            if selected.len() >= limit {
+                return selected;
+            }
+            if try_take(pair) {
+                selected.push(pair);
+            } else {
+                deferred.push(pair);
+            }
         }
-        if try_take(item) {
-            selected.push(item);
-        } else {
-            deferred.push(item);
-        }
+        let room = limit - selected.len();
+        selected.extend(deferred.into_iter().take(room));
     }
-    for item in deferred {
-        if selected.len() >= limit {
-            break;
-        }
-        selected.push(item);
-    }
+    selected
 }
 
-fn select_verified_first_diverse<T: Copy>(
-    len: usize,
-    split: usize,
-    limit: usize,
-    item_at: impl Fn(usize) -> T,
-    mut try_take: impl FnMut(T) -> bool,
-) -> Vec<T> {
-    if limit == 0 || len == 0 {
-        return Vec::new();
+/// Counts one more pair for both entities unless either already has `max_per_entity`.
+fn take_entities<K: Copy + Eq + Hash>(
+    counts: &mut HashMap<K, usize>,
+    pair: [K; 2],
+    max_per_entity: usize,
+) -> bool {
+    let has_room = pair
+        .iter()
+        .all(|entity| counts.get(entity).is_none_or(|&n| n < max_per_entity));
+    if has_room {
+        for entity in pair {
+            *counts.entry(entity).or_default() += 1;
+        }
     }
-    let mut selected = Vec::with_capacity(limit.min(len));
-    fill_diverse_bucket(
-        (0..split).map(&item_at),
-        limit,
-        &mut selected,
-        &mut try_take,
-    );
-    fill_diverse_bucket(
-        (split..len).map(&item_at),
-        limit,
-        &mut selected,
-        &mut try_take,
-    );
-    selected
+    has_room
 }
 
 /// Selects up to `limit` scored pairs while preserving verified-first ordering and preventing any
@@ -179,71 +169,43 @@ pub(super) fn select_diverse_scored(
     sorted_pairs: &[ScoredPair],
     limit: usize,
     max_per_entity: usize,
-) -> Vec<ScoredPair> {
-    let split = sorted_pairs.partition_point(|p| p.verified);
-    let mut entity_counts: HashMap<usize, usize> = HashMap::new();
-    select_verified_first_diverse(
-        sorted_pairs.len(),
-        split,
-        limit,
-        |i| sorted_pairs[i],
-        |pair| {
-            let ec = entity_counts.get(&pair.en_idx).copied().unwrap_or(0);
-            let pc = entity_counts.get(&pair.py_idx).copied().unwrap_or(0);
-            if ec < max_per_entity && pc < max_per_entity {
-                *entity_counts.entry(pair.en_idx).or_insert(0) += 1;
-                *entity_counts.entry(pair.py_idx).or_insert(0) += 1;
-                true
-            } else {
-                false
-            }
-        },
-    )
+) -> Vec<&ScoredPair> {
+    let verified = sorted_pairs.partition_point(|p| p.verified);
+    let mut entity_counts = HashMap::new();
+    select_verified_first(sorted_pairs, verified, limit, |pair| {
+        take_entities(
+            &mut entity_counts,
+            [pair.en_idx, pair.py_idx],
+            max_per_entity,
+        )
+    })
 }
 
 /// Selects up to `limit` pairs across multiple mechanics so the default overview stays diverse
 /// while strictly keeping verified pairs ahead of unverified pairs.
 pub(super) fn select_cross_mechanic_pairs(
-    sorted_pairs: Vec<SynergyPair>,
+    sorted_pairs: &[SynergyPair],
     limit: usize,
 ) -> Vec<SynergyPair> {
     const MAX_PER_ENTITY: usize = 2;
-    let split = sorted_pairs.partition_point(|p| p.verified);
+    let verified = sorted_pairs.partition_point(|p| p.verified);
     let max_per_mechanic = (limit / 6).clamp(2, 4);
-    let selected_indices = {
-        let mut mech_counts: HashMap<&str, usize> = HashMap::new();
-        let mut entity_counts: HashMap<(&str, &str, &str), usize> = HashMap::new();
-        select_verified_first_diverse(
-            sorted_pairs.len(),
-            split,
-            limit,
-            |i| i,
-            |idx| {
-                let pair = &sorted_pairs[idx];
-                let ek = entity_sort_key(&pair.enabler);
-                let pk = entity_sort_key(&pair.payoff);
-                let ec = entity_counts.get(&ek).copied().unwrap_or(0);
-                let pc = entity_counts.get(&pk).copied().unwrap_or(0);
-                let mc = mech_counts
-                    .get(pair.mechanic.as_str())
-                    .copied()
-                    .unwrap_or(0);
-                if mc < max_per_mechanic && ec < MAX_PER_ENTITY && pc < MAX_PER_ENTITY {
-                    *mech_counts.entry(pair.mechanic.as_str()).or_insert(0) += 1;
-                    *entity_counts.entry(ek).or_insert(0) += 1;
-                    *entity_counts.entry(pk).or_insert(0) += 1;
-                    true
-                } else {
-                    false
-                }
-            },
-        )
-    };
-    let mut slots: Vec<Option<SynergyPair>> = sorted_pairs.into_iter().map(Some).collect();
-    selected_indices
-        .into_iter()
-        .filter_map(|idx| slots[idx].take())
-        .collect()
+    let mut mechanic_counts: HashMap<&str, usize> = HashMap::new();
+    let mut entity_counts = HashMap::new();
+    select_verified_first(sorted_pairs, verified, limit, |pair| {
+        let mechanic_count = mechanic_counts.entry(&pair.mechanic).or_default();
+        let entities = [
+            entity_sort_key(&pair.enabler),
+            entity_sort_key(&pair.payoff),
+        ];
+        let is_taken = *mechanic_count < max_per_mechanic
+            && take_entities(&mut entity_counts, entities, MAX_PER_ENTITY);
+        *mechanic_count += usize::from(is_taken);
+        is_taken
+    })
+    .into_iter()
+    .cloned()
+    .collect()
 }
 
 pub(super) fn summarize_excluded(

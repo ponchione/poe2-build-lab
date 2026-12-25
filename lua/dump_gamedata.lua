@@ -10,15 +10,12 @@ local dump_areas = dofile(script_dir .. "dump_gamedata_areas.lua")
 local dump_quests = dofile(script_dir .. "dump_gamedata_quests.lua")
 dump_fast.bootstrap_lean_pob2(stderr)
 
-local OBJECT_MT, ARRAY_MT = pob2_common.OBJECT_MT, pob2_common.ARRAY_MT
 local json_object, json_array = pob2_common.json_object, pob2_common.json_array
 local sorted_keys, sorted_numeric_keys = pob2_common.sorted_keys, pob2_common.sorted_numeric_keys
-local pob2_version_string = pob2_common.pob2_version_string
-local strip_pob_colors, is_finite_number = dump_fast.strip_pob_colors, dump_fast.is_finite_number
+local sanitize_value, is_finite_number = dump_fast.sanitize_value, dump_fast.is_finite_number
 
-local function sanitize_value(v, depth, seen)
-	return dump_fast.sanitize_value(v, depth, seen, OBJECT_MT, ARRAY_MT)
-end
+local function finite_or_nil(v) return is_finite_number(v) and v or nil end
+local function string_or_nil(v) return v and tostring(v) or nil end
 
 local CANONICAL_SKILL_TYPES = {
 	[7] = "Hit",
@@ -29,90 +26,58 @@ local CANONICAL_SKILL_TYPES = {
 }
 
 local skill_type_names = {}
-if type(SkillType) == "table" then
-	for _, k in ipairs(sorted_keys(SkillType)) do
-		local val = SkillType[k]
-		if type(val) == "number" then
-			local prev = skill_type_names[val]
-			if not prev or #k < #prev or (#k == #prev and k < prev) then
-				skill_type_names[val] = k
-			end
-		end
+for k, val in pairs(SkillType) do
+	local prev = skill_type_names[val]
+	if type(val) == "number" and (not prev or #k < #prev or (#k == #prev and k < prev)) then
+		skill_type_names[val] = k
 	end
-	for val, canonical in pairs(CANONICAL_SKILL_TYPES) do
-		if SkillType[canonical] == val then
-			skill_type_names[val] = canonical
-		end
-	end
+end
+for val, canonical in pairs(CANONICAL_SKILL_TYPES) do
+	if SkillType[canonical] == val then skill_type_names[val] = canonical end
 end
 
-local function decode_skill_type_set(tbl)
+local function sorted_true_keys(tbl, names)
 	local out = json_array()
-	if type(tbl) ~= "table" then
-		return out
+	for k, v in pairs(tbl or {}) do
+		if v then out[#out + 1] = names and names[k] or tostring(k) end
 	end
-	local names = {}
-	for k, v in pairs(tbl) do
-		if v then
-			names[#names + 1] = skill_type_names[k] or tostring(k)
-		end
-	end
-	table.sort(names)
-	for i = 1, #names do
-		out[i] = names[i]
-	end
+	table.sort(out)
 	return out
 end
+
+local function decode_skill_type_set(tbl) return sorted_true_keys(tbl, skill_type_names) end
 
 local function decode_skill_type_list(tbl)
 	local out = json_array()
-	if type(tbl) ~= "table" then
-		return out
-	end
-	for i = 1, #tbl do
-		local v = tbl[i]
-		out[#out + 1] = skill_type_names[v] or tostring(v)
-	end
-	return out
-end
-
-local function sorted_true_keys(tbl)
-	local out = json_array()
-	if type(tbl) ~= "table" then
-		return out
-	end
-	local list = {}
-	for k, v in pairs(tbl) do
-		if v then
-			list[#list + 1] = tostring(k)
-		end
-	end
-	table.sort(list)
-	for i = 1, #list do
-		out[i] = list[i]
-	end
+	for i, v in ipairs(tbl or {}) do out[i] = skill_type_names[v] or tostring(v) end
 	return out
 end
 
 local function copy_flat_array(tbl)
 	local out = json_array()
-	if type(tbl) ~= "table" then
-		return out
-	end
-	for i = 1, #tbl do
-		local v = tbl[i]
-		local tv = type(v)
-		if tv == "string" or tv == "boolean" or is_finite_number(v) then
-			out[#out + 1] = v
-		end
+	for _, v in ipairs(tbl or {}) do
+		if type(v) == "string" or type(v) == "boolean" or is_finite_number(v) then out[#out + 1] = v end
 	end
 	return out
 end
 
-local describe_stats = data and data.describeStats
-local skill_stat_map = (data and data.skillStatMap) or {}
-local describe_with_cov = dump_cov.make_stat_describer_inspector(describe_stats, skill_stat_map)
+local function string_array(tbl)
+	local out = json_array()
+	for i, v in ipairs(tbl or {}) do out[i] = tostring(v) end
+	return out
+end
+
+local describe_with_cov = dump_cov.make_stat_describer_inspector()
 local check_mod_line_coverage, check_multiline_mod_coverage = dump_cov.make_mod_coverage_checker()
+
+local function summarize_level(level)
+	if not level then return nil end
+	local out = json_object()
+	for k, v in pairs(level) do
+		if type(k) == "string" then out[k] = sanitize_value(v) end
+	end
+	return out
+end
 
 local function extract_granted_effect_details(ge, gem_for_display)
 	local levels = ge.levels or {}
@@ -120,83 +85,45 @@ local function extract_granted_effect_details(ge, gem_for_display)
 	local levels_count = #level_keys
 	local min_lvl = level_keys[1] or 1
 	local max_lvl = level_keys[levels_count] or min_lvl
-	local default_lvl
-	if gem_for_display and gem_for_display.naturalMaxLevel then
-		default_lvl = gem_for_display.naturalMaxLevel
-	elseif levels[20] then
-		default_lvl = 20
-	else
-		default_lvl = max_lvl
-	end
+	local default_lvl = (gem_for_display and gem_for_display.naturalMaxLevel) or (levels[20] and 20) or max_lvl
 	if not levels[default_lvl] and levels_count > 0 then
 		local best = min_lvl
-		for i = 1, levels_count do
-			if level_keys[i] <= default_lvl then
-				best = level_keys[i]
-			end
+		for _, lvl in ipairs(level_keys) do
+			if lvl <= default_lvl then best = lvl end
 		end
 		default_lvl = best
 	end
-	if default_lvl < 1 then
-		default_lvl = 1
+	default_lvl = math.max(default_lvl, 1)
+
+	local actor_level = levels[default_lvl] and finite_or_nil(levels[default_lvl].levelRequirement) or 80
+	local function display_instance(quality)
+		return { level = default_lvl, quality = quality, actorLevel = actor_level, gemData = gem_for_display }
 	end
-
-	local lvl_tbl = levels[default_lvl]
-	local actor_level = (lvl_tbl and is_finite_number(lvl_tbl.levelRequirement) and lvl_tbl.levelRequirement) or 80
-
-	local display_instance = {
-		level = default_lvl,
-		quality = 0,
-		actorLevel = actor_level,
-		gemData = gem_for_display,
-	}
-	local has_quality_stats = type(ge.qualityStats) == "table" and #ge.qualityStats > 0
-	local q20_instance = has_quality_stats
-			and {
-				level = default_lvl,
-				quality = 20,
-				actorLevel = actor_level,
-				gemData = gem_for_display,
-			}
-		or nil
 
 	local stat_sets_out = json_array()
 	local coverage_lines = json_array()
 
 	for _, stat_set in ipairs(ge.statSets or {}) do
-		local stats_arr = json_array()
-		for _, st in ipairs(stat_set.stats or {}) do
-			stats_arr[#stats_arr + 1] = tostring(st)
-		end
-
 		local const_stats_arr = json_array()
 		for _, pair in ipairs(stat_set.constantStats or {}) do
-			if type(pair) == "table" and pair[1] ~= nil then
-				const_stats_arr[#const_stats_arr + 1] = json_array({
-					tostring(pair[1]),
-					is_finite_number(pair[2]) and pair[2] or tostring(pair[2]),
-				})
-			end
+			const_stats_arr[#const_stats_arr + 1] = json_array({ tostring(pair[1]), finite_or_nil(pair[2]) or tostring(pair[2]) })
 		end
 
 		local described_lines = json_array()
 		local describe_error = nil
-		local set_label = (stat_set.label and stat_set.label ~= "" and tostring(stat_set.label))
-			or (ge.name and tostring(ge.name))
-			or (ge.id and tostring(ge.id))
-			or ""
+		local set_label = tostring((stat_set.label ~= "" and stat_set.label) or ge.name or ge.id or "")
 
-		if describe_stats and stat_set.statDescriptionScope then
+		if stat_set.statDescriptionScope then
 			local local_map, seen_stats, seen_lines = stat_set.statMap, {}, {}
 			local function describe_pass(inst, is_q20)
 				local ok_stats, stats = pcall(calcLib.buildSkillInstanceStats, inst, ge, stat_set, false)
-				if not (ok_stats and type(stats) == "table") then
+				if not ok_stats then
 					if not is_q20 then describe_error = tostring(stats) end
 					return
 				end
 				local ok_desc, entries = describe_with_cov(stats, stat_set.statDescriptionScope, is_q20, local_map)
-				if not (ok_desc and type(entries) == "table") then
-					if not is_q20 then describe_error = tostring(entries) end
+				if not ok_desc then
+					if not is_q20 then describe_error = entries end
 					return
 				end
 				for _, e in ipairs(entries) do
@@ -225,50 +152,25 @@ local function extract_granted_effect_details(ge, gem_for_display)
 					end
 				end
 			end
-			describe_pass(display_instance, false)
-			if q20_instance then describe_pass(q20_instance, true) end
+			describe_pass(display_instance(0), false)
+			if ge.qualityStats and #ge.qualityStats > 0 then describe_pass(display_instance(20), true) end
 		end
 
 		stat_sets_out[#stat_sets_out + 1] = {
-			granted_effect_id = ge.id and tostring(ge.id) or nil,
+			granted_effect_id = string_or_nil(ge.id),
 			label = set_label,
-			stat_description_scope = stat_set.statDescriptionScope and tostring(stat_set.statDescriptionScope) or nil,
+			stat_description_scope = string_or_nil(stat_set.statDescriptionScope),
 			base_flags = sorted_true_keys(stat_set.baseFlags),
-			stats = stats_arr,
+			stats = string_array(stat_set.stats),
 			constant_stats = const_stats_arr,
 			described_lines = described_lines,
 			describe_error = describe_error,
 		}
 	end
 
-	local function summarize_level(tbl)
-		if type(tbl) ~= "table" then
-			return nil
-		end
-		local out = json_object()
-		for _, k in ipairs(sorted_keys(tbl)) do
-			if type(k) == "string" then
-				local sv = sanitize_value(tbl[k], 0)
-				if sv ~= nil then
-					out[k] = sv
-				end
-			end
-		end
-		return out
-	end
-
-	local gem_family = json_array()
-	if type(ge.gemFamily) == "table" then
-		for _, f in ipairs(ge.gemFamily) do
-			gem_family[#gem_family + 1] = tostring(f)
-		end
-	elseif type(ge.gemFamily) == "string" then
-		gem_family[#gem_family + 1] = ge.gemFamily
-	end
-
 	return {
-		id = ge.id and tostring(ge.id) or nil,
-		name = ge.name and tostring(ge.name) or nil,
+		id = string_or_nil(ge.id),
+		name = string_or_nil(ge.name),
 		is_support = not not ge.support,
 		is_lineage = not not ge.isLineage,
 		levels_count = levels_count,
@@ -276,14 +178,14 @@ local function extract_granted_effect_details(ge, gem_for_display)
 		level_1 = summarize_level(levels[min_lvl]),
 		level_max = summarize_level(levels[default_lvl]),
 		color = ge.color,
-		cast_time = is_finite_number(ge.castTime) and ge.castTime or nil,
-		description = ge.description and tostring(ge.description) or nil,
+		cast_time = finite_or_nil(ge.castTime),
+		description = string_or_nil(ge.description),
 		from_item = not not ge.fromItem,
 		from_tree = not not ge.fromTree,
 		unique_triggered = not not ge.uniqueTriggered,
 		hidden = not not ge.hidden,
 		legacy = not not ge.legacy,
-		gem_family = gem_family,
+		gem_family = string_array(type(ge.gemFamily) == "string" and { ge.gemFamily } or ge.gemFamily),
 		weapon_types = sorted_true_keys(ge.weaponTypes),
 		minion_list = copy_flat_array(ge.minionList),
 		support_context = sanitize_value(ge.supportContext),
@@ -316,6 +218,23 @@ local function merge_sorted_string_arrays(arrays)
 	end
 	table.sort(list)
 	return json_array(list)
+end
+
+local GRANTED_EFFECT_FIELDS = {
+	"id", "name", "is_support", "is_lineage", "description", "skill_types", "minion_skill_types",
+}
+local SHARED_EFFECT_FIELDS = {
+	"cast_time", "levels_count", "default_level", "level_1", "level_max",
+	"require_skill_types", "exclude_skill_types", "add_skill_types",
+	"ignore_minion_types", "support_gems_only", "cannot_be_supported", "is_trigger",
+}
+local PRIMARY_EFFECT_FIELDS = {
+	"from_tree", "unique_triggered", "hidden", "legacy", "support_context", "quality_stats", "alt_quality_stats", "color",
+}
+
+local function copy_fields(dst, src, fields)
+	for _, field in ipairs(fields) do dst[field] = src[field] end
+	return dst
 end
 
 local function dump_gems_and_skills()
@@ -358,33 +277,21 @@ local function dump_gems_and_skills()
 
 		local effects = pob2_common.collect_unique_effects(gem.grantedEffectList, ge, false)
 
-		local is_support = not not (ge and ge.support)
-		local primary_eff = ge
-		if not is_support and type(gem.grantedEffectList) == "table" then
-			local first_eff = gem.grantedEffectList[1]
-			if type(first_eff) == "table" and not first_eff.support then
-				primary_eff = first_eff
-			end
-		end
+		local is_support = not not ge.support
+		local first_eff = gem.grantedEffectList[1]
+		local primary_eff = (not is_support and first_eff and not first_eff.support) and first_eff or ge
 
 		local primary_info = nil
-		local is_lineage = not not (ge and ge.isLineage)
-		local all_stat_sets = json_array()
-		local all_coverage_lines = json_array()
-		local granted_effects_out = json_array()
-		local active_skill_type_lists = {}
-		local active_minion_type_lists = {}
-		local weapon_type_lists = {}
-		local minion_lists = {}
+		local is_lineage = false
+		local all_stat_sets, all_coverage_lines, granted_effects_out = json_array(), json_array(), json_array()
+		local active_skill_type_lists, active_minion_type_lists = {}, {}
+		local weapon_type_lists, minion_lists = {}, {}
+		local descriptions = json_array()
 		local descriptions_seen = {}
-		local primary_desc = nil
-		local additional_descriptions = json_array()
 
 		for _, eff in ipairs(effects) do
 			local info = extract_granted_effect_details(eff, gem)
-			if info.is_lineage then
-				is_lineage = true
-			end
+			is_lineage = is_lineage or info.is_lineage
 			if eff == primary_eff then
 				primary_info = info
 			end
@@ -396,111 +303,56 @@ local function dump_gems_and_skills()
 			end
 			if info.description and info.description ~= "" and not descriptions_seen[info.description] then
 				descriptions_seen[info.description] = true
-				if eff == primary_eff and primary_desc == nil then
-					primary_desc = info.description
-				elseif primary_desc == nil then
-					primary_desc = info.description
-				else
-					additional_descriptions[#additional_descriptions + 1] = info.description
-				end
+				descriptions[#descriptions + 1] = info.description
 			end
 			if not is_support and not info.is_support then
 				active_skill_type_lists[#active_skill_type_lists + 1] = info.skill_types
 				active_minion_type_lists[#active_minion_type_lists + 1] = info.minion_skill_types
 			end
-			if #info.weapon_types > 0 then
-				weapon_type_lists[#weapon_type_lists + 1] = info.weapon_types
-			end
-			if #info.minion_list > 0 then
-				minion_lists[#minion_lists + 1] = info.minion_list
-			end
-			granted_effects_out[#granted_effects_out + 1] = {
-				id = info.id,
-				name = info.name,
-				is_support = info.is_support,
-				is_lineage = info.is_lineage,
-				cast_time = info.cast_time,
-				description = info.description,
-				levels_count = info.levels_count,
-				default_level = info.default_level,
-				level_1 = info.level_1,
-				level_max = info.level_max,
-				skill_types = info.skill_types,
-				minion_skill_types = info.minion_skill_types,
-				require_skill_types = info.require_skill_types,
-				exclude_skill_types = info.exclude_skill_types,
-				add_skill_types = info.add_skill_types,
-				ignore_minion_types = info.ignore_minion_types,
-				support_gems_only = info.support_gems_only,
-				cannot_be_supported = info.cannot_be_supported,
-				is_trigger = info.is_trigger,
-			}
+			weapon_type_lists[#weapon_type_lists + 1] = info.weapon_types
+			minion_lists[#minion_lists + 1] = info.minion_list
+			granted_effects_out[#granted_effects_out + 1] = copy_fields(copy_fields({}, info, GRANTED_EFFECT_FIELDS), info, SHARED_EFFECT_FIELDS)
 		end
 
-		if not primary_info and ge then
-			primary_info = extract_granted_effect_details(ge, gem)
-		end
-
-		local skill_types_out
-		local minion_skill_types_out
-		if not is_support and #active_skill_type_lists > 0 then
+		local skill_types_out, minion_skill_types_out = primary_info.skill_types, primary_info.minion_skill_types
+		if #active_skill_type_lists > 0 then
 			skill_types_out = merge_sorted_string_arrays(active_skill_type_lists)
 			minion_skill_types_out = merge_sorted_string_arrays(active_minion_type_lists)
-		else
-			skill_types_out = primary_info and primary_info.skill_types or json_array()
-			minion_skill_types_out = primary_info and primary_info.minion_skill_types or json_array()
 		end
 
-		gems_out[#gems_out + 1] = {
+		local row = {
 			id = gem_id,
 			pob_id = tostring(pob_id),
-			variant_id = gem.variantId and tostring(gem.variantId) or nil,
-			granted_effect_id = gem.grantedEffectId and tostring(gem.grantedEffectId) or nil,
+			variant_id = string_or_nil(gem.variantId),
+			granted_effect_id = string_or_nil(gem.grantedEffectId),
 			additional_granted_effect_ids = additional_ids,
 			name = tostring(gem.name or ""),
-			base_type_name = gem.baseTypeName and tostring(gem.baseTypeName) or nil,
-			gem_type = gem.gemType and tostring(gem.gemType) or nil,
-			gem_family = gem.gemFamily and tostring(gem.gemFamily) or nil,
-			tier = is_finite_number(gem.Tier) and gem.Tier or nil,
+			base_type_name = string_or_nil(gem.baseTypeName),
+			gem_type = string_or_nil(gem.gemType),
+			gem_family = string_or_nil(gem.gemFamily),
+			tier = finite_or_nil(gem.Tier),
 			is_support = is_support,
 			is_lineage = is_lineage,
-			weapon_requirements = gem.weaponRequirements and tostring(gem.weaponRequirements) or nil,
+			weapon_requirements = string_or_nil(gem.weaponRequirements),
 			weapon_types = merge_sorted_string_arrays(weapon_type_lists),
 			minion_list = merge_sorted_string_arrays(minion_lists),
-			from_tree = not not (primary_info and primary_info.from_tree),
-			unique_triggered = not not (primary_info and primary_info.unique_triggered),
-			hidden = not not (primary_info and primary_info.hidden),
-			legacy = not not (primary_info and primary_info.legacy),
-			support_context = primary_info and primary_info.support_context or nil,
-			quality_stats = primary_info and primary_info.quality_stats or nil,
-			alt_quality_stats = primary_info and primary_info.alt_quality_stats or nil,
 			req_str = gem.reqStr or 0,
 			req_dex = gem.reqDex or 0,
 			req_int = gem.reqInt or 0,
 			natural_max_level = gem.naturalMaxLevel or 1,
-			tag_string = gem.tagString and tostring(gem.tagString) or "",
+			tag_string = tostring(gem.tagString or ""),
 			tags = sorted_true_keys(gem.tags),
-			color = primary_info and primary_info.color or nil,
-			cast_time = primary_info and primary_info.cast_time or nil,
-			description = primary_desc,
-			additional_descriptions = additional_descriptions,
+			description = table.remove(descriptions, 1),
+			additional_descriptions = descriptions,
 			skill_types = skill_types_out,
 			minion_skill_types = minion_skill_types_out,
-			require_skill_types = primary_info and primary_info.require_skill_types or json_array(),
-			exclude_skill_types = primary_info and primary_info.exclude_skill_types or json_array(),
-			add_skill_types = primary_info and primary_info.add_skill_types or json_array(),
-			ignore_minion_types = not not (primary_info and primary_info.ignore_minion_types),
-			support_gems_only = not not (primary_info and primary_info.support_gems_only),
-			cannot_be_supported = not not (primary_info and primary_info.cannot_be_supported),
-			is_trigger = not not (primary_info and primary_info.is_trigger),
 			granted_effects = granted_effects_out,
-			levels_count = primary_info and primary_info.levels_count or 0,
-			default_level = primary_info and primary_info.default_level or 1,
-			level_1 = primary_info and primary_info.level_1 or nil,
-			level_max = primary_info and primary_info.level_max or nil,
 			stat_sets = all_stat_sets,
 			coverage_lines = all_coverage_lines,
 		}
+		copy_fields(row, primary_info, SHARED_EFFECT_FIELDS)
+		copy_fields(row, primary_info, PRIMARY_EFFECT_FIELDS)
+		gems_out[#gems_out + 1] = row
 	end
 
 	local skills_out = json_array()
@@ -508,9 +360,6 @@ local function dump_gems_and_skills()
 		if not gem_granted_ids[skill_id] then
 			local ge = data.skills[skill_id]
 			local ge_info = extract_granted_effect_details(ge, nil)
-			ge_info.id = tostring(skill_id)
-			ge_info.name = tostring(ge.name or skill_id)
-			ge_info.is_support = not not ge.support
 			ge_info.parent_gem_id = additional_parent_gem[skill_id]
 			skills_out[#skills_out + 1] = ge_info
 		end
@@ -519,12 +368,7 @@ local function dump_gems_and_skills()
 	return gems_out, skills_out
 end
 
-local ITEM_MOD_LINE_LISTS = pob2_common.ITEM_MOD_LINE_LISTS
-
 local function is_legacy_variant_label(label)
-	if type(label) ~= "string" then
-		return false
-	end
 	return label:find("Pre%s+%d+%.%d+") ~= nil
 		or label:match("^%d+%.%d+[%d%.%a]*$") ~= nil
 		or label:find("QoL Test Variant", 1, true) ~= nil
@@ -543,77 +387,44 @@ local function should_include_unique_mod_line(item, ml, non_legacy_variant_indic
 	if not ml.variantList then
 		return true
 	end
-	if not non_legacy_variant_indices or #non_legacy_variant_indices == 0 then
-		return not item.CheckModLineVariant or item:CheckModLineVariant(ml)
-	end
-	for i = 1, #non_legacy_variant_indices do
-		if ml.variantList[non_legacy_variant_indices[i]] then
-			return true
-		end
+	if #non_legacy_variant_indices == 0 then return item:CheckModLineVariant(ml) end
+	for _, idx in ipairs(non_legacy_variant_indices) do
+		if ml.variantList[idx] then return true end
 	end
 	return false
 end
 
-local function extract_item_lines_and_coverage(item)
-	local buff_lines = json_array()
-	local enchant_lines = json_array()
-	local rune_lines = json_array()
-	local implicit_lines = json_array()
-	local explicit_lines = json_array()
-	local coverage_lines = json_array()
-	local seen_by_list = {}
-	local seen_cov = {}
-	local non_legacy_variant_indices = nil
-	if item and type(item.variantList) == "table" and #item.variantList > 0 then
-		local indices = {}
-		for idx = 1, #item.variantList do
-			if not is_legacy_variant_label(item.variantList[idx]) then
-				indices[#indices + 1] = idx
-			end
-		end
-		non_legacy_variant_indices = indices
+local UNIQUE_LINE_FIELDS = {
+	buffModLines = "buff_lines",
+	enchantModLines = "enchant_lines",
+	runeModLines = "rune_lines",
+	implicitModLines = "implicit_lines",
+	explicitModLines = "explicit_lines",
+	classRequirementModLines = "explicit_lines",
+}
+
+local function add_item_lines_and_coverage(row, item)
+	row.coverage_lines = json_array()
+	for _, field in pairs(UNIQUE_LINE_FIELDS) do row[field] = json_array() end
+	local seen, non_legacy_variant_indices = {}, {}
+	for idx, label in ipairs(item.variantList or {}) do
+		if not is_legacy_variant_label(label) then non_legacy_variant_indices[#non_legacy_variant_indices + 1] = idx end
 	end
-
-	local function push_unique(dst, bucket, line_text)
-		local key = bucket .. "\0" .. line_text
-		if not seen_by_list[key] then
-			seen_by_list[key] = true
-			dst[#dst + 1] = line_text
-		end
+	local function push_unique(field, key, value)
+		if seen[field .. "\0" .. key] then return end
+		seen[field .. "\0" .. key] = true
+		row[field][#row[field] + 1] = value
 	end
-
-	local list_buckets = {
-		buffModLines = { buff_lines, "buff" },
-		enchantModLines = { enchant_lines, "enchant" },
-		runeModLines = { rune_lines, "rune" },
-		implicitModLines = { implicit_lines, "implicit" },
-		explicitModLines = { explicit_lines, "explicit" },
-		classRequirementModLines = { explicit_lines, "explicit" },
-	}
-
-	for _, list_name in ipairs(ITEM_MOD_LINE_LISTS) do
-		local mod_lines = item[list_name]
-		local bucket_info = list_buckets[list_name]
-		if type(mod_lines) == "table" then
-			for _, ml in ipairs(mod_lines) do
-				if should_include_unique_mod_line(item, ml, non_legacy_variant_indices) then
-					local line_text = tostring(ml.line or "")
-					if line_text ~= "" then
-						if bucket_info then push_unique(bucket_info[1], bucket_info[2], line_text) end
-						local extra_text = ml.extra and tostring(ml.extra) or nil
-						local status = not ml.extra and "full" or ((not ml.modList or #ml.modList == 0) and "none" or "partial")
-						local cov_key = line_text .. "\0" .. status
-						if not seen_cov[cov_key] then
-							seen_cov[cov_key] = true
-							coverage_lines[#coverage_lines + 1] = { line = line_text, status = status, extra = extra_text }
-						end
-					end
-				end
+	for _, list_name in ipairs(pob2_common.ITEM_MOD_LINE_LISTS) do
+		for _, ml in ipairs(item[list_name] or {}) do
+			local line = tostring(ml.line or "")
+			if line ~= "" and should_include_unique_mod_line(item, ml, non_legacy_variant_indices) then
+				push_unique(UNIQUE_LINE_FIELDS[list_name], line, line)
+				local status, extra = dump_cov.classify_mod_parse(ml.modList or {}, ml.extra)
+				push_unique("coverage_lines", line .. "\0" .. status, { line = line, status = status, extra = extra })
 			end
 		end
 	end
-
-	return buff_lines, enchant_lines, rune_lines, implicit_lines, explicit_lines, coverage_lines
 end
 
 local function dump_uniques()
@@ -625,63 +436,34 @@ local function dump_uniques()
 		if type(list) == "table" then
 			for idx, raw in ipairs(list) do
 				local item = new("Item"):Item(raw, "UNIQUE", true)
-				if item and item.base and itemLib and itemLib.addRuneforgingBaseVariants then
-					itemLib.addRuneforgingBaseVariants(item)
-				end
-				local full_name = (item and item.name) or (category .. ":" .. tostring(idx))
-				local title = (item and item.title) or full_name
-				local unique_id = full_name
-				if seen_ids[unique_id] then
-					seen_ids[unique_id] = seen_ids[unique_id] + 1
-					unique_id = full_name .. " #" .. tostring(seen_ids[unique_id])
-				else
-					seen_ids[unique_id] = 1
-				end
-
-				local buff_lines, enchant_lines, rune_lines, implicit_lines, explicit_lines, coverage_lines =
-					extract_item_lines_and_coverage(item)
-
-				local variants = json_array()
-				if item and type(item.variantList) == "table" then
-					for _, v in ipairs(item.variantList) do
-						variants[#variants + 1] = tostring(v)
-					end
-				end
+				itemLib.addRuneforgingBaseVariants(item)
+				local full_name = item.name or (category .. ":" .. idx)
+				seen_ids[full_name] = (seen_ids[full_name] or 0) + 1
+				local unique_id = seen_ids[full_name] == 1 and full_name or (full_name .. " #" .. seen_ids[full_name])
 
 				local granted_skills = json_array()
-				if item and type(item.grantedSkills) == "table" then
-					for _, gs in ipairs(item.grantedSkills) do
-						local sv = sanitize_value(gs, 0)
-						if sv ~= nil then
-							granted_skills[#granted_skills + 1] = sv
-						end
-					end
-				end
+				for _, gs in ipairs(item.grantedSkills or {}) do granted_skills[#granted_skills + 1] = sanitize_value(gs) end
 
-				uniques_out[#uniques_out + 1] = {
-					id = tostring(unique_id),
-					name = tostring(title),
-					full_name = tostring(full_name),
-					base_name = item and item.baseName and tostring(item.baseName) or nil,
-					item_type = item and item.type and tostring(item.type) or nil,
-					category = tostring(category),
-					league = item and item.league and tostring(item.league) or nil,
-					source = item and item.source and tostring(item.source) or nil,
-					corrupted = not not (item and item.corrupted),
-					socket_limit = item and is_finite_number(item.socketLimit) and item.socketLimit or nil,
-					jewel_radius_index = item and is_finite_number(item.jewelRadiusIndex) and item.jewelRadiusIndex or nil,
-					variants = variants,
-					base_variants = copy_flat_array(item and item.baseList),
-					version_list = copy_flat_array(item and item.versionList),
+				local row = {
+					id = unique_id,
+					name = tostring(item.title or full_name),
+					full_name = full_name,
+					base_name = string_or_nil(item.baseName),
+					item_type = string_or_nil(item.type),
+					category = category,
+					league = string_or_nil(item.league),
+					source = string_or_nil(item.source),
+					corrupted = not not item.corrupted,
+					socket_limit = finite_or_nil(item.socketLimit),
+					jewel_radius_index = finite_or_nil(item.jewelRadiusIndex),
+					variants = string_array(item.variantList),
+					base_variants = copy_flat_array(item.baseList),
+					version_list = copy_flat_array(item.versionList),
 					granted_skills = granted_skills,
-					raw = tostring(raw),
-					buff_lines = buff_lines,
-					enchant_lines = enchant_lines,
-					rune_lines = rune_lines,
-					implicit_lines = implicit_lines,
-					explicit_lines = explicit_lines,
-					coverage_lines = coverage_lines,
+					raw = raw,
 				}
+				add_item_lines_and_coverage(row, item)
+				uniques_out[#uniques_out + 1] = row
 			end
 		end
 	end
@@ -702,10 +484,7 @@ local function dump_bases()
 			local line_str = tostring(line)
 			if line_str ~= "" then
 				imp_lines[#imp_lines + 1] = line_str
-				local cov = check_mod_line_coverage(line_str, false)
-				if cov then
-					cov_lines[#cov_lines + 1] = cov
-				end
+				cov_lines[#cov_lines + 1] = check_mod_line_coverage(line_str, false)
 			end
 		end
 
@@ -713,15 +492,15 @@ local function dump_bases()
 			id = tostring(id),
 			name = tostring(b.name or ""),
 			type = tostring(b.type or ""),
-			sub_type = b.subType and tostring(b.subType) or nil,
-			socket_limit = is_finite_number(b.socketLimit) and b.socketLimit or nil,
-			quality = is_finite_number(b.quality) and b.quality or nil,
-			spirit = is_finite_number(b.spirit) and b.spirit or nil,
-			charm_limit = is_finite_number(b.charmLimit) and b.charmLimit or nil,
+			sub_type = string_or_nil(b.subType),
+			socket_limit = finite_or_nil(b.socketLimit),
+			quality = finite_or_nil(b.quality),
+			spirit = finite_or_nil(b.spirit),
+			charm_limit = finite_or_nil(b.charmLimit),
 			variant_list = copy_flat_array(b.variantList),
 			granted_skills_have_no_reservation = not not b.grantedSkillsHaveNoReservation,
 			hidden = not not b.hidden,
-			implicit = b.implicit and tostring(b.implicit) or nil,
+			implicit = string_or_nil(b.implicit),
 			implicit_lines = imp_lines,
 			implicit_mod_types = sanitize_value(b.implicitModTypes),
 			req = sanitize_value(b.req),
@@ -755,16 +534,13 @@ local function dump_mods()
 
 					local function collect_rune_lines(src, prefix)
 						local dst = json_array()
-						if type(src) ~= "table" then return dst end
-						for i = 1, #src do
-							local line_str = src[i]
+						for _, line_str in ipairs(src or {}) do
 							if type(line_str) == "string" and line_str ~= "" then
 								dst[#dst + 1] = line_str
 								all_lines[#all_lines + 1] = prefix .. line_str
 								if not seen_cov[line_str] then
 									seen_cov[line_str] = true
-									local cov = check_mod_line_coverage(line_str, false)
-									if cov then cov_lines[#cov_lines + 1] = cov end
+									cov_lines[#cov_lines + 1] = check_mod_line_coverage(line_str, false)
 								end
 							end
 						end
@@ -774,7 +550,7 @@ local function dump_mods()
 					for _, slot_key in ipairs(sorted_keys(rune)) do
 						local slot_val = rune[slot_key]
 						if type(slot_val) == "table" then
-							local stype = slot_val.type and tostring(slot_val.type) or "Rune"
+							local stype = tostring(slot_val.type or "Rune")
 							detected_type = detected_type or stype
 							type_tags[stype:lower()] = true
 
@@ -785,10 +561,10 @@ local function dump_mods()
 								lines = slot_lines,
 								bonded = #bonded_lines > 0 and bonded_lines or nil,
 								type = stype,
-								level_req = is_finite_number(slot_val.levelReq) and slot_val.levelReq or nil,
+								level_req = finite_or_nil(slot_val.levelReq),
 								local_mod = slot_val.localMod,
-								limit = is_finite_number(slot_val.limit) and slot_val.limit or nil,
-								limit_id = slot_val.limitId and tostring(slot_val.limitId) or nil,
+								limit = finite_or_nil(slot_val.limit),
+								limit_id = string_or_nil(slot_val.limitId),
 								is_socket_bound = slot_val.isSocketBound and true or nil,
 								can_socket_in_chakra_slots = slot_val.canSocketInChakraSlots and true or nil,
 								can_socket_in_unique_items = slot_val.canSocketInUniqueItems and true or nil,
@@ -820,29 +596,19 @@ local function dump_mods()
 							lines[#lines + 1] = m[i]
 						end
 					end
-					local cov_lines = json_array()
-					if #lines > 1 then
-						local multi = check_multiline_mod_coverage(lines, true)
-						for i = 1, #multi do
-							cov_lines[i] = multi[i]
-						end
-					elseif #lines == 1 then
-						local cov = check_mod_line_coverage(lines[1], true)
-						if cov then
-							cov_lines[1] = cov
-						end
-					end
+					local cov_lines = #lines == 1 and json_array({ check_mod_line_coverage(lines[1], true) })
+						or check_multiline_mod_coverage(lines, true)
 
 					local affix = (type(m.affix) == "string" and m.affix ~= "") and m.affix or nil
 					mods_out[#mods_out + 1] = {
 						id = tostring(mod_id),
 						name = affix or tostring(mod_id),
 						category = category,
-						mod_type = m.type and tostring(m.type) or nil,
+						mod_type = string_or_nil(m.type),
 						affix = affix,
-						group = m.group and tostring(m.group) or nil,
-						level = is_finite_number(m.level) and m.level or nil,
-						node_type = is_finite_number(m.nodeType) and m.nodeType or nil,
+						group = string_or_nil(m.group),
+						level = finite_or_nil(m.level),
+						node_type = finite_or_nil(m.nodeType),
 						unscalable = m.unscalable and true or nil,
 						tags = copy_flat_array(m.tags),
 						lines = lines,
@@ -858,18 +624,6 @@ local function dump_mods()
 	end
 
 	return mods_out
-end
-
-local function dump_quest_rewards()
-	local tree = main and main.tree and main.tree[latestTreeVersion]
-	return dump_quests.dump_quest_rewards(
-		tree,
-		data.worldAreas,
-		check_mod_line_coverage,
-		strip_pob_colors,
-		sorted_numeric_keys,
-		ARRAY_MT
-	)
 end
 
 local function dump_config_options()
@@ -901,7 +655,7 @@ local function dump_config_options()
 					if type(item) == "table" then
 						list_out[#list_out + 1] = {
 							val = sanitize_value(item.val),
-							label = strip_pob_colors(tostring(item.label or "")),
+							label = StripEscapes(tostring(item.label or "")),
 						}
 					end
 				end
@@ -913,12 +667,12 @@ local function dump_config_options()
 				occurrence = seen_vars[var],
 				section = current_section,
 				var = var,
-				type = entry.type and tostring(entry.type) or nil,
+				type = string_or_nil(entry.type),
 				label = raw_label,
-				clean_label = strip_pob_colors(raw_label),
-				default_index = is_finite_number(entry.defaultIndex) and entry.defaultIndex or nil,
+				clean_label = StripEscapes(raw_label),
+				default_index = finite_or_nil(entry.defaultIndex),
 				list = list_out,
-				tooltip = type(entry.tooltip) == "string" and strip_pob_colors(entry.tooltip) or nil,
+				tooltip = type(entry.tooltip) == "string" and StripEscapes(entry.tooltip) or nil,
 				include_transfigured = entry.includeTransfigured and true or nil,
 				hide_if_invalid = entry.hideIfInvalid and true or nil,
 				legacy = entry.legacy and true or nil,
@@ -931,12 +685,7 @@ local function dump_config_options()
 	return out
 end
 
-local function dump_tree_metadata_and_coverage()
-	local tree = main and main.tree and main.tree[latestTreeVersion]
-	if not tree then
-		error("main.tree[" .. tostring(latestTreeVersion) .. "] is not loaded", 2)
-	end
-
+local function dump_tree_metadata_and_coverage(tree)
 	local asc_name_to_internal = {}
 	local classes_out = json_array()
 
@@ -968,13 +717,13 @@ local function dump_tree_metadata_and_coverage()
 	local passive_coverage = json_object()
 	for _, node_id in ipairs(sorted_numeric_keys(tree.nodes or {})) do
 		local node = tree.nodes[node_id]
-		local entry = dump_cov.extract_node_mod_coverage(node, ARRAY_MT)
+		local entry = dump_cov.extract_node_mod_coverage(node)
 
 		if node.isSwitchable and type(node.options) == "table" then
 			local overrides = json_object()
 			for _, opt_key in ipairs(sorted_keys(node.options)) do
 				local scope_key = asc_name_to_internal[opt_key] or tostring(opt_key)
-				overrides[scope_key] = dump_cov.extract_node_mod_coverage(node.options[opt_key], ARRAY_MT)
+				overrides[scope_key] = dump_cov.extract_node_mod_coverage(node.options[opt_key])
 			end
 			entry.overrides = overrides
 		end
@@ -984,11 +733,7 @@ local function dump_tree_metadata_and_coverage()
 			for _, opt_key in ipairs(sorted_keys(node.options)) do
 				local opt = node.options[opt_key]
 				local eff_id = tostring(opt.effectId or opt_key)
-				local vcov = dump_cov.extract_node_mod_coverage(opt, ARRAY_MT)
-				variants[eff_id] = {
-					name = tostring(opt.name or ""),
-					lines = vcov.lines,
-				}
+				variants[eff_id] = { name = tostring(opt.name or ""), lines = dump_cov.extract_node_mod_coverage(opt).lines }
 			end
 			entry.variants = variants
 		end
@@ -1003,19 +748,16 @@ local function dump_tree_metadata_and_coverage()
 end
 
 local mod_cache_entries = 0
-if modLib and modLib.parseModCache then
-	for _ in pairs(modLib.parseModCache) do
-		mod_cache_entries = mod_cache_entries + 1
-	end
-end
+for _ in pairs(modLib.parseModCache) do mod_cache_entries = mod_cache_entries + 1 end
 
+local tree = main.tree[latestTreeVersion]
 local gems_out, skills_out = dump_gems_and_skills()
 
 local payload = {
 	meta = {
-		tree_version = tostring(latestTreeVersion),
-		pob2_version = pob2_version_string(),
-		luajit_version = tostring((jit and jit.version) or _VERSION),
+		tree_version = latestTreeVersion,
+		pob2_version = pob2_common.pob2_version_string(),
+		luajit_version = jit.version,
 		mod_cache_entries = mod_cache_entries,
 	},
 	renamed_bases = sanitize_value(data.renamedBases) or json_object(),
@@ -1024,11 +766,11 @@ local payload = {
 	uniques = dump_uniques(),
 	bases = dump_bases(),
 	mods = dump_mods(),
-	quest_rewards = dump_quest_rewards(),
+	quest_rewards = dump_quests.dump_quest_rewards(tree, data.worldAreas, check_mod_line_coverage),
 	config_options = dump_config_options(),
-	inventory_slots = dump_areas.dump_inventory_slots(data.buildFileInventorySlotMap, sorted_keys, ARRAY_MT),
-	world_areas = dump_areas.dump_world_areas(data.worldAreas, sorted_keys, ARRAY_MT),
-	tree = dump_tree_metadata_and_coverage(),
+	inventory_slots = dump_areas.dump_inventory_slots(data.buildFileInventorySlotMap),
+	world_areas = dump_areas.dump_world_areas(data.worldAreas),
+	tree = dump_tree_metadata_and_coverage(tree),
 }
 
 if output_path then
@@ -1038,10 +780,10 @@ if output_path then
 		stderr:flush()
 		os.exit(4)
 	end
-	dump_fast.write_json(payload, f, OBJECT_MT, ARRAY_MT)
+	dump_fast.write_json(payload, f)
 	f:close()
 else
-	dump_fast.write_json(payload, stdout, OBJECT_MT, ARRAY_MT)
+	dump_fast.write_json(payload, stdout)
 	stdout:write("\n")
 	stdout:flush()
 end

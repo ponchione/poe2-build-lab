@@ -1,60 +1,44 @@
 local script_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
 local pob2_common = dofile(script_dir .. "pob2_common.lua")
 
+local json_array = pob2_common.json_array
+
 local M = {}
 
-function M.make_stat_describer_inspector(describe_stats, skill_stat_map)
+function M.classify_mod_parse(mods, extra)
+	if not mods or (extra and #mods == 0) then
+		return "none", extra and tostring(extra) or nil
+	elseif extra then
+		return "partial", tostring(extra)
+	end
+	return "full", nil
+end
+
+function M.make_stat_describer_inspector()
 	local scope_cache = {}
 	local resolved_scope_names = {}
 
 	local function get_scope(scope_name)
-		local cached = scope_cache[scope_name]
-		if cached ~= nil then
-			return cached or nil
-		end
-		local normalized = scope_name:gsub("^specific_skill_stat_descriptions/", "")
-		local scope = nil
-		local f = io.open("Data/StatDescriptions/Specific_Skill_Stat_Descriptions/" .. normalized .. ".lua", "rb")
-		if f then
-			f:close()
-			local ok, mod = pcall(LoadModule, "Data/StatDescriptions/Specific_Skill_Stat_Descriptions/" .. normalized)
-			if ok and type(mod) == "table" then
-				scope = mod
-			end
-		else
-			local ok, mod = pcall(LoadModule, "Data/StatDescriptions/" .. normalized)
-			if ok and type(mod) == "table" then
-				scope = mod
-			end
-		end
-		if not scope then
+		if scope_cache[scope_name] ~= nil then return scope_cache[scope_name] or nil end
+		local path = "Data/StatDescriptions/Specific_Skill_Stat_Descriptions/" .. scope_name:gsub("^specific_skill_stat_descriptions/", "")
+		local f = io.open(path .. ".lua", "rb")
+		if f then f:close() else path = path:gsub("Specific_Skill_Stat_Descriptions/", "", 1) end
+		local ok, scope = pcall(LoadModule, path)
+		if not ok or type(scope) ~= "table" then
 			scope_cache[scope_name] = false
 			return nil
 		end
-		local list = { scope }
-		if scope.parent then
-			local parent = get_scope(scope.parent)
-			if parent and parent.scopeList then
-				for i = 1, #parent.scopeList do
-					list[#list + 1] = parent.scopeList[i]
-				end
-			end
-		end
-		scope.scopeList = list
+		local parent = scope.parent and get_scope(scope.parent)
+		scope.scopeList = { scope, unpack(parent and parent.scopeList or {}) }
 		scope_cache[scope_name] = scope
 		return scope
 	end
 
 	local function find_descriptor_stats(scope_name, stat_name)
 		local root = get_scope(scope_name)
-		if not root or not root.scopeList then
-			return nil
-		end
-		for _, sc in ipairs(root.scopeList) do
+		for _, sc in ipairs(root and root.scopeList or {}) do
 			local idx = sc[stat_name]
-			if idx and sc[idx] and sc[idx].stats then
-				return sc[idx].stats
-			end
+			if idx and sc[idx] and sc[idx].stats then return sc[idx].stats end
 		end
 		return nil
 	end
@@ -69,15 +53,12 @@ function M.make_stat_describer_inspector(describe_stats, skill_stat_map)
 	end
 
 	return function(stats, scope_name, quality, local_map)
-		if not describe_stats or not scope_name then
-			return false, "missing describer or scope"
-		end
 		local eff_scope = resolved_scope_names[scope_name] or scope_name
-		local ok, descriptions, line_map = pcall(describe_stats, stats, eff_scope, quality)
+		local ok, descriptions, line_map = pcall(data.describeStats, stats, eff_scope, quality)
 		if not ok and eff_scope == scope_name then
 			local lower_scope = scope_name:lower()
 			if lower_scope ~= scope_name then
-				local ok2, desc2, map2 = pcall(describe_stats, stats, lower_scope, quality)
+				local ok2, desc2, map2 = pcall(data.describeStats, stats, lower_scope, quality)
 				if ok2 then
 					resolved_scope_names[scope_name] = lower_scope
 					eff_scope = lower_scope
@@ -91,13 +72,7 @@ function M.make_stat_describer_inspector(describe_stats, skill_stat_map)
 
 		line_map = line_map or {}
 		local function is_mapped(st)
-			if not st then
-				return false
-			end
-			if local_map and rawget(local_map, st) ~= nil then
-				return true
-			end
-			return skill_stat_map[st] ~= nil
+			return st ~= nil and ((local_map and rawget(local_map, st) ~= nil) or data.skillStatMap[st] ~= nil)
 		end
 
 		local entries = {}
@@ -149,38 +124,13 @@ end
 function M.make_mod_coverage_checker()
 	local mod_template_memo = {}
 	local mod_ranged_memo = {}
-	local parse_cache = modLib and modLib.parseModCache
-
-	local function classify_mod_parse(list, extra)
-		if not list or (extra and #list == 0) then
-			return "none", extra and tostring(extra) or nil
-		elseif extra then
-			return "partial", tostring(extra)
-		else
-			return "full", nil
-		end
-	end
-
-	local function strip_mod_tags(line)
-		if not line:find("{", 1, true) then
-			return line
-		end
-		return (line:gsub("{[^}]*}", ""))
-	end
-
 	local function parse_ranged_line(ranged)
-		local exact_hit = mod_ranged_memo[ranged]
-		if exact_hit then
-			return exact_hit.status, exact_hit.extra
-		end
-		local cached = parse_cache and parse_cache[ranged]
-		if cached then
-			local status, extra = classify_mod_parse(cached[1], cached[2])
-			mod_ranged_memo[ranged] = { status = status, extra = extra }
-			return status, extra
-		end
-		local list, extra = modLib.parseMod(ranged)
-		local status, extra_str = classify_mod_parse(list, extra)
+		local hit = mod_ranged_memo[ranged]
+		if hit then return hit.status, hit.extra end
+		local cached = modLib.parseModCache[ranged]
+		local list, extra
+		if cached then list, extra = cached[1], cached[2] else list, extra = modLib.parseMod(ranged) end
+		local status, extra_str = M.classify_mod_parse(list, extra)
 		mod_ranged_memo[ranged] = { status = status, extra = extra_str }
 		return status, extra_str
 	end
@@ -199,15 +149,14 @@ function M.make_mod_coverage_checker()
 	end
 
 	local function check_mod_line_coverage(line, allow_range_memo)
-		if type(line) ~= "string" or line == "" then return nil end
-		local clean = strip_mod_tags(line)
+		local clean = line:gsub("{[^}]*}", "")
 		local has_range = clean:find("(", 1, true) ~= nil
 		local memo_key = (allow_range_memo and has_range) and build_range_memo_key(clean) or nil
 		if memo_key then
 			local hit = mod_template_memo[memo_key]
 			if hit then return { line = line, status = hit.status, extra = hit.extra } end
 		end
-		local ranged = (has_range and itemLib and itemLib.applyRange) and itemLib.applyRange(clean, 0.5) or clean
+		local ranged = has_range and itemLib.applyRange(clean, 0.5) or clean
 		local exact_hit = not memo_key and mod_ranged_memo[ranged] or nil
 		if exact_hit then return { line = line, status = exact_hit.status, extra = exact_hit.extra } end
 		local status, extra_str = parse_ranged_line(ranged)
@@ -227,52 +176,33 @@ function M.make_mod_coverage_checker()
 	end
 
 	local function check_multiline_mod_coverage(lines, allow_range_memo)
-		local out = {}
-		local n = #lines
-		local i = 1
-		while i <= n do
-			local cov = check_mod_line_coverage(lines[i], allow_range_memo)
-			if cov and cov.status ~= "full" and i < n then
-				local combined_ok = false
-				local comb = lines[i]
-				local max_j = math.min(n, i + 2)
-				for j = i + 1, max_j do
-					comb = comb .. " " .. lines[j]
-					local comb_cov = check_mod_line_coverage(comb, true)
-					if comb_cov and comb_cov.status == "full" then
-						out[#out + 1] = comb_cov
-						i = j + 1
-						combined_ok = true
-						break
-					end
+		local out, i = json_array(), 1
+		while i <= #lines do
+			local cov, next_i = check_mod_line_coverage(lines[i], allow_range_memo), i + 1
+			local combined = lines[i]
+			for j = i + 1, cov.status ~= "full" and math.min(#lines, i + 2) or i do
+				combined = combined .. " " .. lines[j]
+				local combined_cov = check_mod_line_coverage(combined, true)
+				if combined_cov.status == "full" then
+					cov, next_i = combined_cov, j + 1
+					break
 				end
-				if not combined_ok then
-					out[#out + 1] = cov
-					i = i + 1
-				end
-			else
-				if cov then
-					out[#out + 1] = cov
-				end
-				i = i + 1
 			end
+			out[#out + 1] = cov
+			i = next_i
 		end
 		return out
 	end
 
-	return check_mod_line_coverage, check_multiline_mod_coverage, classify_mod_parse
+	return check_mod_line_coverage, check_multiline_mod_coverage
 end
 
-function M.extract_node_mod_coverage(node, array_mt)
-	local lines, granted_skill_ids = setmetatable({}, array_mt), setmetatable({}, array_mt)
+function M.extract_node_mod_coverage(node)
+	local lines, granted_skill_ids = json_array(), json_array()
 	local any_none, any_partial = false, false
 	local inspected_mods = pob2_common.iter_node_mod_lines(node, function(full_line, m)
-		local status, extra = "full", nil
-		if not m.list or (m.extra and #m.list == 0) then
-			status, any_none, extra = "none", true, m.extra and tostring(m.extra) or nil
-		elseif m.extra then
-			status, any_partial, extra = "partial", true, tostring(m.extra)
-		end
+		local status, extra = M.classify_mod_parse(m.list, m.extra)
+		any_none, any_partial = any_none or status == "none", any_partial or status == "partial"
 		lines[#lines + 1] = { line = full_line, status = status, extra = extra }
 		for _, parsed in ipairs(m.list or {}) do
 			if parsed.name == "ExtraSkill" and type(parsed.value) == "table" and parsed.value.skillId then
@@ -281,10 +211,10 @@ function M.extract_node_mod_coverage(node, array_mt)
 		end
 	end)
 	return {
-		unknown = any_none or (not inspected_mods and not not (node and rawget(node, "unknown"))),
-		extra = any_partial or (not inspected_mods and not not (node and rawget(node, "extra"))),
-		no_radius = not not (node and rawget(node, "noRadius")),
-		contain_jewel_socket = not not (node and rawget(node, "containJewelSocket")),
+		unknown = any_none or (not inspected_mods and not not rawget(node, "unknown")),
+		extra = any_partial or (not inspected_mods and not not rawget(node, "extra")),
+		no_radius = not not rawget(node, "noRadius"),
+		contain_jewel_socket = not not rawget(node, "containJewelSocket"),
 		lines = lines,
 		granted_skill_ids = granted_skill_ids,
 	}

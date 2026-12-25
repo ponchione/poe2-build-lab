@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
 use crate::db::{
-    CoverageRow, ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_LINEAGE, ENTITY_FLAG_NOTABLE, IndexDb,
+    CoverageLine, ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_LINEAGE, ENTITY_FLAG_NOTABLE, IndexDb,
     ReadonlyDbCache, summarize_coverage,
 };
 
@@ -31,20 +31,14 @@ pub(crate) fn load_anointable_notables_cached(db: &IndexDb) -> Result<Arc<Vec<An
 fn collect_coverage_rows_into(
     stmt: &mut rusqlite::Statement<'_>,
     params: impl rusqlite::Params,
-    out: &mut BTreeMap<String, Vec<CoverageRow>>,
+    out: &mut BTreeMap<String, Vec<CoverageLine>>,
 ) -> Result<()> {
-    let rows = stmt.query_map(params, |r| {
-        Ok(CoverageRow {
-            kind: r.get(0)?,
-            id: r.get(1)?,
-            scope: r.get(2)?,
-            line: r.get(3)?,
-            status: r.get(4)?,
-        })
-    })?;
+    let rows = stmt.query_map(params, |r| r.try_into())?;
     for row in rows {
-        let cov = row?;
-        out.entry(cov.id.clone()).or_default().push(cov);
+        let (id, line, status): (String, String, String) = row?;
+        out.entry(id)
+            .or_default()
+            .push(CoverageLine { line, status });
     }
     Ok(())
 }
@@ -53,7 +47,7 @@ fn load_all_supports_uncached(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
     let mut coverage_by_id = BTreeMap::new();
     {
         let mut stmt = db.connection().prepare(
-            "SELECT kind, id, scope, line, status FROM coverage \
+            "SELECT id, line, status FROM coverage \
              WHERE kind = 'support' AND scope = '' ORDER BY rowid",
         )?;
         collect_coverage_rows_into(&mut stmt, [], &mut coverage_by_id)?;
@@ -215,7 +209,7 @@ fn load_anointable_notables_uncached(db: &IndexDb) -> Result<Vec<AnointCandidate
     for id_chunk in raw_rows.chunks(500) {
         let placeholders = vec!["?"; id_chunk.len()].join(",");
         let sql = format!(
-            "SELECT kind, id, scope, line, status FROM coverage \
+            "SELECT id, line, status FROM coverage \
              WHERE kind = 'passive' AND scope = '' AND id IN ({placeholders}) ORDER BY rowid"
         );
         let mut cov_stmt = db.connection().prepare(&sql)?;

@@ -1,8 +1,6 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use rusqlite::OptionalExtension;
 use serde::Deserialize;
 
 use crate::ingest::fold_diacritics_lower;
@@ -10,66 +8,48 @@ use crate::ingest::fold_diacritics_lower;
 use super::export_index::{ExportIndex, GemDbRecord, InventorySlotMapping, PassiveDbRecord};
 use super::{ENTITY_FLAG_META_GEM, ENTITY_FLAG_PROSPEROS_COIN_BASE, IndexDb};
 
-#[derive(Deserialize)]
-struct LeanInventorySlot<'a> {
-    #[serde(default, borrow)]
-    id: Option<Cow<'a, str>>,
-    #[serde(default)]
-    slot_x: Option<u64>,
-}
-
-fn insert_unique_key(set: &mut HashSet<String>, raw: &str) {
-    let lower = raw.to_ascii_lowercase();
-    let folded = fold_diacritics_lower(raw);
-    if folded != lower {
-        set.insert(folded);
-    }
-    set.insert(lower);
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct LeanInventorySlot {
+    id: String,
+    slot_x: u32,
 }
 
 impl ExportIndex {
     /// Load all entity lookup tables required for staging and `.build` export from `data/poe2.db`.
     pub fn load(db: &IndexDb) -> Result<Self> {
-        let conn = db.connection();
-        let ascendancies: HashMap<String, String> = conn
-            .prepare_cached("SELECT id, name FROM entities WHERE kind = 'ascendancy'")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let ascendancies = db
+            .rows(
+                "SELECT id, name FROM entities WHERE kind = 'ascendancy'",
+                [],
+            )?
+            .into_iter()
+            .collect();
 
-        let mut inventory_slots = HashMap::with_capacity(32);
         let mut inventory_slots_lower = HashMap::with_capacity(32);
-        {
-            let mut stmt =
-                conn.prepare_cached("SELECT id, json FROM entities WHERE kind = 'inventory_slot'")?;
-            for row in
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            {
-                let (slot_name, json_str) = row?;
-                let slot: LeanInventorySlot<'_> = serde_json::from_str(&json_str)
-                    .with_context(|| format!("invalid JSON for inventory_slot:{slot_name}"))?;
-                let inventory_id = slot.id.map(Cow::into_owned).unwrap_or_default();
-                if !inventory_id.is_empty() {
-                    let mapping = InventorySlotMapping {
-                        inventory_id,
-                        slot_x: slot.slot_x.unwrap_or(0) as u32,
-                    };
-                    inventory_slots_lower.insert(slot_name.to_ascii_lowercase(), mapping.clone());
-                    inventory_slots.insert(slot_name, mapping);
-                }
+        let slot_rows: Vec<(String, String)> = db.rows(
+            "SELECT id, json FROM entities WHERE kind = 'inventory_slot'",
+            [],
+        )?;
+        for (slot_name, json_str) in slot_rows {
+            let slot: LeanInventorySlot = serde_json::from_str(&json_str)
+                .with_context(|| format!("invalid JSON for inventory_slot:{slot_name}"))?;
+            if !slot.id.is_empty() {
+                let mapping = InventorySlotMapping {
+                    inventory_id: slot.id,
+                    slot_x: slot.slot_x,
+                };
+                inventory_slots_lower.insert(slot_name.to_ascii_lowercase(), mapping);
             }
         }
 
         let mut renamed_bases_lower = HashMap::new();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'renamed_bases_json'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(json_str) = raw
-            && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&json_str)
-        {
+        let renamed_bases: Vec<(String,)> = db.rows(
+            "SELECT value FROM meta WHERE key = 'renamed_bases_json'",
+            [],
+        )?;
+        for (json_str,) in renamed_bases {
+            let map: BTreeMap<String, String> = serde_json::from_str(&json_str).unwrap_or_default();
             for (old_name, new_name) in map {
                 renamed_bases_lower.insert(
                     old_name.trim().to_ascii_lowercase(),
@@ -79,104 +59,68 @@ impl ExportIndex {
         }
 
         let mut passives = HashMap::with_capacity(5600);
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, name, pob_id FROM entities WHERE kind = 'passive' AND scope = ''",
-            )?;
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (id_str, name, string_id) = row?;
-                if let Ok(skill_id) = id_str.parse::<u32>()
-                    && !string_id.is_empty()
-                {
-                    passives.insert(skill_id, PassiveDbRecord { string_id, name });
-                }
+        let passive_rows: Vec<(String, String, String)> = db.rows(
+            "SELECT id, name, pob_id FROM entities WHERE kind = 'passive' AND scope = ''",
+            [],
+        )?;
+        for (id_str, name, string_id) in passive_rows {
+            if let Ok(skill_id) = id_str.parse()
+                && !string_id.is_empty()
+            {
+                passives.insert(skill_id, PassiveDbRecord { string_id, name });
             }
         }
 
         let mut gems_by_id = HashMap::with_capacity(1400);
         let mut pob_id_to_game_id = HashMap::with_capacity(1400);
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT kind, id, name, pob_id, flags FROM entities WHERE kind IN ('gem', 'support')",
-            )?;
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            })? {
-                let (kind, id, name, pob_id, flags) = row?;
-                let is_support = kind == "support";
-                let is_meta = (flags & ENTITY_FLAG_META_GEM) != 0;
-                if !pob_id.is_empty() && pob_id != id {
-                    pob_id_to_game_id.insert(pob_id, id.clone());
-                }
-                gems_by_id.insert(
-                    id.clone(),
-                    GemDbRecord {
-                        id,
-                        name,
-                        is_support,
-                        is_meta,
-                    },
-                );
+        let gem_rows: Vec<(String, String, String, String, i64)> = db.rows(
+            "SELECT kind, id, name, pob_id, flags FROM entities WHERE kind IN ('gem', 'support')",
+            [],
+        )?;
+        for (kind, id, name, pob_id, flags) in gem_rows {
+            if !pob_id.is_empty() && pob_id != id {
+                pob_id_to_game_id.insert(pob_id, id.clone());
             }
+            gems_by_id.insert(
+                id.clone(),
+                GemDbRecord {
+                    id,
+                    name,
+                    is_support: kind == "support",
+                    is_meta: (flags & ENTITY_FLAG_META_GEM) != 0,
+                },
+            );
         }
 
         let mut bases_lower = HashSet::with_capacity(4096);
         let mut magic_bases_lower = HashSet::with_capacity(4096);
-        {
-            let mut stmt =
-                conn.prepare_cached("SELECT id, name, flags FROM entities WHERE kind = 'base'")?;
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })? {
-                let (id, name, flags) = row?;
-                let is_coin = (flags & ENTITY_FLAG_PROSPEROS_COIN_BASE) != 0;
-                let id_lower = id.to_ascii_lowercase();
-                let name_lower = name.trim().to_ascii_lowercase();
-                if !is_coin {
-                    magic_bases_lower.insert(id_lower.clone());
-                    if !name_lower.is_empty() {
-                        magic_bases_lower.insert(name_lower.clone());
-                    }
+        let base_rows: Vec<(String, String, i64)> = db.rows(
+            "SELECT id, name, flags FROM entities WHERE kind = 'base'",
+            [],
+        )?;
+        for (id, name, flags) in base_rows {
+            for key in [id.as_str(), name.trim()] {
+                if key.is_empty() {
+                    continue;
                 }
-                bases_lower.insert(id_lower);
-                if !name_lower.is_empty() {
-                    bases_lower.insert(name_lower);
+                let lower = key.to_ascii_lowercase();
+                if (flags & ENTITY_FLAG_PROSPEROS_COIN_BASE) == 0 {
+                    magic_bases_lower.insert(lower.clone());
                 }
+                bases_lower.insert(lower);
             }
         }
 
         let mut uniques_lower = HashSet::with_capacity(4096);
-        {
-            let mut stmt = conn
-                .prepare_cached("SELECT id, name, full_name FROM entities WHERE kind = 'unique'")?;
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (id, name, full_name) = row?;
-                insert_unique_key(&mut uniques_lower, &id);
-                insert_unique_key(&mut uniques_lower, &name);
-                if !full_name.is_empty() {
-                    insert_unique_key(&mut uniques_lower, &full_name);
+        let unique_rows: Vec<(String, String, String)> = db.rows(
+            "SELECT id, name, full_name FROM entities WHERE kind = 'unique'",
+            [],
+        )?;
+        for (id, name, full_name) in unique_rows {
+            for key in [id, name, full_name] {
+                if !key.is_empty() {
+                    uniques_lower.insert(fold_diacritics_lower(&key));
+                    uniques_lower.insert(key.to_ascii_lowercase());
                 }
             }
         }
@@ -186,7 +130,6 @@ impl ExportIndex {
             ascendancies,
             gems_by_id,
             pob_id_to_game_id,
-            inventory_slots,
             inventory_slots_lower,
             bases_lower,
             magic_bases_lower,

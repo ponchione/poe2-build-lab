@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::db::query::json_bool;
 use crate::db::{
-    ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_ASCENDANCY_START, ENTITY_FLAG_BLANK_PLACEHOLDER,
-    ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_JEWEL_SOCKET, ENTITY_FLAG_KEYSTONE, ENTITY_FLAG_MASTERY,
-    ENTITY_FLAG_NOTABLE, ENTITY_FLAG_STATLESS_MASTERY,
+    CoverageLine, ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_ASCENDANCY_START,
+    ENTITY_FLAG_BLANK_PLACEHOLDER, ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_JEWEL_SOCKET,
+    ENTITY_FLAG_KEYSTONE, ENTITY_FLAG_MASTERY, ENTITY_FLAG_NOTABLE, ENTITY_FLAG_STATLESS_MASTERY,
 };
 
-use super::lua_dump::{LuaCoverageLine, compute_table_mat_cols_from_json};
+use super::lua_dump::{compute_table_mat_cols_from_json, json_str, json_strs};
 use super::tables::EntityMatCols;
 use super::types::PassiveCounts;
 use super::util::clean_skilltree_stat_text;
@@ -45,13 +46,13 @@ pub(super) struct LuaNodeCoverage {
     #[serde(default)]
     pub(super) contain_jewel_socket: bool,
     #[serde(default)]
-    pub(super) lines: Vec<LuaCoverageLine>,
+    pub(super) lines: Vec<CoverageLine>,
     #[serde(default)]
     pub(super) granted_skill_ids: Vec<String>,
     #[serde(default)]
     pub(super) overrides: HashMap<String, LuaNodeCoverage>,
     #[serde(default)]
-    pub(super) variants: HashMap<String, LuaVariantCoverage>,
+    pub(super) variants: BTreeMap<String, LuaVariantCoverage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,7 +60,7 @@ pub(super) struct LuaVariantCoverage {
     #[serde(default)]
     pub(super) name: String,
     #[serde(default)]
-    pub(super) lines: Vec<LuaCoverageLine>,
+    pub(super) lines: Vec<CoverageLine>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,41 +104,11 @@ fn deserialize_override_pairs<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let val = JsonValue::deserialize(deserializer)?;
-    match val {
+    match JsonValue::deserialize(deserializer)? {
         JsonValue::Null => Ok(BTreeMap::new()),
         JsonValue::Array(arr) if arr.is_empty() => Ok(BTreeMap::new()),
-        JsonValue::Object(map) => {
-            let mut out = BTreeMap::new();
-            for (k, v) in map {
-                let id = match v {
-                    JsonValue::Number(n) => n
-                        .as_u64()
-                        .and_then(|x| u32::try_from(x).ok())
-                        .ok_or_else(|| {
-                            serde::de::Error::custom(format!("invalid override id for {k}"))
-                        })?,
-                    JsonValue::String(s) => s.parse::<u32>().map_err(|_| {
-                        serde::de::Error::custom(format!("invalid override id '{s}' for {k}"))
-                    })?,
-                    other => {
-                        return Err(serde::de::Error::custom(format!(
-                            "unexpected override id type for {k}: {other}"
-                        )));
-                    }
-                };
-                out.insert(k, id);
-            }
-            Ok(out)
-        }
-        other => Err(serde::de::Error::custom(format!(
-            "expected object or empty array for overridePairs, got {other}"
-        ))),
+        pairs => serde_json::from_value(pairs).map_err(serde::de::Error::custom),
     }
-}
-
-pub(super) fn is_json_true(obj: &JsonMap<String, JsonValue>, key: &str) -> bool {
-    obj.get(key).and_then(JsonValue::as_bool).unwrap_or(false)
 }
 
 fn has_non_empty_array(obj: &JsonMap<String, JsonValue>, key: &str) -> bool {
@@ -166,7 +137,7 @@ pub(super) fn tally_passive_flags(
         ),
     ];
     for (key, dst) in bool_targets {
-        if is_json_true(base_obj, key) {
+        if json_bool(base_obj, key) {
             *dst += 1;
         }
     }
@@ -181,14 +152,11 @@ pub(super) fn tally_passive_flags(
     }
 }
 
-pub(super) fn compute_passive_mat_cols(
-    obj: &JsonMap<String, JsonValue>,
+pub(super) fn compute_passive_mat_cols<'a>(
+    obj: &'a JsonMap<String, JsonValue>,
     clean_stats: &[String],
-) -> (i64, i64) {
-    let is_keystone = is_json_true(obj, "isKeystone");
-    let is_notable = is_json_true(obj, "isNotable");
-    let is_mastery = is_json_true(obj, "isMastery");
-    let mut flags = 0i64;
+) -> EntityMatCols<'a> {
+    let mut flags = 0;
     for (key, bit) in [
         ("isKeystone", ENTITY_FLAG_KEYSTONE),
         ("isNotable", ENTITY_FLAG_NOTABLE),
@@ -197,100 +165,80 @@ pub(super) fn compute_passive_mat_cols(
         ("isAscendancyStart", ENTITY_FLAG_ASCENDANCY_START),
         ("is_blank_placeholder", ENTITY_FLAG_BLANK_PLACEHOLDER),
     ] {
-        if is_json_true(obj, key) {
+        if json_bool(obj, key) {
             flags |= bit;
         }
     }
-    if is_mastery && clean_stats.is_empty() && !has_non_empty_array(obj, "variantEffects") {
+    if json_bool(obj, "isMastery")
+        && clean_stats.is_empty()
+        && !has_non_empty_array(obj, "variantEffects")
+    {
         flags |= ENTITY_FLAG_STATLESS_MASTERY;
     }
     if has_non_empty_array(obj, "recipe") {
         flags |= ENTITY_FLAG_HAS_RECIPE;
     }
-    if obj
-        .get("ascendancyId")
-        .and_then(JsonValue::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
+    let ascendancy_id = json_str(obj, "ascendancyId");
+    if !ascendancy_id.is_empty() {
         flags |= ENTITY_FLAG_ASCENDANCY;
     }
-    let rank_tier = if is_keystone || is_notable { 0 } else { 2 };
-    (rank_tier, flags)
+    let is_prominent = flags & (ENTITY_FLAG_KEYSTONE | ENTITY_FLAG_NOTABLE) != 0;
+    EntityMatCols {
+        rank_tier: if is_prominent { 0 } else { 2 },
+        flags,
+        pob_id: json_str(obj, "id"),
+        full_name: "",
+        ascendancy_id,
+    }
 }
 
 pub(super) fn compute_entity_mat_cols_from_json<'a>(
     kind: &str,
     id: &'a str,
-    obj: Option<&'a JsonMap<String, JsonValue>>,
+    obj: &'a JsonMap<String, JsonValue>,
 ) -> EntityMatCols<'a> {
     match kind {
         "passive" => {
-            if let Some(map) = obj {
-                let mut clean_stats = extract_clean_stats(map);
-                if clean_stats.is_empty()
-                    && let Some(arr) = map.get("clean_stats").and_then(JsonValue::as_array)
-                {
-                    clean_stats = arr
-                        .iter()
-                        .filter_map(JsonValue::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(ToString::to_string)
-                        .collect();
-                }
-                let (rank_tier, flags) = compute_passive_mat_cols(map, &clean_stats);
-                let pob_id = map
-                    .get("id")
-                    .or_else(|| map.get("pob_id"))
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                let ascendancy_id = map
-                    .get("ascendancyId")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                EntityMatCols {
-                    rank_tier,
-                    flags,
-                    pob_id,
-                    full_name: "",
-                    ascendancy_id,
-                }
-            } else {
-                EntityMatCols {
-                    rank_tier: 2,
-                    ..Default::default()
-                }
+            let mut clean_stats = extract_clean_stats(obj);
+            if clean_stats.is_empty() {
+                clean_stats = json_strs(obj, &["clean_stats"])
+                    .into_iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+            let mut cols = compute_passive_mat_cols(obj, &clean_stats);
+            if !obj.contains_key("id") {
+                cols.pob_id = json_str(obj, "pob_id");
+            }
+            cols
+        }
+        "ascendancy" => {
+            let payload_id = json_str(obj, "id");
+            EntityMatCols {
+                ascendancy_id: if payload_id.is_empty() {
+                    id
+                } else {
+                    payload_id
+                },
+                ..Default::default()
             }
         }
-        "ascendancy" => EntityMatCols {
-            rank_tier: 0,
-            ascendancy_id: obj
-                .and_then(|m| m.get("id").and_then(JsonValue::as_str))
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id),
-            ..Default::default()
-        },
         _ => compute_table_mat_cols_from_json(kind, obj),
     }
 }
 
 pub(super) fn extract_clean_stats(obj: &JsonMap<String, JsonValue>) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(arr) = obj.get("stats").and_then(JsonValue::as_array) {
-        for raw in arr.iter().filter_map(JsonValue::as_str) {
-            for piece in raw.split('\n') {
-                let cleaned = clean_skilltree_stat_text(piece.trim());
-                if !cleaned.is_empty() {
-                    out.push(cleaned);
-                }
-            }
-        }
-    }
-    out
+    json_strs(obj, &["stats"])
+        .into_iter()
+        .flat_map(|raw| raw.split('\n'))
+        .map(|line| clean_skilltree_stat_text(line.trim()))
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 pub(super) fn build_passive_tags(
     obj: &JsonMap<String, JsonValue>,
-    asc_id: Option<&str>,
     asc_id_to_meta: &HashMap<&str, (&str, &str)>,
     scope_tag: Option<&str>,
 ) -> String {
@@ -305,7 +253,7 @@ pub(super) fn build_passive_tags(
         ("isFree", "free"),
         ("isMultipleChoiceVariant", "variant"),
     ] {
-        if is_json_true(obj, key) {
+        if json_bool(obj, key) {
             tags.push(tag);
         }
     }
@@ -315,7 +263,7 @@ pub(super) fn build_passive_tags(
     if has_non_empty_array(obj, "recipe") {
         tags.push("anointable");
     }
-    if let Some(aid) = asc_id {
+    if let Some(aid) = obj.get("ascendancyId").and_then(JsonValue::as_str) {
         tags.push("ascendancy");
         tags.push(aid);
         if let Some((aname, cname)) = asc_id_to_meta.get(aid) {

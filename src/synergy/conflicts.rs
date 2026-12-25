@@ -116,7 +116,7 @@ pub(super) fn entities_conflict(
 
     if en.entity.kind == "unique"
         && py.entity.kind == "unique"
-        && let (Some(sa), Some(sb)) = (en.unique_slot, py.unique_slot)
+        && let (Some(sa), Some(sb)) = (en.extract.unique_slot, py.extract.unique_slot)
         && unique_slots_conflict(sa, sb)
     {
         return true;

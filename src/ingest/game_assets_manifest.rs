@@ -103,65 +103,51 @@ pub(super) struct PendingMappings {
     pub runes: BTreeMap<String, String>,
 }
 
-fn resolve_item_art(
-    src: BTreeMap<String, (String, u8, u8)>,
-    resolved: &BTreeMap<String, String>,
-) -> BTreeMap<String, ItemArtEntry> {
-    src.into_iter()
-        .filter_map(|(k, (dds, w, h))| {
-            resolved.get(&dds).map(|icon| {
-                (
-                    k,
-                    ItemArtEntry {
-                        icon: icon.clone(),
-                        w,
-                        h,
-                    },
-                )
-            })
-        })
-        .collect()
-}
-
-fn resolve_str_art(
-    src: BTreeMap<String, String>,
-    resolved: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    src.into_iter()
-        .filter_map(|(k, dds)| resolved.get(&dds).map(|icon| (k, icon.clone())))
-        .collect()
-}
-
 pub(super) fn finalize_manifest(
     pending: PendingMappings,
     resolved: &BTreeMap<String, String>,
     generated_at: String,
     source_dir: String,
 ) -> GameAssetsManifest {
+    let icon = |dds: &String| resolved.get(dds).cloned();
+    let items = |src: BTreeMap<String, (String, u8, u8)>| {
+        src.into_iter()
+            .filter_map(|(k, (dds, w, h))| {
+                let icon = icon(&dds)?;
+                Some((k, ItemArtEntry { icon, w, h }))
+            })
+            .collect()
+    };
+    let icons = |src: BTreeMap<String, String>| {
+        src.into_iter()
+            .filter_map(|(k, dds)| Some((k, icon(&dds)?)))
+            .collect()
+    };
     GameAssetsManifest {
         version: GAME_ASSETS_MANIFEST_VERSION,
         generated_at,
         source_dir,
-        bases: resolve_item_art(pending.bases, resolved),
-        base_ids: resolve_item_art(pending.base_ids, resolved),
-        uniques: resolve_item_art(pending.uniques, resolved),
-        skills: resolve_str_art(pending.skills, resolved),
+        bases: items(pending.bases),
+        base_ids: items(pending.base_ids),
+        uniques: items(pending.uniques),
+        skills: icons(pending.skills),
         supports: pending
             .supports
             .into_iter()
             .filter_map(|(k, (dds, lineage))| {
-                resolved.get(&dds).map(|icon| {
-                    (
-                        k,
-                        SupportArtEntry {
-                            icon: icon.clone(),
-                            lineage,
-                        },
-                    )
-                })
+                let icon = icon(&dds)?;
+                Some((k, SupportArtEntry { icon, lineage }))
             })
             .collect(),
-        runes: resolve_str_art(pending.runes, resolved),
+        runes: icons(pending.runes),
+    }
+}
+
+/// Maps `name` to `art` unless `name` is blank or already mapped.
+pub(super) fn map_if_absent<V: Clone>(map: &mut BTreeMap<String, V>, name: &str, art: &V) {
+    let key = norm_key(name);
+    if !key.is_empty() {
+        map.entry(key).or_insert_with(|| art.clone());
     }
 }
 
@@ -170,17 +156,10 @@ fn backfill_aliases<V: Clone>(
     aliases: [String; 6],
     seed: Option<V>,
 ) {
-    let found = seed.or_else(|| {
-        aliases
-            .iter()
-            .filter(|k| !k.is_empty())
-            .find_map(|k| map.get(k).cloned())
-    });
-    if let Some(val) = found {
-        for alias in aliases {
-            if !alias.is_empty() {
-                map.entry(alias).or_insert_with(|| val.clone());
-            }
+    let found = seed.or_else(|| aliases.iter().find_map(|k| map.get(k).cloned()));
+    if let Some(art) = found {
+        for alias in &aliases {
+            map_if_absent(map, alias, &art);
         }
     }
 }
@@ -190,31 +169,27 @@ pub(super) fn bridge_poe2_db_aliases(paths: &WorkspacePaths, pending: &mut Pendi
     let Ok(db) = IndexDb::open_readonly(&db_path) else {
         return;
     };
-    let Ok(mut stmt) = db.connection().prepare(
+    type GemAliasRow = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let Ok(rows) = db.rows::<GemAliasRow>(
         "SELECT kind, id, name, pob_id, \
          json_extract(json, '$.granted_effect_id'), \
          json_extract(json, '$.base_type_name'), \
          json_extract(json, '$.icon') \
          FROM entities WHERE kind IN ('gem', 'support', 'skill') AND scope = ''",
+        [],
     ) else {
         return;
     };
-    let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-        ))
-    }) else {
-        return;
-    };
 
-    for row in rows.flatten() {
-        let (kind, id, name, pob_id, ge_opt, base_opt, icon_opt) = row;
+    for (kind, id, name, pob_id, ge_opt, base_opt, icon_opt) in rows {
         let id_k = norm_key(&id);
         let name_k = norm_key(&name);
         let pob_k = norm_key(&pob_id);
