@@ -11,9 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tracing::{debug, warn};
 
-pub use super::hud_script::{
-    build_hud_overlay_csharp, build_hud_overlay_script, encode_hud_script_utf16le,
-};
+pub use super::hud_script::{build_hud_overlay_script, encode_hud_script_utf16le};
 pub use super::hud_types::{
     DEFAULT_HUD_DURATION_MS, DEFAULT_HUD_OPACITY, HudChime, HudCorner, HudDispatchOptions,
     HudToastKind, HudToastMessage, HudTone, HudWireCommand, default_hud_test_toast,
@@ -326,11 +324,11 @@ fn run_hud_worker_loop(
 
 #[cfg(test)]
 mod tests {
+    use super::super::hud_script::HUD_CSHARP;
     use super::*;
 
     #[test]
     fn hud_script_encodes_within_windows_cmdline_limit_and_contains_win32_flags() {
-        let cs = build_hud_overlay_csharp();
         for needle in [
             "WS_EX_TOPMOST",
             "WS_EX_LAYERED",
@@ -341,7 +339,10 @@ mod tests {
             "DataContractJsonSerializer",
             "QUIT",
         ] {
-            assert!(cs.contains(needle), "missing {needle} in embedded HUD C#");
+            assert!(
+                HUD_CSHARP.contains(needle),
+                "missing {needle} in embedded HUD C#"
+            );
         }
         let ps = build_hud_overlay_script();
         assert!(ps.contains("Add-Type"));

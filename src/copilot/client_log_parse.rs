@@ -1,3 +1,5 @@
+use crate::buildspec::CANONICAL_MILESTONES;
+
 use super::client_log::ClientLogEvent;
 
 const LOG_FILE_OPENING_MARKER: &str = "***** LOG FILE OPENING *****";
@@ -14,23 +16,8 @@ pub fn infer_milestone_from_area(area_id: &str, area_level: u8) -> Option<&'stat
     {
         return None;
     }
-    if lower.starts_with("g1_") {
-        return Some("act1");
-    }
-    if lower.starts_with("g2_") {
-        return Some("act2");
-    }
-    if lower.starts_with("g3_") {
-        return Some("act3");
-    }
-    if lower.starts_with("g4_") {
-        return Some("act4");
-    }
-    if lower.starts_with("g5_") {
-        return Some("act5");
-    }
-    if lower.starts_with("g6_") {
-        return Some("act6");
+    if let Some(act) = campaign_act_prefix(&lower) {
+        return campaign_act_milestone(act);
     }
     match area_level {
         75..=100 => Some("endgame"),
@@ -43,6 +30,20 @@ pub fn infer_milestone_from_area(area_id: &str, area_level: u8) -> Option<&'stat
         1..=16 => Some("act1"),
         _ => None,
     }
+}
+
+/// The campaign act (1 to 6) in the `g<act>_` prefix of a lowercase area id.
+pub(super) fn campaign_act_prefix(lower_area_id: &str) -> Option<u8> {
+    match lower_area_id.as_bytes() {
+        [b'g', act @ b'1'..=b'6', b'_', ..] => Some(act - b'0'),
+        _ => None,
+    }
+}
+
+pub(super) fn campaign_act_milestone(act: u8) -> Option<&'static str> {
+    (1..=6)
+        .contains(&act)
+        .then(|| CANONICAL_MILESTONES[usize::from(act) - 1])
 }
 
 /// Parse a single PoE 2 v1.0 `Client.txt` line into a structured [`ClientLogEvent`], if recognized.

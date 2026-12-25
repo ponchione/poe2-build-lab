@@ -8,6 +8,7 @@ use super::snapshot::{
     DiffGemChange, DiffGemEntry, DiffMovedPassiveNode, DiffPassiveNode, GemDiffSummary,
     ItemSlotDiff, PassiveTreeDiff, SlotDiffKind,
 };
+use super::validate::non_empty_trimmed;
 
 /// Diff passive tree allocations between two [`BuildSpec`]s, resolving node names via
 /// [`PassiveGraph`] (honoring class/ascendancy `overridePairs`) and stripping implied start nodes.
@@ -211,25 +212,13 @@ pub(super) fn diff_skill_groups(
 fn flatten_gems(groups: &[SkillGroup]) -> Vec<DiffGemEntry> {
     let mut out = Vec::new();
     for (g_idx, grp) in groups.iter().enumerate() {
-        let group_label = grp
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+        let group_label = non_empty_trimmed(grp.label.as_deref()).map(ToOwned::to_owned);
         for gem in &grp.gems {
-            let gem_id = if !gem.id.trim().is_empty() {
-                gem.id.trim().to_string()
-            } else if let Some(sid) = gem
-                .skill_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                sid.to_string()
-            } else {
-                gem.name_spec.clone().unwrap_or_default()
-            };
+            let gem_id = non_empty_trimmed(Some(&gem.id))
+                .or_else(|| non_empty_trimmed(gem.skill_id.as_deref()))
+                .or(gem.name_spec.as_deref())
+                .unwrap_or_default()
+                .to_string();
             out.push(DiffGemEntry {
                 group_index: g_idx + 1,
                 group_label: group_label.clone(),
@@ -306,12 +295,7 @@ fn collect_slot_items(spec: &BuildSpec) -> BTreeMap<String, (String, String)> {
     };
     for item in &spec.items {
         by_key.insert(item.key.as_str(), item);
-        if let Some(slot) = item
-            .slot
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(slot) = non_empty_trimmed(item.slot.as_deref()) {
             record(slot.to_string(), item);
         }
     }

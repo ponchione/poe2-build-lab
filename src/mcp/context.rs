@@ -10,7 +10,7 @@ use crate::buildspec::{LoadedBuildSpec, load_buildspec_input};
 use crate::config::{UpstreamPins, WorkspacePaths};
 use crate::copilot::{
     DeathLogOptions, DeathLogReport, DeathLogResources, ItemEvalSession, finish_death_log,
-    prepare_death_log_with_resources,
+    prepare_death_log,
 };
 use crate::db::{ExportIndex, IndexDb, default_db_path};
 use crate::export::ExportResources;
@@ -341,7 +341,7 @@ impl<'a> ToolExecutionContext<'a> {
         opts: &DeathLogOptions,
     ) -> Result<DeathLogReport> {
         self.ensure_guardrails()?;
-        let prepared = prepare_death_log_with_resources(
+        let prepared = prepare_death_log(
             self.paths,
             opts,
             &DeathLogResources {
@@ -349,13 +349,14 @@ impl<'a> ToolExecutionContext<'a> {
                 ..Default::default()
             },
         )?;
-        if !prepared.needs_live_worker() {
+        if !prepared.needs_live_worker {
             return finish_death_log(
                 self.paths,
                 None,
                 opts,
                 prepared,
                 &DeathLogResources::default(),
+                false,
             );
         }
         self.ensure_supervisor_and_graph()?;
@@ -369,7 +370,7 @@ impl<'a> ToolExecutionContext<'a> {
                 keys: cache.keys.as_ref().map(|k| &k.value),
                 guardrails: cache.guardrails.as_ref().map(|g| &g.value),
             };
-            finish_death_log(paths, Some(sup), opts, prepared, &resources)
+            finish_death_log(paths, Some(sup), opts, prepared, &resources, false)
         })
     }
 }

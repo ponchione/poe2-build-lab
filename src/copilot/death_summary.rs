@@ -141,25 +141,16 @@ pub fn summarize_death_history_from_path(log_path: &Path) -> Result<DeathHistory
     }
     let file = fs::File::open(log_path)
         .with_context(|| format!("failed to read death log {}", log_path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let mut line_no = 0usize;
     let mut summary = DeathHistorySummary::default();
-    loop {
-        line.clear();
-        let bytes = reader
-            .read_line(&mut line)
-            .with_context(|| format!("failed to read death log {}", log_path.display()))?;
-        if bytes == 0 {
-            break;
-        }
-        line_no += 1;
+    for (idx, line) in BufReader::new(file).lines().enumerate() {
+        let line =
+            line.with_context(|| format!("failed to read death log {}", log_path.display()))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let parsed: DeathSummaryRow = serde_json::from_str(trimmed).with_context(|| {
-            format!("invalid JSONL record at {}:{}", log_path.display(), line_no)
+            format!("invalid JSONL record at {}:{}", log_path.display(), idx + 1)
         })?;
         let primary = parsed
             .implicated_floors
@@ -178,7 +169,6 @@ mod tests {
     use crate::copilot::death_eval::prepare_death_log;
     use crate::copilot::{
         DeathLogEntry, DeathLogOptions, DeathLogResources, finish_death_log, read_death_entries,
-        summarize_death_history,
     };
 
     #[test]
@@ -207,37 +197,35 @@ mod tests {
             log_file: Some(log_file.clone()),
             no_eval: true,
         };
-        let prep_no_eval = prepare_death_log(&paths, &opts_no_eval).expect("prepare no_eval");
-        assert!(!prep_no_eval.needs_live_worker());
-        let rep1 = finish_death_log(
-            &paths,
-            None,
-            &opts_no_eval,
-            prep_no_eval,
-            &DeathLogResources::default(),
-        )
-        .expect("finish first death");
+        let resources = DeathLogResources::default();
+        let prep_no_eval =
+            prepare_death_log(&paths, &opts_no_eval, &resources).expect("prepare no_eval");
+        assert!(!prep_no_eval.needs_live_worker);
+        let rep1 = finish_death_log(&paths, None, &opts_no_eval, prep_no_eval, &resources, false)
+            .expect("finish first death");
 
         let mut opts_live = opts_no_eval.clone();
         opts_live.no_eval = false;
         opts_live.damage_type = DeathDamageType::Fire;
         opts_live.kind = DeathDamageKind::Hit;
-        let prep_live = prepare_death_log(&paths, &opts_live).expect("prepare live");
-        assert!(prep_live.needs_live_worker());
+        let prep_live = prepare_death_log(&paths, &opts_live, &resources).expect("prepare live");
+        assert!(prep_live.needs_live_worker);
 
-        let rep2 = finish_death_log(
-            &paths,
-            None,
-            &opts_live,
-            prep_live,
-            &DeathLogResources::default(),
-        )
-        .expect("finish second death");
+        let rep2 = finish_death_log(&paths, None, &opts_live, prep_live, &resources, false)
+            .expect("finish second death");
 
         let full_entries: Vec<DeathLogEntry> =
             read_death_entries(&log_file).expect("read full death entries");
         assert_eq!(full_entries.len(), 2);
-        let expected = summarize_death_history(&full_entries);
+        let mut expected = DeathHistorySummary::default();
+        for e in &full_entries {
+            let primary = e
+                .implicated_floors
+                .iter()
+                .filter(|f| f.relevance == FloorRelevance::Primary)
+                .map(|f| f.floor_key.clone());
+            expected.record(e.damage_type, e.kind, primary);
+        }
         let projected = summarize_death_history_from_path(&log_file).expect("projected summary");
         assert_eq!(projected, expected);
         assert_eq!(rep2.history, expected);

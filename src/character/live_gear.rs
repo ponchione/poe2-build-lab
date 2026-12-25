@@ -1,13 +1,12 @@
-use std::collections::BTreeSet;
-
 use anyhow::{Result, bail};
 
 use crate::buildspec::{BuildSpec, ItemSpec};
 use crate::copilot::display_name_from_header;
+use crate::guardrails::types::collect_allocated_passives;
 use crate::pob::ValidSlotsResult;
 use crate::tree::PassiveGraph;
 
-use super::live_log_tree::find_planned_attr_choice;
+use super::live_log_tree::node_attribute_choice;
 use super::live_uptime::{apply_live_uptime_claim, clear_slot_uptime_claims, slot_uptime_claim};
 
 pub fn parse_jewel_slot_node_id(slot: &str) -> Option<u32> {
@@ -15,15 +14,17 @@ pub fn parse_jewel_slot_node_id(slot: &str) -> Option<u32> {
     rest.trim().parse::<u32>().ok()
 }
 
+pub(super) fn is_in_slot(item: &ItemSpec, slot: &str) -> bool {
+    item.slot
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case(slot))
+}
+
 pub(crate) fn is_slot_occupied(spec: &BuildSpec, slot: &str) -> bool {
     if let Some(node_id) = parse_jewel_slot_node_id(slot) {
         return spec.tree.jewels.contains_key(&node_id);
     }
-    spec.items.iter().any(|it| {
-        it.slot
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case(slot))
-    })
+    spec.items.iter().any(|it| is_in_slot(it, slot))
 }
 
 fn slot_item_raw<'a>(spec: &'a BuildSpec, slot: &str) -> Option<&'a str> {
@@ -32,11 +33,7 @@ fn slot_item_raw<'a>(spec: &'a BuildSpec, slot: &str) -> Option<&'a str> {
             let key = spec.tree.jewels.get(&node_id)?;
             spec.items.iter().find(|it| &it.key == key)
         }
-        None => spec.items.iter().find(|it| {
-            it.slot
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(slot))
-        }),
+        None => spec.items.iter().find(|it| is_in_slot(it, slot)),
     }?;
     Some(item.raw.trim())
 }
@@ -187,7 +184,7 @@ fn make_unique_item_key(spec: &BuildSpec, slot: &str) -> String {
     format!("{base}_{}", spec.items.len() + 1)
 }
 
-fn item_display_or_key(it: &ItemSpec) -> String {
+pub(super) fn item_display_or_key(it: &ItemSpec) -> String {
     let name = display_name_from_header(&it.raw);
     if name.trim().is_empty() {
         it.key.clone()
@@ -220,10 +217,7 @@ fn remove_slot_item_inner(spec: &mut BuildSpec, slot: &str) -> Option<String> {
     spec.runes.retain(|k, _| !k.eq_ignore_ascii_case(slot));
     let mut removed_name = None;
     spec.items.retain(|it| {
-        let matches = it
-            .slot
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case(slot));
+        let matches = is_in_slot(it, slot);
         if matches && removed_name.is_none() {
             removed_name = Some(item_display_or_key(it));
         }
@@ -312,7 +306,11 @@ pub fn apply_live_tree_toggle(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase)
-            .or_else(|| planned_spec.and_then(|p| find_planned_attr_choice(p, node_id)));
+            .or_else(|| {
+                planned_spec
+                    .and_then(|p| node_attribute_choice(p, node_id))
+                    .map(str::to_string)
+            });
         if let Some(attr) = resolved_attr {
             clear_node_attr(spec, node_id);
             match attr.as_str() {
@@ -336,15 +334,7 @@ pub fn apply_live_tree_toggle(
 }
 
 pub(crate) fn retain_tree_maps_for_allocated(spec: &mut BuildSpec) {
-    let alloc: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .chain(spec.tree.weapon_set_1.iter())
-        .chain(spec.tree.weapon_set_2.iter())
-        .chain(spec.tree.weapon_set_3.iter())
-        .copied()
-        .collect();
+    let alloc = collect_allocated_passives(spec, None);
     spec.tree.jewels.retain(|nid, _| alloc.contains(nid));
     spec.tree.variants.retain(|nid, _| alloc.contains(nid));
     spec.tree.allocation_order.retain(|nid| alloc.contains(nid));

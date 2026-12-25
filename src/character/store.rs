@@ -137,11 +137,6 @@ pub fn character_dir(paths: &WorkspacePaths, slug: &str) -> Result<PathBuf> {
     Ok(paths.builds_dir().join(clean))
 }
 
-/// Return `<workspace>/builds/<slug>/character.toml` after validating `slug`.
-pub fn character_toml_path(paths: &WorkspacePaths, slug: &str) -> Result<PathBuf> {
-    Ok(character_dir(paths, slug)?.join("character.toml"))
-}
-
 /// Return `<workspace>/builds/.active`.
 pub fn active_character_file(paths: &WorkspacePaths) -> PathBuf {
     paths.builds_dir().join(".active")
@@ -544,10 +539,9 @@ pub fn load_character(paths: &WorkspacePaths, slug: &str) -> Result<CharacterPro
 
 /// Save `builds/<slug>/character.toml`.
 pub fn save_character(paths: &WorkspacePaths, profile: &CharacterProfile) -> Result<()> {
-    let clean = validate_slug(&profile.slug)?;
-    let path = character_dir(paths, &clean)?.join("character.toml");
+    let path = character_dir(paths, &profile.slug)?.join("character.toml");
     let toml_text = toml::to_string_pretty(profile)
-        .with_context(|| format!("failed to serialize character '{clean}' to TOML"))?;
+        .with_context(|| format!("failed to serialize character '{}' to TOML", profile.slug))?;
     write_file_atomic(&path, toml_text.as_bytes())
 }
 
@@ -557,9 +551,7 @@ pub fn update_character(
     slug: &str,
     opts: UpdateCharacterOptions,
 ) -> Result<CharacterProfile> {
-    let clean = validate_slug(slug)?;
-    let profile = load_character(paths, &clean)?;
-    update_character_loaded(paths, profile, opts)
+    update_character_loaded(paths, load_character(paths, slug)?, opts)
 }
 
 pub(crate) fn update_character_loaded(
@@ -628,8 +620,7 @@ pub fn archive_character(
     slug: &str,
     archived: bool,
 ) -> Result<CharacterProfile> {
-    let clean = validate_slug(slug)?;
-    let mut profile = load_character(paths, &clean)?;
+    let mut profile = load_character(paths, slug)?;
     profile.archived = archived;
     profile.updated_at = utc_now_iso8601();
     save_character(paths, &profile)?;
@@ -639,7 +630,7 @@ pub fn archive_character(
         if active_path.is_file()
             && fs::read_to_string(&active_path)
                 .ok()
-                .is_some_and(|raw| raw.trim() == clean)
+                .is_some_and(|raw| raw.trim() == profile.slug)
         {
             let _ = fs::remove_file(&active_path);
         }

@@ -4,10 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::utc_now_iso8601;
 
-use super::clipboard_filter::{
-    is_section_separator, parse_first_u32, starts_with_ascii_ci, strip_prefix_ascii_ci,
-};
+use super::clipboard_filter::{parse_first_u32, starts_with_ascii_ci};
 use super::gem_clipboard::{GemAdviceStatus, GemClipboardReport, UncutGemClipboardReport};
+use super::item_text::{join_header_names, split_block};
 use super::rune_eval::RuneEvalReport;
 use super::waystone_eval::{WaystoneEvalReport, WaystoneSeverity};
 use super::waystone_parse::normalize_waystone_mod_line;
@@ -105,39 +104,15 @@ fn detect_tablet_type(name: &str, mods: &[String]) -> String {
 
 /// Parse a PoE 2 Precursor Tablet clipboard block into a clean informational summary.
 pub fn parse_precursor_tablet(raw: &str) -> PrecursorTabletReport {
-    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut rarity = "Normal".to_string();
-    let mut header_names: Vec<String> = Vec::new();
+    let (header, body) = split_block(raw);
     let mut uses_remaining: Option<u32> = None;
     let mut maps_in_range: Option<u32> = None;
     let mut item_level: Option<u8> = None;
     let mut corrupted = false;
     let mut implicit_mods = Vec::new();
     let mut explicit_mods = Vec::new();
-    let mut section_idx = 0usize;
 
-    for raw_line in cleaned.split(['\n', '\r']) {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if is_section_separator(line) {
-            section_idx += 1;
-            continue;
-        }
-        if section_idx == 0 {
-            if starts_with_ascii_ci(line, "item class:") {
-                continue;
-            }
-            if let Some(v) = strip_prefix_ascii_ci(line, "rarity:") {
-                if !v.is_empty() {
-                    rarity = v.to_string();
-                }
-                continue;
-            }
-            header_names.push(line.to_string());
-            continue;
-        }
+    for (_, line) in body {
         let lower = line.to_ascii_lowercase();
         if lower == "corrupted" {
             corrupted = true;
@@ -180,11 +155,8 @@ pub fn parse_precursor_tablet(raw: &str) -> PrecursorTabletReport {
         }
     }
 
-    let name = match header_names.len() {
-        0 => "Precursor Tablet".to_string(),
-        1 => header_names[0].clone(),
-        _ => format!("{}, {}", header_names[0], header_names[1]),
-    };
+    let rarity = header.rarity.unwrap_or_else(|| "Normal".to_string());
+    let name = join_header_names(&header.names, "Precursor Tablet");
     let all_mods: Vec<String> = implicit_mods
         .iter()
         .chain(explicit_mods.iter())
@@ -217,15 +189,70 @@ pub fn parse_precursor_tablet(raw: &str) -> PrecursorTabletReport {
     }
 }
 
-fn make_insight(
+/// Wraps a clipboard report as an insight, taking its severity and texts from the report.
+pub fn build_clipboard_insight(
     slug: Option<String>,
     milestone: Option<String>,
-    kind: &str,
-    severity: InsightSeverity,
-    headline: String,
-    summary: String,
     detail: ClipboardInsightPayload,
 ) -> ClipboardInsight {
+    let (kind, severity, headline, summary) = match &detail {
+        ClipboardInsightPayload::Waystone(report) => {
+            let severity = match report.verdict {
+                WaystoneSeverity::Safe => InsightSeverity::Good,
+                WaystoneSeverity::Caution => InsightSeverity::Caution,
+                WaystoneSeverity::Danger => InsightSeverity::Danger,
+            };
+            let summary = if let Some(first_warn) = report.compound_warnings.first() {
+                first_warn.clone()
+            } else if let Some(top) = report.flagged_mods.first() {
+                format!("{}: {}", top.mod_line, top.explanation)
+            } else {
+                format!(
+                    "All {} modifier(s) safe for current defenses.",
+                    report.waystone.mods.len()
+                )
+            };
+            ("waystone", severity, &report.headline, summary)
+        }
+        ClipboardInsightPayload::PrecursorTablet(report) => (
+            "precursor_tablet",
+            InsightSeverity::Info,
+            &report.headline,
+            report.summary.clone(),
+        ),
+        ClipboardInsightPayload::Gem(report) => {
+            let severity = match report.status {
+                GemAdviceStatus::Upgrade
+                | GemAdviceStatus::EquipPlanned
+                | GemAdviceStatus::Alternative => InsightSeverity::Good,
+                GemAdviceStatus::Matched | GemAdviceStatus::Lower | GemAdviceStatus::OffBuild => {
+                    InsightSeverity::Info
+                }
+            };
+            ("gem", severity, &report.headline, report.summary.clone())
+        }
+        ClipboardInsightPayload::UncutGem(report) => {
+            let severity = if report.recommendations.is_empty() {
+                InsightSeverity::Info
+            } else {
+                InsightSeverity::Good
+            };
+            let summary = report.summary.clone();
+            ("uncut_gem", severity, &report.headline, summary)
+        }
+        ClipboardInsightPayload::Socketable(report) => {
+            let best = report.slot_simulations.first();
+            let severity = if !report.warnings.is_empty() {
+                InsightSeverity::Caution
+            } else if best.is_some_and(|s| s.score > 0.25) {
+                InsightSeverity::Good
+            } else {
+                InsightSeverity::Info
+            };
+            let summary = report.summary.clone();
+            ("socketable", severity, &report.headline, summary)
+        }
+    };
     ClipboardInsight {
         id: next_insight_id(),
         timestamp: utc_now_iso8601(),
@@ -233,132 +260,8 @@ fn make_insight(
         milestone,
         kind: kind.to_string(),
         severity,
-        headline,
+        headline: headline.clone(),
         summary,
         detail,
     }
-}
-
-pub fn build_waystone_insight(
-    slug: Option<String>,
-    milestone: Option<String>,
-    report: WaystoneEvalReport,
-) -> ClipboardInsight {
-    let severity = match report.verdict {
-        WaystoneSeverity::Safe => InsightSeverity::Good,
-        WaystoneSeverity::Caution => InsightSeverity::Caution,
-        WaystoneSeverity::Danger => InsightSeverity::Danger,
-    };
-    let summary = if let Some(first_warn) = report.compound_warnings.first() {
-        first_warn.clone()
-    } else if let Some(top) = report.flagged_mods.first() {
-        format!("{}: {}", top.mod_line, top.explanation)
-    } else {
-        format!(
-            "All {} modifier(s) safe for current defenses.",
-            report.waystone.mods.len()
-        )
-    };
-    let headline = report.headline.clone();
-    make_insight(
-        slug,
-        milestone,
-        "waystone",
-        severity,
-        headline,
-        summary,
-        ClipboardInsightPayload::Waystone(Box::new(report)),
-    )
-}
-
-pub fn build_tablet_insight(
-    slug: Option<String>,
-    milestone: Option<String>,
-    report: PrecursorTabletReport,
-) -> ClipboardInsight {
-    let (headline, summary) = (report.headline.clone(), report.summary.clone());
-    make_insight(
-        slug,
-        milestone,
-        "precursor_tablet",
-        InsightSeverity::Info,
-        headline,
-        summary,
-        ClipboardInsightPayload::PrecursorTablet(report),
-    )
-}
-
-pub fn build_gem_insight(
-    slug: Option<String>,
-    milestone: Option<String>,
-    report: GemClipboardReport,
-) -> ClipboardInsight {
-    let severity = match report.status {
-        GemAdviceStatus::Upgrade | GemAdviceStatus::EquipPlanned | GemAdviceStatus::Alternative => {
-            InsightSeverity::Good
-        }
-        GemAdviceStatus::Matched | GemAdviceStatus::Lower | GemAdviceStatus::OffBuild => {
-            InsightSeverity::Info
-        }
-    };
-    let (headline, summary) = (report.headline.clone(), report.summary.clone());
-    make_insight(
-        slug,
-        milestone,
-        "gem",
-        severity,
-        headline,
-        summary,
-        ClipboardInsightPayload::Gem(Box::new(report)),
-    )
-}
-
-pub fn build_uncut_gem_insight(
-    slug: Option<String>,
-    milestone: Option<String>,
-    report: UncutGemClipboardReport,
-) -> ClipboardInsight {
-    let severity = if report.recommendations.is_empty() {
-        InsightSeverity::Info
-    } else {
-        InsightSeverity::Good
-    };
-    let (headline, summary) = (report.headline.clone(), report.summary.clone());
-    make_insight(
-        slug,
-        milestone,
-        "uncut_gem",
-        severity,
-        headline,
-        summary,
-        ClipboardInsightPayload::UncutGem(report),
-    )
-}
-
-pub fn build_socketable_insight(
-    slug: Option<String>,
-    milestone: Option<String>,
-    report: RuneEvalReport,
-) -> ClipboardInsight {
-    let severity = if !report.warnings.is_empty() {
-        InsightSeverity::Caution
-    } else if report
-        .slot_simulations
-        .first()
-        .is_some_and(|s| s.score > 0.25)
-    {
-        InsightSeverity::Good
-    } else {
-        InsightSeverity::Info
-    };
-    let (headline, summary) = (report.headline.clone(), report.summary.clone());
-    make_insight(
-        slug,
-        milestone,
-        "socketable",
-        severity,
-        headline,
-        summary,
-        ClipboardInsightPayload::Socketable(Box::new(report)),
-    )
 }

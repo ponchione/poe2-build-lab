@@ -54,11 +54,11 @@ pub struct DbRuneRecord {
 #[derive(Debug, Clone)]
 pub(super) struct BaseAugmentInfo {
     pub(super) base_name: String,
-    pub(super) broad_type: Option<String>,
+    pub(super) broad_type: Option<&'static str>,
     pub(super) specific_type: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 struct DbRuneSlotJson {
     lines: Vec<String>,
@@ -72,21 +72,6 @@ struct DbRuneSlotJson {
     can_socket_in_unique_items: bool,
     #[serde(default = "default_true")]
     can_socket_in_corrupted_sanctified: bool,
-}
-
-impl Default for DbRuneSlotJson {
-    fn default() -> Self {
-        Self {
-            lines: Vec::new(),
-            bonded: Vec::new(),
-            local_mod: false,
-            level_req: None,
-            limit: None,
-            mod_type: None,
-            can_socket_in_unique_items: true,
-            can_socket_in_corrupted_sanctified: true,
-        }
-    }
 }
 
 #[derive(Default, Deserialize)]
@@ -199,11 +184,11 @@ pub(super) fn resolve_item_augment_info(db: &IndexDb, item_raw: &str) -> Option<
     }) || matches!(item_type.as_str(), "wand" | "staff" | "sceptre");
 
     let broad_type = if b.weapon.is_some() {
-        Some("weapon".to_string())
+        Some("weapon")
     } else if b.armour.is_some() {
-        Some("armour".to_string())
+        Some("armour")
     } else if has_caster_tag {
-        Some("caster".to_string())
+        Some("caster")
     } else {
         None
     };
@@ -224,21 +209,14 @@ pub(super) fn resolve_item_augment_info(db: &IndexDb, item_raw: &str) -> Option<
 
     let override_type = item_raw.lines().find_map(|line| {
         let lower = line.trim().to_ascii_lowercase();
-        lower
-            .strip_prefix("this item gains bonuses from socketed items as though it was a ")
-            .or_else(|| {
-                lower.strip_prefix("this item gains bonuses from socketed items as though it was ")
-            })
-            .map(|rest| rest.trim().to_string())
+        let rest =
+            lower.strip_prefix("this item gains bonuses from socketed items as though it was ")?;
+        Some(rest.strip_prefix("a ").unwrap_or(rest).trim().to_string())
     });
-
-    if let Some(ov) = override_type {
-        return Some(BaseAugmentInfo {
-            base_name,
-            broad_type: Some("armour".to_string()),
-            specific_type: ov,
-        });
-    }
+    let (broad_type, specific_type) = match override_type {
+        Some(gained) => (Some("armour"), gained),
+        None => (broad_type, specific_type),
+    };
 
     Some(BaseAugmentInfo {
         base_name,
@@ -261,9 +239,7 @@ pub(super) fn match_rune_slot_mod<'a>(
     {
         return Some(m);
     }
-    info.broad_type
-        .as_deref()
-        .and_then(|broad| rune.slots.get(broad))
+    info.broad_type.and_then(|broad| rune.slots.get(broad))
 }
 
 /// Inject or replace a rune on an equipped item's raw text for headless PoB2 Tier A simulation.
@@ -337,23 +313,16 @@ pub fn apply_rune_to_item_raw(
             })
             .collect();
         let mut out = lines;
-        if socket_count > existing_rune_mod_indices.len() {
-            let insert_at = *existing_rune_mod_indices.last().expect("non-empty") + 1;
-            let added = formatted.len() as isize;
-            for (off, fl) in formatted.into_iter().enumerate() {
-                out.insert(insert_at + off, fl);
-            }
-            adjust_implicits_header(&mut out, added);
-            return (out.join("\n"), "open_socket".to_string(), None);
-        }
-        let replace_idx = *existing_rune_mod_indices.last().expect("non-empty");
-        let old = out.remove(replace_idx);
-        let delta = formatted.len() as isize - 1;
-        for (off, fl) in formatted.into_iter().enumerate() {
-            out.insert(replace_idx + off, fl);
-        }
-        adjust_implicits_header(&mut out, delta);
-        return (out.join("\n"), "replace_rune".to_string(), Some(old));
+        let last_rune = *existing_rune_mod_indices.last().expect("non-empty");
+        let (socket_mode, replaced) = if socket_count > existing_rune_mod_indices.len() {
+            ("open_socket", last_rune + 1..last_rune + 1)
+        } else {
+            ("replace_rune", last_rune..last_rune + 1)
+        };
+        let added = formatted.len() as isize - replaced.len() as isize;
+        let old = out.splice(replaced, formatted).next();
+        adjust_implicits_header(&mut out, added);
+        return (out.join("\n"), socket_mode.to_string(), old);
     }
 
     let mut out = lines;

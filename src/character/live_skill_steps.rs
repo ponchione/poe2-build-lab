@@ -10,32 +10,30 @@ pub(super) fn apply_roadmap_step_inner(
     step_id: &str,
     completed: bool,
 ) -> Result<()> {
+    let remove_group = |spec: &mut BuildSpec, key: &str| {
+        if let Some(idx) = ctx.find_group(spec, key) {
+            spec.skills.remove(idx);
+        }
+    };
     let parts: Vec<&str> = step_id.trim().split(':').collect();
-    if parts.len() < 2 {
-        bail!("invalid skill roadmap step_id '{step_id}'");
-    }
-    match parts[1] {
-        "cut" if parts.len() >= 3 => {
-            let active_key = parts[2];
+    match parts.as_slice() {
+        [] | [_] => bail!("invalid skill roadmap step_id '{step_id}'"),
+        [_, "cut", active_key, ..] => {
             if completed {
                 ctx.cut_skill(spec, active_key)?;
-            } else if let Some(idx) = ctx.find_group(spec, active_key) {
-                spec.skills.remove(idx);
+            } else {
+                remove_group(spec, active_key);
             }
         }
-        "swap" if parts.len() >= 4 => {
-            let (old_key, new_key) = (parts[2], parts[3]);
+        [_, "swap", old_key, new_key, ..] => {
             if completed {
-                if let Some(old_idx) = ctx.find_group(spec, old_key) {
-                    spec.skills.remove(old_idx);
-                }
+                remove_group(spec, old_key);
                 ctx.cut_skill(spec, new_key)?;
-            } else if let Some(idx) = ctx.find_group(spec, new_key) {
-                spec.skills.remove(idx);
+            } else {
+                remove_group(spec, new_key);
             }
         }
-        "sup-add" if parts.len() >= 4 => {
-            let (active_key, sup_key) = (parts[2], parts[3]);
+        [_, "sup-add", active_key, sup_key, ..] => {
             if completed {
                 let grp = ctx.ensure_active_group(spec, active_key)?;
                 ctx.ensure_support(grp, sup_key)?;
@@ -45,8 +43,7 @@ pub(super) fn apply_roadmap_step_inner(
                     .retain(|g| !ctx.gem_matches(g, sup_key));
             }
         }
-        "sup-swap" if parts.len() >= 5 => {
-            let (active_key, old_sup_key, new_sup_key) = (parts[2], parts[3], parts[4]);
+        [_, "sup-swap", active_key, old_sup_key, new_sup_key, ..] => {
             if completed {
                 let grp = ctx.ensure_active_group(spec, active_key)?;
                 grp.gems.retain(|g| !ctx.gem_matches(g, old_sup_key));
@@ -57,7 +54,7 @@ pub(super) fn apply_roadmap_step_inner(
                 let _ = ctx.ensure_support(grp, old_sup_key);
             }
         }
-        "rank" => {
+        [_, "rank", ..] => {
             let cap = ctx.ms.max_gem_level.max(1);
             for first in spec
                 .skills

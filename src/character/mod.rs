@@ -14,7 +14,7 @@ pub mod store;
 mod summary;
 pub(crate) mod validate;
 
-pub use live::{is_live_spec_path, live_spec_path, resolve_live_spec_target};
+pub use live::{live_spec_path, resolve_live_spec_target};
 pub use live_edit::{
     LiveInitMode, build_fresh_live_spec, build_from_planned_live_spec,
     detect_ascendancy_internal_id, live_spec_file_path, load_live_spec,
@@ -32,9 +32,7 @@ pub use live_log_tree::{
 };
 pub use live_skills::{LiveSkillAction, apply_live_skill_action};
 pub use live_uptime::apply_live_uptime_claim;
-pub use matching::{
-    match_character_for_game_event, match_profile_for_game_event, unbound_active_profile,
-};
+pub use matching::{match_profile_for_game_event, unbound_active_profile};
 pub use profile::CharacterProfile;
 pub(crate) use snapshot::load_snapshot_buildspec;
 pub use snapshot::{
@@ -45,8 +43,8 @@ pub use snapshot::{
 pub use store::{
     CharacterShowReport, CharacterUseReport, CreateCharacterOptions, ResolvedSpecTarget,
     TargetResolutionSource, UpdateCharacterOptions, archive_character, character_dir,
-    character_toml_path, create_character, get_active_character, list_character_profiles,
-    load_character, resolve_character_slug, resolve_spec_target, save_character,
-    set_active_character, show_character, update_character, validate_slug,
+    create_character, get_active_character, list_character_profiles, load_character,
+    resolve_character_slug, resolve_spec_target, save_character, set_active_character,
+    show_character, update_character, validate_slug,
 };
 pub use summary::{CharacterListReport, CharacterSummary, list_characters, list_characters_report};

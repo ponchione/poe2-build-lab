@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -8,7 +10,10 @@ use anyhow::{Context, Result};
 use crate::buildspec::{BuildSpec, InputFormat, load_buildspec_input};
 use crate::config::WorkspacePaths;
 use crate::eval::UpstreamPins;
-use crate::guardrails::{OutputKeyRegistry, milestones_profile_path};
+use crate::guardrails::{
+    OutputKeyRegistry, active_weapon_sets_for_spec, milestones_profile_path,
+    primary_skill_group_for_ws,
+};
 use crate::pob::{DeltaRequestOptions, EvalOutput, EvalRequestOptions, PobSupervisor};
 
 pub const ITEM_EVAL_OUTPUT_KEYS: &[&str] = &[
@@ -50,13 +55,8 @@ pub const ITEM_EVAL_OUTPUT_KEYS: &[&str] = &[
     "EffectiveMovementSpeedMod",
 ];
 
-pub(crate) const ITEM_EVAL_BASELINE_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {
-    include_coverage: Some(false),
-    include_warnings: Some(false),
-    output_keys: Some(ITEM_EVAL_OUTPUT_KEYS),
-    include_skill_dps: Some(false),
-    include_minion_outputs: Some(false),
-};
+pub(crate) const ITEM_EVAL_BASELINE_OPTS: EvalRequestOptions<'static> =
+    EvalRequestOptions::outputs_only(ITEM_EVAL_OUTPUT_KEYS);
 
 pub(crate) const ITEM_EVAL_DELTA_OPTS: DeltaRequestOptions<'static> = DeltaRequestOptions {
     output_keys: Some(ITEM_EVAL_OUTPUT_KEYS),
@@ -81,23 +81,14 @@ impl FileStamp {
         if !meta.is_file() {
             return None;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Some(Self {
-                modified: meta.modified().ok(),
-                len: meta.len(),
-                dev: meta.dev(),
-                ino: meta.ino(),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Some(Self {
-                modified: meta.modified().ok(),
-                len: meta.len(),
-            })
-        }
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        })
     }
 }
 
@@ -136,6 +127,12 @@ pub(crate) struct CachedBuildContext {
     pub(crate) xml: String,
     loaded_state: Option<WorkerStateKey>,
     pub(crate) baselines: BTreeMap<(u8, usize), EvalOutput>,
+}
+
+/// The first weapon set `spec` uses and the main socket group to evaluate on it.
+pub(super) fn primary_weapon_set_and_group(spec: &BuildSpec) -> (u8, usize) {
+    let weapon_set = active_weapon_sets_for_spec(spec)[0];
+    (weapon_set, primary_skill_group_for_ws(spec, weapon_set))
 }
 
 /// Persistent session cache for repeated `item-eval` calls (`watch`, MCP `item_eval`, and UI),

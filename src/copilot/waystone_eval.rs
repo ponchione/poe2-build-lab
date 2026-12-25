@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, load_buildspec_input};
 use crate::config::WorkspacePaths;
-use crate::guardrails::{active_weapon_sets_for_spec, primary_skill_group_for_ws};
 use crate::pob::{EvalOutput, EvalRequestOptions, PobSupervisor};
 
+use super::item_session::primary_weapon_set_and_group;
 use super::waystone_modmap::ModMapCatalog;
 use super::waystone_parse::{ParsedWaystone, parse_waystone_text};
 use super::waystone_rules::analyze_waystone_mod;
@@ -63,13 +63,8 @@ pub const WAYSTONE_DEFENSE_OUTPUT_KEYS: &[&str] = &[
     "CritChance",
 ];
 
-const WAYSTONE_EVAL_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {
-    include_coverage: Some(false),
-    include_warnings: Some(false),
-    output_keys: Some(WAYSTONE_DEFENSE_OUTPUT_KEYS),
-    include_skill_dps: Some(false),
-    include_minion_outputs: Some(false),
-};
+const WAYSTONE_EVAL_OPTS: EvalRequestOptions<'static> =
+    EvalRequestOptions::outputs_only(WAYSTONE_DEFENSE_OUTPUT_KEYS);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -317,14 +312,9 @@ pub fn evaluate_waystone_against_defenses(
     }
 
     flagged.sort_by_key(|a| std::cmp::Reverse(a.severity));
-    let danger_count = flagged
-        .iter()
-        .filter(|f| f.severity == WaystoneSeverity::Danger)
-        .count();
-    let caution_count = flagged
-        .iter()
-        .filter(|f| f.severity == WaystoneSeverity::Caution)
-        .count();
+    let count = |severity| flagged.iter().filter(|f| f.severity == severity).count();
+    let danger_count = count(WaystoneSeverity::Danger);
+    let caution_count = count(WaystoneSeverity::Caution);
     let verdict = if danger_count > 0 || lethal_cats.len() >= 2 {
         WaystoneSeverity::Danger
     } else if caution_count > 0 || waystone.unidentified {
@@ -377,11 +367,7 @@ pub fn evaluate_waystone_with_supervisor(
     let (_, xml) = loaded.render_xml(milestone)?;
     sup.ensure_loaded_xml(&xml)
         .context("failed to load build into PoB2 worker for waystone evaluation")?;
-    let ws = active_weapon_sets_for_spec(&loaded.spec)
-        .into_iter()
-        .next()
-        .unwrap_or(1);
-    let group = primary_skill_group_for_ws(&loaded.spec, ws);
+    let (ws, group) = primary_weapon_set_and_group(&loaded.spec);
     let eval = sup
         .eval_with_options(Some(ws), Some(group), &WAYSTONE_EVAL_OPTS)
         .context("failed to evaluate character defenses for waystone check")?;

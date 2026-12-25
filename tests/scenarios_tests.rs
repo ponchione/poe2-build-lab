@@ -17,9 +17,10 @@ use poe2lab::buildspec::{
 };
 use poe2lab::copilot::{
     ClipboardPayload, DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogOptions,
-    FloorRelevance, ItemEvalOptions, LootEvalVerdict, classify_clipboard_payload,
-    classify_item_eval_verdict, evaluate_item_with_supervisor, parse_area_mods, read_death_entries,
-    read_item_from_file, record_death_with_supervisor, summarize_death_history,
+    DeathLogResources, FloorRelevance, ItemEvalOptions, LootEvalVerdict,
+    classify_clipboard_payload, classify_item_eval_verdict, evaluate_item_with_supervisor,
+    parse_area_mods, read_death_entries, read_item_from_file, record_death_with_resources,
+    summarize_death_history_from_path,
 };
 use poe2lab::db::{CoverageOverallStatus, summarize_coverage};
 use poe2lab::guardrails::types::detect_staged_channel_dps_from_eval;
@@ -2172,6 +2173,7 @@ fn real_gameplay_deaths_fixture_bin_sweep() {
     let spec_path = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let dir = tempdir().expect("tempdir for deaths sweep");
     let log_file = dir.path().join("deaths.jsonl");
+    let no_resources = DeathLogResources::default();
 
     let mut sup = common::lock_supervisor();
     let mut expected_damage_types: BTreeMap<String, usize> = BTreeMap::new();
@@ -2204,8 +2206,9 @@ fn real_gameplay_deaths_fixture_bin_sweep() {
             log_file: Some(log_file.clone()),
             no_eval: false,
         };
-        let report = record_death_with_supervisor(&paths, Some(&mut sup), &opts)
-            .unwrap_or_else(|e| panic!("record_death failed for {filename}: {e}"));
+        let report =
+            record_death_with_resources(&paths, Some(&mut sup), &opts, &no_resources, false)
+                .unwrap_or_else(|e| panic!("record_death failed for {filename}: {e}"));
 
         assert_eq!(report.entry.schema_version, DEATH_LOG_SCHEMA_VERSION);
         assert_eq!(report.entry.audit_source, "live_pass4");
@@ -2243,7 +2246,7 @@ fn real_gameplay_deaths_fixture_bin_sweep() {
 
     let persisted = read_death_entries(&log_file).expect("read persisted deaths.jsonl");
     assert_eq!(persisted.len(), death_files.len());
-    let summary = summarize_death_history(&persisted);
+    let summary = summarize_death_history_from_path(&log_file).expect("summarize deaths.jsonl");
     assert_eq!(summary.total_deaths, death_files.len());
     assert_eq!(summary.by_damage_type, expected_damage_types);
     assert_eq!(summary.by_kind, expected_kinds);
@@ -2256,7 +2259,7 @@ fn real_gameplay_deaths_fixture_bin_sweep() {
     )
     .expect("write CI spec");
     let ci_log = dir.path().join("ci_deaths.jsonl");
-    let ci_report = record_death_with_supervisor(
+    let ci_report = record_death_with_resources(
         &paths,
         Some(&mut sup),
         &DeathLogOptions {
@@ -2273,6 +2276,8 @@ fn real_gameplay_deaths_fixture_bin_sweep() {
             log_file: Some(ci_log),
             no_eval: false,
         },
+        &no_resources,
+        false,
     )
     .expect("record Chaos DoT on CI spec");
     let ci_chaos_res = ci_report
@@ -2293,7 +2298,7 @@ fn real_gameplay_deaths_fixture_bin_sweep() {
 
     let pen_log = dir.path().join("penetration_death.jsonl");
     let pen_mod = "Monsters penetrate 25% Elemental Resistances";
-    let pen_report = record_death_with_supervisor(
+    let pen_report = record_death_with_resources(
         &paths,
         Some(&mut sup),
         &DeathLogOptions {
@@ -2310,6 +2315,8 @@ fn real_gameplay_deaths_fixture_bin_sweep() {
             log_file: Some(pen_log),
             no_eval: false,
         },
+        &no_resources,
+        false,
     )
     .expect("record elemental hit death with Monsters penetrate area mod");
     assert!(

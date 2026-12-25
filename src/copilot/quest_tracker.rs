@@ -4,6 +4,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, MilestoneContext};
+use crate::character::validate::non_empty_trimmed;
 use crate::db::IndexDb;
 
 use super::world_areas::WorldAreaCatalog;
@@ -79,12 +80,7 @@ impl QuestRewardEntry {
     }
 
     pub fn summary_label(&self) -> String {
-        if let Some(stat) = self
-            .stat
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(stat) = non_empty_trimmed(self.stat.as_deref()) {
             return stat.to_string();
         }
         if !self.options.is_empty() {
@@ -314,38 +310,15 @@ impl QuestRewardCatalog {
         quest_flags: &BTreeMap<String, bool>,
         quest_choices: &BTreeMap<String, String>,
     ) {
+        let reached = |entry: &QuestRewardEntry| entry.act <= milestone_ctx.act;
         for (quest_id, &claimed) in quest_flags {
-            let Some(entry) = self.get(quest_id) else {
-                continue;
-            };
-            let Some(nid) = entry.passive_node_id else {
-                continue;
-            };
-            if entry.is_choice() {
-                continue;
-            }
-            if claimed && entry.act <= milestone_ctx.act {
-                allocate_quest_passive_node(spec, nid, None);
-            } else {
-                deallocate_quest_passive_node(spec, nid);
+            if let Some(entry) = self.get(quest_id).filter(|e| !e.is_choice()) {
+                set_quest_passive(spec, entry, claimed && reached(entry), None);
             }
         }
         for (quest_id, choice) in quest_choices {
-            let Some(entry) = self.get(quest_id) else {
-                continue;
-            };
-            let Some(nid) = entry.passive_node_id else {
-                continue;
-            };
-            if !entry.is_choice() {
-                continue;
-            }
-            if entry.act <= milestone_ctx.act
-                && let Some(eff_id) = entry.resolve_variant_effect_id(choice)
-            {
-                allocate_quest_passive_node(spec, nid, Some(eff_id));
-            } else {
-                deallocate_quest_passive_node(spec, nid);
+            if let Some(entry) = self.get(quest_id).filter(|e| e.is_choice()) {
+                set_quest_passive(spec, entry, reached(entry), Some(choice));
             }
         }
     }
@@ -358,47 +331,40 @@ impl QuestRewardCatalog {
         claimed: bool,
         option: Option<&str>,
     ) -> bool {
-        let Some(entry) = self.get(quest_id) else {
-            return false;
-        };
-        let Some(nid) = entry.passive_node_id else {
-            return false;
-        };
-        if entry.is_choice() {
-            if claimed && let Some(eff_id) = option.and_then(|o| entry.resolve_variant_effect_id(o))
-            {
-                allocate_quest_passive_node(live_spec, nid, Some(eff_id));
-            } else {
-                deallocate_quest_passive_node(live_spec, nid);
-            }
-            true
-        } else {
-            if claimed {
-                allocate_quest_passive_node(live_spec, nid, None);
-            } else {
-                deallocate_quest_passive_node(live_spec, nid);
-            }
-            true
-        }
+        self.get(quest_id)
+            .is_some_and(|entry| set_quest_passive(live_spec, entry, claimed, option))
     }
 }
 
-fn allocate_quest_passive_node(spec: &mut BuildSpec, nid: u32, variant_effect: Option<u32>) {
-    spec.tree.weapon_set_1.retain(|&id| id != nid);
-    spec.tree.weapon_set_2.retain(|&id| id != nid);
-    spec.tree.weapon_set_3.retain(|&id| id != nid);
-    if !spec.tree.nodes.contains(&nid) {
-        spec.tree.nodes.push(nid);
-    }
-    if let Some(eff_id) = variant_effect {
-        spec.tree.variants.insert(nid, eff_id);
-    }
-}
+/// Allocates the passive node a quest reward grants while it is claimed, and removes it otherwise.
+/// A choice reward also needs an `option` that names one of its variants. Returns `false` when the
+/// reward grants no passive node.
+fn set_quest_passive(
+    spec: &mut BuildSpec,
+    entry: &QuestRewardEntry,
+    claimed: bool,
+    option: Option<&str>,
+) -> bool {
+    let Some(nid) = entry.passive_node_id else {
+        return false;
+    };
+    let variant = option
+        .filter(|_| entry.is_choice())
+        .and_then(|choice| entry.resolve_variant_effect_id(choice));
+    let allocated = claimed && (variant.is_some() || !entry.is_choice());
 
-fn deallocate_quest_passive_node(spec: &mut BuildSpec, nid: u32) {
-    spec.tree.nodes.retain(|&id| id != nid);
-    spec.tree.weapon_set_1.retain(|&id| id != nid);
-    spec.tree.weapon_set_2.retain(|&id| id != nid);
-    spec.tree.weapon_set_3.retain(|&id| id != nid);
-    spec.tree.variants.remove(&nid);
+    let tree = &mut spec.tree;
+    tree.weapon_set_1.retain(|&id| id != nid);
+    tree.weapon_set_2.retain(|&id| id != nid);
+    tree.weapon_set_3.retain(|&id| id != nid);
+    if !allocated {
+        tree.nodes.retain(|&id| id != nid);
+        tree.variants.remove(&nid);
+    } else if !tree.nodes.contains(&nid) {
+        tree.nodes.push(nid);
+    }
+    if allocated && let Some(effect_id) = variant {
+        tree.variants.insert(nid, effect_id);
+    }
+    true
 }

@@ -7,7 +7,7 @@ use crate::character::{
 };
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
-    default_death_log_path, record_auto_death_with_resources,
+    default_death_log_path, record_death_with_resources,
 };
 
 use super::api::{ApiError, AppState, api_error_message, lock_ready_supervisor, resolve_live_spec};
@@ -76,7 +76,7 @@ pub fn auto_log_companion_death(
     };
     let mut sup = lock_ready_supervisor(state)?;
     let _guard = state.builds_gate.begin_internal_write();
-    record_auto_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
+    record_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources, true)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
 }
 

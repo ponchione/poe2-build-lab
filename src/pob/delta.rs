@@ -70,6 +70,19 @@ pub struct EvalRequestOptions<'a> {
     pub include_minion_outputs: Option<bool>,
 }
 
+impl<'a> EvalRequestOptions<'a> {
+    /// Returns only `keys`, without coverage, warnings, per-skill DPS, or minion outputs.
+    pub const fn outputs_only(keys: &'a [&'a str]) -> Self {
+        Self {
+            include_coverage: Some(false),
+            include_warnings: Some(false),
+            output_keys: Some(keys),
+            include_skill_dps: Some(false),
+            include_minion_outputs: Some(false),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeltaOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]

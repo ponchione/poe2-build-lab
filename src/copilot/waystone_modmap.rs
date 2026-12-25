@@ -111,14 +111,15 @@ impl ModMapCatalog {
         if target_skel.is_empty() {
             return None;
         }
-        for entry in &self.entries {
-            for tmpl in &entry.tooltip_templates {
-                if mod_line_skeleton(tmpl) == target_skel {
-                    return Some(entry.affix_name.as_str());
-                }
-            }
-        }
-        None
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .tooltip_templates
+                    .iter()
+                    .any(|tmpl| mod_line_skeleton(tmpl) == target_skel)
+            })
+            .map(|entry| entry.affix_name.as_str())
     }
 }
 

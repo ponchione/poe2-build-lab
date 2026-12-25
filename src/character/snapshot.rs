@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -12,10 +12,12 @@ use crate::buildspec::{
 };
 use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::copilot::item_deltas::build_metric_delta_groups;
+use crate::copilot::item_session::ITEM_EVAL_OUTPUT_KEYS;
 use crate::copilot::{
     DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas, read_windows_clipboard_raw,
 };
 use crate::eval::UpstreamPins;
+use crate::guardrails::types::collect_allocated_passives;
 use crate::pob::{EvalOutput, EvalRequestOptions, PobSupervisor};
 use crate::tree::PassiveGraph;
 
@@ -28,49 +30,12 @@ use super::store::{
 };
 use super::validate::non_empty_trimmed;
 
-const SNAPSHOT_VALIDATE_EVAL_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {
-    include_coverage: Some(false),
-    include_warnings: Some(false),
-    output_keys: Some(&["Life"]),
-    include_skill_dps: Some(false),
-    include_minion_outputs: Some(false),
-};
-
-const SNAPSHOT_DIFF_OUTPUT_KEYS: &[&str] = &[
-    "FullDPS",
-    "CombinedDPS",
-    "TotalDPS",
-    "TotalDotDPS",
-    "TotalEHP",
-    "Life",
-    "EnergyShield",
-    "Armour",
-    "Evasion",
-    "PhysicalMaximumHitTaken",
-    "FireMaximumHitTaken",
-    "ColdMaximumHitTaken",
-    "LightningMaximumHitTaken",
-    "ChaosMaximumHitTaken",
-    "FireResist",
-    "ColdResist",
-    "LightningResist",
-    "ChaosResist",
-    "FireResistOverCap",
-    "ColdResistOverCap",
-    "LightningResistOverCap",
-    "ChaosResistOverCap",
-    "Spirit",
-    "SpiritUnreserved",
-    "Mana",
-    "ManaUnreserved",
-];
+const SNAPSHOT_VALIDATE_EVAL_OPTS: EvalRequestOptions<'static> =
+    EvalRequestOptions::outputs_only(&["Life"]);
 
 const SNAPSHOT_DIFF_EVAL_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {
-    include_coverage: Some(false),
     include_warnings: Some(true),
-    output_keys: Some(SNAPSHOT_DIFF_OUTPUT_KEYS),
-    include_skill_dps: Some(false),
-    include_minion_outputs: Some(false),
+    ..EvalRequestOptions::outputs_only(ITEM_EVAL_OUTPUT_KEYS)
 };
 
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
@@ -284,30 +249,17 @@ pub fn save_snapshot(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<SaveSnapshotReport> {
-    let (mut sup, owned_opts) = if opts.clipboard && opts.raw_text.is_none() {
-        let (sup, clip) = boot_supervisor_with(
-            paths,
-            boot_timeout,
-            request_timeout,
-            read_windows_clipboard_raw,
-        )?;
-        let trimmed = clip.trim();
-        if trimmed.is_empty() {
-            let _ = sup.shutdown();
-            bail!("Windows clipboard was empty");
-        }
-        let mut resolved = opts.clone();
-        resolved.raw_text = Some(trimmed.to_string());
-        resolved.clipboard = false;
-        (sup, Some(resolved))
+    let mut opts = Cow::Borrowed(opts);
+    let mut sup = if opts.clipboard && opts.raw_text.is_none() {
+        let (sup, clip) = boot_supervisor_with(paths, boot_timeout, request_timeout, || {
+            resolve_snapshot_input_text(&opts)
+        })?;
+        opts.to_mut().raw_text = Some(clip);
+        sup
     } else {
-        (
-            PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?,
-            None,
-        )
+        PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?
     };
-    let effective_opts = owned_opts.as_ref().unwrap_or(opts);
-    let res = save_snapshot_with_supervisor(paths, &mut sup, effective_opts);
+    let res = save_snapshot_with_supervisor(paths, &mut sup, &opts);
     let _ = sup.shutdown();
     res
 }
@@ -513,15 +465,15 @@ pub fn diff_snapshots_with_supervisor(
     let from_ref = opts.from.as_deref().unwrap_or("live").trim();
     let to_ref = opts.to.as_deref().unwrap_or("planned").trim();
 
-    let needs_character = opts.char_slug.is_some()
-        || from_ref.eq_ignore_ascii_case("live")
-        || from_ref.eq_ignore_ascii_case("planned")
-        || to_ref.eq_ignore_ascii_case("live")
-        || to_ref.eq_ignore_ascii_case("planned")
-        || !(Path::new(from_ref).is_file() || from_ref.starts_with('<') || from_ref.len() > 48)
-        || !(Path::new(to_ref).is_file() || to_ref.starts_with('<') || to_ref.len() > 48);
-
-    let char_slug = if needs_character {
+    let names_character_spec = |raw_ref: &str| {
+        raw_ref.eq_ignore_ascii_case("live")
+            || raw_ref.eq_ignore_ascii_case("planned")
+            || !(Path::new(raw_ref).is_file() || raw_ref.starts_with('<') || raw_ref.len() > 48)
+    };
+    let char_slug = if opts.char_slug.is_some()
+        || names_character_spec(from_ref)
+        || names_character_spec(to_ref)
+    {
         Some(resolve_character_slug(paths, opts.char_slug.as_deref())?.0)
     } else {
         None
@@ -555,20 +507,13 @@ pub fn diff_snapshots_with_supervisor(
     let (to_eval, to_eval_ms) = eval_loaded_for_diff(sup, &to_loaded, opts.milestone.as_deref())
         .with_context(|| format!("failed to evaluate diff target '{to_label}'"))?;
 
-    let (dps, max_hits, resists, spirit) = build_metric_delta_groups(
-        |k| {
-            Ok(MetricDelta::compute(
-                from_eval.get_f64(k).unwrap_or(0.0),
-                to_eval.get_f64(k).unwrap_or(0.0),
-            ))
-        },
-        |k| {
-            Ok(MetricDelta::compute(
-                from_eval.get_f64(k).unwrap_or(0.0),
-                to_eval.get_f64(k).unwrap_or(0.0),
-            ))
-        },
-    )?;
+    let delta = |k: &str| {
+        Ok(MetricDelta::compute(
+            from_eval.get_f64(k).unwrap_or(0.0),
+            to_eval.get_f64(k).unwrap_or(0.0),
+        ))
+    };
+    let (dps, max_hits, resists, spirit) = build_metric_delta_groups(&delta, &delta)?;
     let resolve_asc_display = |raw: &str| -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -606,41 +551,32 @@ pub fn diff_snapshots_with_supervisor(
     })
 }
 
-fn read_stdin_trimmed(empty_msg: &str) -> Result<String> {
-    let mut buf = String::new();
-    io::stdin()
-        .read_to_string(&mut buf)
-        .context("failed to read snapshot input from stdin")?;
-    let trimmed = buf.trim();
-    if trimmed.is_empty() {
-        bail!("{empty_msg}");
-    }
-    Ok(trimmed.to_string())
+fn trimmed_or(raw: &str, empty_msg: &'static str) -> Result<String> {
+    non_empty_trimmed(Some(raw))
+        .map(ToOwned::to_owned)
+        .context(empty_msg)
 }
 
 fn resolve_snapshot_input_text(opts: &SaveSnapshotOptions) -> Result<String> {
     if let Some(raw) = opts.raw_text.as_deref() {
-        let t = raw.trim();
-        if t.is_empty() {
-            bail!("snapshot input is empty");
-        }
-        return Ok(t.to_string());
+        return trimmed_or(raw, "snapshot input is empty");
     }
     if opts.clipboard {
-        let clip = read_windows_clipboard_raw()?;
-        let t = clip.trim();
-        if t.is_empty() {
-            bail!("Windows clipboard was empty");
-        }
-        return Ok(t.to_string());
+        return trimmed_or(
+            &read_windows_clipboard_raw()?,
+            "Windows clipboard was empty",
+        );
     }
-    match opts.from.as_deref().map(str::trim) {
-        Some("-") => read_stdin_trimmed("snapshot input from stdin was empty"),
-        Some(from) => Ok(from.to_string()),
-        None => read_stdin_trimmed(
-            "provide --from <spec|xml|code>, --clipboard, or pipe build input on stdin",
-        ),
-    }
+    let empty_msg = match opts.from.as_deref().map(str::trim) {
+        Some("-") => "snapshot input from stdin was empty",
+        Some(from) => return Ok(from.to_string()),
+        None => "provide --from <spec|xml|code>, --clipboard, or pipe build input on stdin",
+    };
+    let mut buf = String::new();
+    io::stdin()
+        .read_to_string(&mut buf)
+        .context("failed to read snapshot input from stdin")?;
+    trimmed_or(&buf, empty_msg)
 }
 
 pub(crate) fn load_snapshot_buildspec(
@@ -694,16 +630,10 @@ fn count_allocated_non_start_passives(spec: &BuildSpec, class_start: u32) -> usi
     let asc_start = (!asc.is_empty())
         .then(|| lookup_ascendancy(asc).map(|a| a.start_node_id))
         .flatten();
-    spec.tree
-        .nodes
-        .iter()
-        .chain(&spec.tree.weapon_set_1)
-        .chain(&spec.tree.weapon_set_2)
-        .chain(&spec.tree.weapon_set_3)
-        .copied()
+    collect_allocated_passives(spec, None)
+        .into_iter()
         .filter(|&nid| nid != class_start && Some(nid) != asc_start)
-        .collect::<BTreeSet<_>>()
-        .len()
+        .count()
 }
 
 fn resolve_diff_endpoint(
@@ -713,16 +643,16 @@ fn resolve_diff_endpoint(
     role: &str,
     cached_entries: &mut Option<Vec<SnapshotEntry>>,
 ) -> Result<(String, String)> {
-    if raw_ref.eq_ignore_ascii_case("planned") || raw_ref.eq_ignore_ascii_case("live") {
-        let is_planned = raw_ref.eq_ignore_ascii_case("planned");
-        let label = if is_planned { "planned" } else { "live" };
+    if let Some((label, filename)) = [("planned", "spec.toml"), ("live", "live.toml")]
+        .into_iter()
+        .find(|(label, _)| raw_ref.eq_ignore_ascii_case(label))
+    {
         let slug = char_slug.ok_or_else(|| {
             anyhow::anyhow!("'--{role} {label}' requires a character (--char or active character)")
         })?;
-        let filename = if is_planned { "spec.toml" } else { "live.toml" };
         let path = character_dir(paths, slug)?.join(filename);
         if !path.is_file() {
-            if is_planned {
+            if label == "planned" {
                 bail!(
                     "planned spec not found for character '{slug}' at {}",
                     path.display()

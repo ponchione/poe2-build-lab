@@ -200,7 +200,7 @@ impl OutputKeyRegistry {
         Ok(())
     }
 
-    fn require_scalar_f64(
+    pub(crate) fn require_scalar_f64(
         &self,
         key: &str,
         value: Option<f64>,
@@ -211,7 +211,7 @@ impl OutputKeyRegistry {
         })
     }
 
-    fn require_scalar_f64_with_fallback(
+    pub(crate) fn require_scalar_f64_with_fallback(
         &self,
         primary_key: &str,
         fallback_key: &str,
@@ -228,7 +228,7 @@ impl OutputKeyRegistry {
         })
     }
 
-    fn optional_scalar_f64(
+    pub(crate) fn optional_scalar_f64(
         &self,
         key: &str,
         value: Option<f64>,

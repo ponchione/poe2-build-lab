@@ -1,6 +1,5 @@
-use std::collections::BTreeSet;
-
 use crate::buildspec::{BuildSpec, MilestoneContext};
+use crate::guardrails::types::collect_allocated_passives;
 use crate::optimizer::greedy_support::default_attribute_for_class;
 use crate::pob::AttributeChoice;
 use crate::tree::{PassiveGraph, ViolationCode, validate_tree_inferred};
@@ -98,22 +97,11 @@ pub fn node_attribute_choice(spec: &BuildSpec, node_id: u32) -> Option<&'static 
     }
 }
 
-pub(crate) fn find_planned_attr_choice(planned: &BuildSpec, node_id: u32) -> Option<String> {
-    node_attribute_choice(planned, node_id).map(str::to_string)
-}
-
 pub fn allocated_generic_attribute_nodes(spec: &BuildSpec, graph: &PassiveGraph) -> Vec<u32> {
-    let ids: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .chain(spec.tree.weapon_set_1.iter())
-        .chain(spec.tree.weapon_set_2.iter())
-        .chain(spec.tree.weapon_set_3.iter())
-        .copied()
+    collect_allocated_passives(spec, None)
+        .into_iter()
         .filter(|&id| graph.node(id).is_some_and(|n| n.is_generic_attribute))
-        .collect();
-    ids.into_iter().collect()
+        .collect()
 }
 
 pub fn normalize_confirmed_attributes(
@@ -121,9 +109,7 @@ pub fn normalize_confirmed_attributes(
     spec: &BuildSpec,
     graph: &PassiveGraph,
 ) {
-    let valid: BTreeSet<u32> = allocated_generic_attribute_nodes(spec, graph)
-        .into_iter()
-        .collect();
+    let valid = allocated_generic_attribute_nodes(spec, graph);
     confirmed.retain(|id| valid.contains(id));
     confirmed.sort_unstable();
     confirmed.dedup();
@@ -186,12 +172,10 @@ pub fn apply_logged_passive_allocations(
         });
         let provisional_attr = node.is_generic_attribute.then(|| {
             planned_spec
-                .and_then(|p| find_planned_attr_choice(p, node_id))
-                .unwrap_or_else(|| {
-                    default_attr_short_for_class(graph, &spec.character.class).to_string()
-                })
+                .and_then(|p| node_attribute_choice(p, node_id))
+                .unwrap_or_else(|| default_attr_short_for_class(graph, &spec.character.class))
         });
-        let toggled = apply_live_tree_toggle(
+        let legality = apply_live_tree_toggle(
             spec,
             planned_spec,
             graph,
@@ -199,46 +183,37 @@ pub fn apply_logged_passive_allocations(
                 node_id,
                 allocated: true,
                 pool,
-                attribute: provisional_attr.as_deref(),
+                attribute: provisional_attr,
                 variant_effect_id: None,
             },
-        );
-        if toggled.is_ok() {
-            let (_, validation) = validate_tree_inferred(graph, spec, ms_ctx, false);
-            if validation.legal {
-                outcome.applied.push(sid.clone());
-                if node.is_generic_attribute {
-                    outcome.provisional.push(node_id);
-                }
-            } else {
-                *spec = before;
-                let over_budget = validation.violations.iter().any(|v| {
-                    matches!(
-                        v.code,
-                        ViolationCode::PassivePointsOverspent
-                            | ViolationCode::WeaponSetPointsOverspent
-                    )
-                });
-                outcome.rejected.push(RejectedAllocation {
-                    string_id: sid.clone(),
-                    node_id: Some(node_id),
-                    name: node.name.clone(),
-                    reason: if over_budget {
-                        RejectReason::OverBudget
-                    } else {
-                        RejectReason::NotConnected
-                    },
-                });
+        )
+        .map(|()| validate_tree_inferred(graph, spec, ms_ctx, false).1);
+        if legality.as_ref().is_ok_and(|v| v.legal) {
+            outcome.applied.push(sid.clone());
+            if node.is_generic_attribute {
+                outcome.provisional.push(node_id);
             }
-        } else {
-            *spec = before;
-            outcome.rejected.push(RejectedAllocation {
-                string_id: sid.clone(),
-                node_id: Some(node_id),
-                name: node.name.clone(),
-                reason: RejectReason::NotConnected,
-            });
+            continue;
         }
+        *spec = before;
+        let over_budget = legality.is_ok_and(|v| {
+            v.violations.iter().any(|v| {
+                matches!(
+                    v.code,
+                    ViolationCode::PassivePointsOverspent | ViolationCode::WeaponSetPointsOverspent
+                )
+            })
+        });
+        outcome.rejected.push(RejectedAllocation {
+            string_id: sid.clone(),
+            node_id: Some(node_id),
+            name: node.name.clone(),
+            reason: if over_budget {
+                RejectReason::OverBudget
+            } else {
+                RejectReason::NotConnected
+            },
+        });
     }
     outcome
 }

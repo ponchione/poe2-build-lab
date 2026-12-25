@@ -8,9 +8,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use poe2lab::buildspec::encode_share_code;
 use poe2lab::character::{
-    CreateCharacterOptions, UpdateCharacterOptions, character_dir, character_toml_path,
-    create_character, list_characters, load_character, match_character_for_game_event,
-    update_character,
+    CreateCharacterOptions, UpdateCharacterOptions, character_dir, create_character,
+    list_character_profiles, load_character, match_profile_for_game_event, update_character,
 };
 use poe2lab::copilot::{
     ClientLogEvent, ClientLogSession, ClientLogTailer, ClipboardFrame, ClipboardPayload,
@@ -786,8 +785,8 @@ fn character_in_game_name_persistence_and_game_event_matching_safety() {
     .expect("create sorc-varashta");
     assert_eq!(sorc.in_game_name, None);
 
-    let toml_raw =
-        fs::read_to_string(character_toml_path(&paths, "sorc-varashta").unwrap()).unwrap();
+    let sorc_dir = character_dir(&paths, "sorc-varashta").unwrap();
+    let toml_raw = fs::read_to_string(sorc_dir.join("character.toml")).unwrap();
     assert!(!toml_raw.contains("in_game_name"));
 
     create_character(
@@ -800,25 +799,20 @@ fn character_in_game_name_persistence_and_game_event_matching_safety() {
     )
     .expect("create witch-alt");
 
-    let chars = list_characters(&paths, false).expect("list characters");
+    let (active, chars) = list_character_profiles(&paths, false).expect("list characters");
+    let match_event =
+        |name, class| match_profile_for_game_event(active.as_deref(), &chars, name, class);
+    assert_eq!(match_event("Ulydea", Some("Witch")), None);
     assert_eq!(
-        match_character_for_game_event(&chars, "Ulydea", Some("Witch")),
-        None
-    );
-    assert_eq!(
-        match_character_for_game_event(&chars, "plenx", Some("Sorceress")).map(|c| c.slug.as_str()),
+        match_event("plenx", Some("Sorceress")).map(|c| c.slug.as_str()),
         Some("sorc-varashta")
     );
     assert_eq!(
-        match_character_for_game_event(&chars, "plenx", Some("Disciple of Varashta"))
-            .map(|c| c.slug.as_str()),
+        match_event("plenx", Some("Disciple of Varashta")).map(|c| c.slug.as_str()),
         Some("sorc-varashta")
     );
-    assert_eq!(
-        match_character_for_game_event(&chars, "other", Some("Stormweaver")),
-        None
-    );
-    assert_eq!(match_character_for_game_event(&chars, "Ulydea", None), None);
+    assert_eq!(match_event("other", Some("Stormweaver")), None);
+    assert_eq!(match_event("Ulydea", None), None);
 
     let updated = update_character(
         &paths,
@@ -848,20 +842,18 @@ fn character_in_game_name_persistence_and_game_event_matching_safety() {
     )
     .expect("bind witch-alt in_game_name");
 
-    let bound_chars = list_characters(&paths, false).expect("list bound characters");
+    let (active, bound) = list_character_profiles(&paths, false).expect("list bound characters");
+    let match_event =
+        |name, class| match_profile_for_game_event(active.as_deref(), &bound, name, class);
     assert_eq!(
-        match_character_for_game_event(&bound_chars, "PLENX", None).map(|c| c.slug.as_str()),
+        match_event("PLENX", None).map(|c| c.slug.as_str()),
         Some("sorc-varashta")
     );
     assert_eq!(
-        match_character_for_game_event(&bound_chars, "Ulydea", Some("Witch"))
-            .map(|c| c.slug.as_str()),
+        match_event("Ulydea", Some("Witch")).map(|c| c.slug.as_str()),
         Some("witch-alt")
     );
-    assert_eq!(
-        match_character_for_game_event(&bound_chars, "other-sorc", Some("Sorceress")),
-        None
-    );
+    assert_eq!(match_event("other-sorc", Some("Sorceress")), None);
 
     let cleared = update_character(
         &paths,

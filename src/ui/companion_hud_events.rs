@@ -128,15 +128,16 @@ pub fn build_item_failed_hud_toast(title: &str, error: &str) -> HudToastMessage 
 mod tests {
     use super::*;
     use crate::copilot::{
-        PrecursorTabletReport, QuestRewardEntry, QuestRewardStatus, build_tablet_insight,
+        ClipboardInsightPayload, PrecursorTabletReport, QuestRewardEntry, QuestRewardStatus,
+        build_clipboard_insight,
     };
 
     #[test]
     fn cross_session_hud_formatters_cover_clipboard_insight_quest_zone_and_live_equip() {
-        let tablet = build_tablet_insight(
+        let tablet = build_clipboard_insight(
             Some("deadeye".to_string()),
             Some("endgame".to_string()),
-            PrecursorTabletReport {
+            ClipboardInsightPayload::PrecursorTablet(PrecursorTabletReport {
                 name: "Breach Precursor Tablet".to_string(),
                 rarity: "Magic".to_string(),
                 tablet_type: "Breach".to_string(),
@@ -148,7 +149,7 @@ mod tests {
                 explicit_mods: Vec::new(),
                 headline: "Breach Tablet (8 uses)".to_string(),
                 summary: "6 maps in range".to_string(),
-            },
+            }),
         );
         let insight_toast = build_clipboard_insight_hud_toast(&tablet);
         assert_eq!(insight_toast.kind, HudToastKind::Info);

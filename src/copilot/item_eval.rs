@@ -4,8 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{BuildSpec, InputFormat};
-use crate::character::is_live_spec_path;
+use crate::buildspec::{BuildSpec, InputFormat, is_live_spec_path};
 use crate::character::live_gear::{is_slot_occupied, parse_jewel_slot_node_id};
 use crate::character::snapshot::boot_supervisor_with;
 use crate::config::WorkspacePaths;
@@ -15,8 +14,7 @@ use crate::guardrails::{
     OutputKeyRegistry, active_weapon_sets_for_spec, primary_skill_group_for_ws,
 };
 use crate::pob::{
-    DeltaOverride, DeltaResult, EvalOutput, HelloFrame, ItemCoverage, PartialModLine,
-    PobSupervisor, ValidSlotsResult,
+    DeltaOverride, HelloFrame, ItemCoverage, PartialModLine, PobSupervisor, ValidSlotsResult,
 };
 
 use super::item_deltas::{
@@ -184,40 +182,36 @@ pub fn evaluate_item_with_session(
         baseline_keys.push((ws, group));
     }
 
-    struct BatchEntry {
-        is_primary: bool,
-        alt_index: usize,
-        ws_index: usize,
-        slot_name: String,
-        candidate_override_idx: usize,
-        active_baseline_override_idx: Option<usize>,
-        evaluated_active: bool,
-        warnings: Vec<String>,
-    }
-
     let mut batch_entries: Vec<BatchEntry> = Vec::new();
     let mut overrides: Vec<DeltaOverride> = Vec::new();
-    let mut active_baseline_map: BTreeMap<(usize, String), usize> = BTreeMap::new();
     let mut empty_non_radius_jewel_override: BTreeMap<usize, usize> = BTreeMap::new();
     let charm_limit = valid_info.charm_limit as usize;
-    let active_charm_count = active_charm_count(&session.cached_build().spec, &valid_info);
+    let cached = session.cached_build();
+    let active_charm_count = active_charm_count(&cached.spec, &valid_info);
 
-    let mut enqueue_target = |session: &mut ItemEvalSession,
-                              is_primary: bool,
-                              alt_index: usize,
-                              target: &SlotTarget| {
+    let alternates = plan.alternates.iter().enumerate();
+    for (alternate, target) in std::iter::once((None, &plan.primary))
+        .chain(alternates.map(|(i, target)| (Some(i), target)))
+    {
         for (ws_index, slot_name) in target.entries_for_baselines(&baseline_keys) {
             let (ws, group) = baseline_keys[ws_index];
             let is_charm = is_charm_slot(&slot_name);
             let is_flask = is_flask_slot(&slot_name);
-            let occupied = is_slot_occupied(&session.cached_build().spec, &slot_name);
-            let active = is_slot_active(&session.cached_build().spec, &slot_name);
+            let occupied = is_slot_occupied(&cached.spec, &slot_name);
+            let active = is_slot_active(&cached.spec, &slot_name);
 
             let mut evaluated_active = false;
             let mut active_baseline_override_idx = None;
-            let mut toggle_charm = None;
-            let mut toggle_flask = None;
-            let mut entry_warnings = detect_weapon_slot_warnings(&valid_info, &slot_name, ws);
+            let mut slot_override = DeltaOverride {
+                weapon_set: Some(ws),
+                main_socket_group: Some(group),
+                use_full_dps: Some(true),
+                skip_ehp: Some(false),
+                ..Default::default()
+            };
+            let mut entry_warnings: Vec<String> = weapon_slot_warning(&valid_info, &slot_name, ws)
+                .into_iter()
+                .collect();
 
             if (is_charm || is_flask) && !active {
                 if is_charm && active_charm_count >= charm_limit {
@@ -233,27 +227,13 @@ pub fn evaluate_item_with_session(
                 } else {
                     evaluated_active = true;
                     if is_charm {
-                        toggle_charm = Some(slot_name.clone());
+                        slot_override.toggle_charm = Some(slot_name.clone());
                     } else {
-                        toggle_flask = Some(slot_name.clone());
+                        slot_override.toggle_flask = Some(slot_name.clone());
                     }
-
                     if occupied {
-                        let key = (ws_index, slot_name.clone());
-                        let base_idx = *active_baseline_map.entry(key).or_insert_with(|| {
-                            let idx = overrides.len();
-                            overrides.push(DeltaOverride {
-                                toggle_charm: toggle_charm.clone(),
-                                toggle_flask: toggle_flask.clone(),
-                                weapon_set: Some(ws),
-                                main_socket_group: Some(group),
-                                use_full_dps: Some(true),
-                                skip_ehp: Some(false),
-                                ..Default::default()
-                            });
-                            idx
-                        });
-                        active_baseline_override_idx = Some(base_idx);
+                        active_baseline_override_idx = Some(overrides.len());
+                        overrides.push(slot_override.clone());
                     }
                 }
             }
@@ -276,13 +256,7 @@ pub fn evaluate_item_with_session(
                 overrides.push(DeltaOverride {
                     rep_slot_name: Some(slot_name.clone()),
                     rep_item_raw: Some(raw_item.clone()),
-                    toggle_charm,
-                    toggle_flask,
-                    weapon_set: Some(ws),
-                    main_socket_group: Some(group),
-                    use_full_dps: Some(true),
-                    skip_ehp: Some(false),
-                    ..Default::default()
+                    ..slot_override
                 });
                 if is_empty_non_radius_tree_jewel {
                     empty_non_radius_jewel_override.insert(ws_index, idx);
@@ -291,9 +265,9 @@ pub fn evaluate_item_with_session(
             };
 
             batch_entries.push(BatchEntry {
-                is_primary,
-                alt_index,
-                ws_index,
+                alternate,
+                weapon_set: ws,
+                main_socket_group: group,
                 slot_name,
                 candidate_override_idx,
                 active_baseline_override_idx,
@@ -301,11 +275,6 @@ pub fn evaluate_item_with_session(
                 warnings: entry_warnings,
             });
         }
-    };
-
-    enqueue_target(session, true, 0, &plan.primary);
-    for (alt_index, alt_target) in plan.alternates.iter().enumerate() {
-        enqueue_target(session, false, alt_index, alt_target);
     }
 
     let delta_results = if overrides.is_empty() {
@@ -327,13 +296,9 @@ pub fn evaluate_item_with_session(
         .iter()
         .find_map(|r| r.rep_item_coverage.clone())
         .or_else(|| valid_info.item_coverage.clone());
-    let unparsed_lines = rep_item_coverage
+    let (unparsed_lines, partial_lines) = rep_item_coverage
         .as_ref()
-        .map(|c| c.unparsed_lines.clone())
-        .unwrap_or_default();
-    let partial_lines = rep_item_coverage
-        .as_ref()
-        .map(|c| c.partial_lines.clone())
+        .map(|c| (c.unparsed_lines.clone(), c.partial_lines.clone()))
         .unwrap_or_default();
     let has_unparsed_lines = !unparsed_lines.is_empty() || !partial_lines.is_empty();
 
@@ -348,64 +313,47 @@ pub fn evaluate_item_with_session(
         })
         .unwrap_or_else(|| display_name_from_header(&raw_item));
 
-    let cached = session.cached_build();
-    let keys = session.keys();
     let mut primary_ws_deltas: Vec<WeaponSetItemDelta> = Vec::with_capacity(baseline_keys.len());
     let mut alt_ws_buckets: Vec<Vec<WeaponSetItemDelta>> =
         vec![Vec::with_capacity(baseline_keys.len()); plan.alternates.len()];
 
     for entry in batch_entries {
-        let (ws, group) = baseline_keys[entry.ws_index];
         let base_eval = cached
             .baselines
-            .get(&(ws, group))
+            .get(&(entry.weapon_set, entry.main_socket_group))
             .expect("baseline ensured for weapon set");
-        let replaced_item = equipped_item_label_for_slot(&cached.spec, &entry.slot_name);
-        let base_view = match entry.active_baseline_override_idx {
-            Some(idx) => MetricBaseline::Delta(&delta_results[idx]),
-            None => MetricBaseline::Eval(base_eval),
+        let base_view = |key: &str| match entry.active_baseline_override_idx {
+            Some(idx) => delta_results[idx].get_f64(key),
+            None => base_eval.get_f64(key),
         };
-        let delta_res = &delta_results[entry.candidate_override_idx];
+        let candidate_view = |key: &str| delta_results[entry.candidate_override_idx].get_f64(key);
         let ws_delta = build_weapon_set_delta(
-            keys,
-            WeaponSetDeltaMeta {
-                weapon_set: ws,
-                main_socket_group: group,
-                beyond_belt: is_beyond_belt(&entry.slot_name, &valid_info),
-                slot: entry.slot_name,
-                replaced_item,
-                evaluated_active: entry.evaluated_active,
-                warnings: entry.warnings,
-            },
+            session.keys(),
+            &cached.spec,
+            &valid_info,
+            &entry,
             base_view,
-            delta_res,
+            candidate_view,
         )?;
-        if entry.is_primary {
-            primary_ws_deltas.push(ws_delta);
-        } else {
-            alt_ws_buckets[entry.alt_index].push(ws_delta);
+        match entry.alternate {
+            Some(i) => alt_ws_buckets[i].push(ws_delta),
+            None => primary_ws_deltas.push(ws_delta),
         }
     }
 
-    let resolved_slot = primary_ws_deltas
+    let first_delta = primary_ws_deltas
         .first()
-        .map(|d| d.slot.clone())
-        .unwrap_or_else(|| plan.primary.display_slot());
-    let replaced_item = primary_ws_deltas
-        .first()
-        .and_then(|d| d.replaced_item.clone());
+        .context("item was not compared on any weapon set")?;
+    let resolved_slot = first_delta.slot.clone();
+    let replaced_item = first_delta.replaced_item.clone();
 
-    let alternate_slot_comparisons: Vec<SlotItemComparison> = plan
-        .alternates
-        .iter()
-        .zip(alt_ws_buckets)
-        .filter(|(_, ws_deltas)| !ws_deltas.is_empty())
-        .map(|(target, ws_deltas)| SlotItemComparison {
-            slot: ws_deltas
-                .first()
-                .map(|d| d.slot.clone())
-                .unwrap_or_else(|| target.display_slot()),
-            weapon_sets: ws_deltas,
+    let alternate_slot_comparisons: Vec<SlotItemComparison> = alt_ws_buckets
+        .into_iter()
+        .filter_map(|weapon_sets| {
+            Some(SlotItemComparison {
+                slot: weapon_sets.first()?.slot.clone(),
+                weapon_sets,
+            })
         })
         .collect();
 
@@ -498,85 +446,54 @@ pub fn evaluate_item(
     res
 }
 
-#[derive(Clone, Copy)]
-enum MetricBaseline<'a> {
-    Eval(&'a EvalOutput),
-    Delta(&'a DeltaResult),
-}
-
-impl MetricBaseline<'_> {
-    fn require_f64(&self, keys: &OutputKeyRegistry, key: &str) -> Result<f64> {
-        match self {
-            Self::Eval(eval) => keys.require_f64(eval, key).map_err(anyhow::Error::from),
-            Self::Delta(delta) => keys.require_delta_f64(delta, key),
-        }
-    }
-
-    fn require_f64_with_fallback(
-        &self,
-        keys: &OutputKeyRegistry,
-        primary: &str,
-        fallback: &str,
-    ) -> Result<f64> {
-        match self {
-            Self::Eval(eval) => keys
-                .require_f64_with_fallback(eval, primary, fallback)
-                .map_err(anyhow::Error::from),
-            Self::Delta(delta) => keys.require_delta_f64_with_fallback(delta, primary, fallback),
-        }
-    }
-
-    fn optional_f64(&self, keys: &OutputKeyRegistry, key: &str) -> Result<Option<f64>> {
-        match self {
-            Self::Eval(eval) => keys.optional_f64(eval, key).map_err(anyhow::Error::from),
-            Self::Delta(delta) => keys.optional_delta_f64(delta, key),
-        }
-    }
-}
-
-struct WeaponSetDeltaMeta {
+/// One slot on one weapon set queued in the PoB2 delta batch.
+struct BatchEntry {
+    /// Index into the plan's alternate slots, or `None` for the primary slot.
+    alternate: Option<usize>,
     weapon_set: u8,
     main_socket_group: usize,
-    slot: String,
-    replaced_item: Option<String>,
+    slot_name: String,
+    candidate_override_idx: usize,
+    active_baseline_override_idx: Option<usize>,
     evaluated_active: bool,
-    beyond_belt: bool,
     warnings: Vec<String>,
 }
 
 fn build_weapon_set_delta(
     keys: &OutputKeyRegistry,
-    meta: WeaponSetDeltaMeta,
-    base: MetricBaseline<'_>,
-    cand: &DeltaResult,
+    spec: &BuildSpec,
+    valid_info: &ValidSlotsResult,
+    entry: &BatchEntry,
+    base: impl Fn(&str) -> Option<f64>,
+    cand: impl Fn(&str) -> Option<f64>,
 ) -> Result<WeaponSetItemDelta> {
     let md = |key: &str| -> Result<MetricDelta> {
-        let b = base
-            .require_f64(keys, key)
+        let b = keys
+            .require_scalar_f64(key, base(key))
             .with_context(|| format!("missing verified baseline key '{key}'"))?;
         let c = keys
-            .require_delta_f64(cand, key)
+            .require_scalar_f64(key, cand(key))
             .with_context(|| format!("missing verified candidate key '{key}'"))?;
         Ok(MetricDelta::compute(b, c))
     };
 
     let md_fallback = |primary: &str, fallback: &str| -> Result<MetricDelta> {
-        let b = base
-            .require_f64_with_fallback(keys, primary, fallback)
+        let b = keys
+            .require_scalar_f64_with_fallback(primary, fallback, &base)
             .with_context(|| format!("missing verified baseline key '{primary}'/'{fallback}'"))?;
         let c = keys
-            .require_delta_f64_with_fallback(cand, primary, fallback)
+            .require_scalar_f64_with_fallback(primary, fallback, &cand)
             .with_context(|| format!("missing verified candidate key '{primary}'/'{fallback}'"))?;
         Ok(MetricDelta::compute(b, c))
     };
 
     let md_dps = |key: &str| -> Result<MetricDelta> {
-        let b = base
-            .optional_f64(keys, key)
+        let b = keys
+            .optional_scalar_f64(key, base(key))
             .with_context(|| format!("unverified baseline DPS key '{key}'"))?
             .unwrap_or(0.0);
         let c = keys
-            .optional_delta_f64(cand, key)
+            .optional_scalar_f64(key, cand(key))
             .with_context(|| format!("unverified candidate DPS key '{key}'"))?
             .unwrap_or(0.0);
         Ok(MetricDelta::compute(b, c))
@@ -625,13 +542,13 @@ fn build_weapon_set_delta(
     };
 
     Ok(WeaponSetItemDelta {
-        weapon_set: meta.weapon_set,
-        main_socket_group: meta.main_socket_group,
-        slot: meta.slot,
-        replaced_item: meta.replaced_item,
-        evaluated_active: meta.evaluated_active,
-        beyond_belt: meta.beyond_belt,
-        warnings: meta.warnings,
+        weapon_set: entry.weapon_set,
+        main_socket_group: entry.main_socket_group,
+        slot: entry.slot_name.clone(),
+        replaced_item: equipped_item_label_for_slot(spec, &entry.slot_name),
+        evaluated_active: entry.evaluated_active,
+        beyond_belt: is_beyond_belt(&entry.slot_name, valid_info),
+        warnings: entry.warnings.clone(),
         dps,
         max_hits,
         resists,
@@ -663,16 +580,6 @@ impl SlotTarget {
                         .map(|ws_index| (ws_index, slot.clone()))
                 })
                 .collect(),
-        }
-    }
-
-    fn display_slot(&self) -> String {
-        match self {
-            Self::Fixed(slot) => slot.clone(),
-            Self::WeaponHand { per_ws } => per_ws
-                .first()
-                .map(|(_, slot)| slot.clone())
-                .unwrap_or_default(),
         }
     }
 }
@@ -889,47 +796,28 @@ fn build_slot_plan(
         );
     }
 
-    let mut all_hand1: Vec<(u8, String)> = Vec::new();
-    let mut all_hand2: Vec<(u8, String)> = Vec::new();
-    for s in &valid_info.valid_slots {
-        if let Some((hand, ws)) = parse_weapon_slot(s) {
-            if hand == 1 {
-                all_hand1.push((ws, s.clone()));
-            } else {
-                all_hand2.push((ws, s.clone()));
-            }
-        }
-    }
-    if !all_hand1.is_empty() || !all_hand2.is_empty() {
-        all_hand1.sort_by_key(|(ws, _)| *ws);
-        all_hand2.sort_by_key(|(ws, _)| *ws);
-
-        let mut hand1: Vec<(u8, String)> = all_hand1
+    let mut weapon_slots: Vec<(u8, u8, String)> = valid_info
+        .valid_slots
+        .iter()
+        .filter_map(|s| parse_weapon_slot(s).map(|(hand, ws)| (hand, ws, s.clone())))
+        .collect();
+    if !weapon_slots.is_empty() {
+        weapon_slots.sort_by_key(|&(_, ws, _)| ws);
+        if weapon_slots
             .iter()
-            .filter(|(ws, _)| active_weapon_sets.contains(ws))
-            .cloned()
-            .collect();
-        let mut hand2: Vec<(u8, String)> = all_hand2
-            .iter()
-            .filter(|(ws, _)| active_weapon_sets.contains(ws))
-            .cloned()
-            .collect();
-
-        if hand1.is_empty() && hand2.is_empty() {
-            hand1 = all_hand1;
-            hand2 = all_hand2;
-            for (ws, _) in hand1.iter().chain(hand2.iter()) {
-                if !active_weapon_sets.contains(ws) {
-                    active_weapon_sets.push(*ws);
-                }
-            }
+            .any(|(_, ws, _)| active_weapon_sets.contains(ws))
+        {
+            weapon_slots.retain(|(_, ws, _)| active_weapon_sets.contains(ws));
+        } else {
+            active_weapon_sets.extend(weapon_slots.iter().map(|&(_, ws, _)| ws));
             active_weapon_sets.sort_unstable();
+            active_weapon_sets.dedup();
         }
 
         let skipped_ws: Vec<u8> = active_weapon_sets
             .iter()
             .copied()
-            .filter(|ws| !hand1.iter().any(|(w, _)| w == ws) && !hand2.iter().any(|(w, _)| w == ws))
+            .filter(|&ws| !weapon_slots.iter().any(|&(_, w, _)| w == ws))
             .collect();
         if !skipped_ws.is_empty() {
             warnings.push(format!(
@@ -938,24 +826,21 @@ fn build_slot_plan(
             ));
         }
 
-        let (primary, alternates) = if valid_info.item_type == "Sceptre" && !hand2.is_empty() {
-            let alts = if !hand1.is_empty() {
-                vec![SlotTarget::WeaponHand { per_ws: hand1 }]
-            } else {
-                Vec::new()
-            };
-            (SlotTarget::WeaponHand { per_ws: hand2 }, alts)
-        } else if !hand1.is_empty() {
-            let alts = if !hand2.is_empty() {
-                vec![SlotTarget::WeaponHand { per_ws: hand2 }]
-            } else {
-                Vec::new()
-            };
-            (SlotTarget::WeaponHand { per_ws: hand1 }, alts)
+        let hands = if valid_info.item_type == "Sceptre" {
+            [2, 1]
         } else {
-            (SlotTarget::WeaponHand { per_ws: hand2 }, Vec::new())
+            [1, 2]
         };
-
+        let mut targets = hands.into_iter().filter_map(|hand| {
+            let per_ws: Vec<(u8, String)> = weapon_slots
+                .iter()
+                .filter(|(h, _, _)| *h == hand)
+                .map(|(_, ws, slot)| (*ws, slot.clone()))
+                .collect();
+            (!per_ws.is_empty()).then_some(SlotTarget::WeaponHand { per_ws })
+        });
+        let primary = targets.next().expect("every weapon slot is in hand 1 or 2");
+        let alternates = targets.collect();
         return Ok((
             SlotPlan {
                 primary,
@@ -1002,72 +887,54 @@ fn build_slot_plan(
     ))
 }
 
-fn detect_weapon_slot_warnings(
-    valid_info: &ValidSlotsResult,
-    slot_name: &str,
-    ws: u8,
-) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let Some((hand, slot_ws)) = parse_weapon_slot(slot_name) else {
-        return warnings;
-    };
+/// Warning for a main-hand comparison PoB2 distorts because of the off-hand worn with it.
+fn weapon_slot_warning(valid_info: &ValidSlotsResult, slot_name: &str, ws: u8) -> Option<String> {
+    let (hand, slot_ws) = parse_weapon_slot(slot_name)?;
     if hand != 1 || slot_ws != ws {
-        return warnings;
+        return None;
     }
+    let item_type = valid_info.item_type.as_str();
+    let is_sceptre = item_type == "Sceptre";
     let eff_two_handed = valid_info.is_two_handed
         && !(valid_info.flag_state.giants_blood
             && matches!(
-                valid_info.item_type.as_str(),
+                item_type,
                 "Two Handed Axe" | "Two Handed Mace" | "Two Handed Sword"
             ))
-        && !(valid_info.flag_state.lord_of_the_wilds && valid_info.item_type == "Talisman");
-    if valid_info.item_type != "Sceptre" && eff_two_handed {
-        return warnings;
+        && !(valid_info.flag_state.lord_of_the_wilds && item_type == "Talisman");
+    if !is_sceptre && eff_two_handed {
+        return None;
     }
 
     let w2_slot = weapon_set_slot_name(2, ws);
-    let Some(w2_info) = valid_info.equipped_weapon2.get(&ws.to_string()) else {
-        return warnings;
-    };
+    let w2_info = valid_info.equipped_weapon2.get(&ws.to_string())?;
     let w2_type = w2_info.item_type.as_str();
     let w2_label = if w2_info.base_name.is_empty() {
         w2_type
     } else {
         w2_info.base_name.as_str()
     };
+    let caster_off_hand = matches!(w2_type, "Focus" | "Shield" | "Sceptre");
 
-    if valid_info.item_type == "Sceptre" {
-        if matches!(w2_type, "Focus" | "Shield" | "Sceptre") {
-            warnings.push(format!(
-                "PoB2 Tier A delta treats Sceptre in '{slot_name}' as two-handed (`weaponTypeInfo` omits Sceptre) and unequips legal off-hand {w2_type} '{w2_label}' in '{w2_slot}', inflating stat losses; compare the Sceptre in '{w2_slot}' instead."
-            ));
-        }
-        return warnings;
+    if is_sceptre {
+        caster_off_hand.then(|| format!(
+            "PoB2 Tier A delta treats Sceptre in '{slot_name}' as two-handed (`weaponTypeInfo` omits Sceptre) and unequips legal off-hand {w2_type} '{w2_label}' in '{w2_slot}', inflating stat losses; compare the Sceptre in '{w2_slot}' instead."
+        ))
+    } else if w2_type == "Quiver" && item_type != "Bow" {
+        Some(format!(
+            "PoB2 Tier A delta kept incompatible Quiver '{w2_label}' equipped in '{w2_slot}' alongside {item_type} in '{slot_name}' (Quivers require a Bow; deltas include remnant Quiver stats)."
+        ))
+    } else if item_type == "Wand" && !caster_off_hand {
+        Some(format!(
+            "PoB2 Tier A delta kept incompatible off-hand {w2_type} '{w2_label}' equipped in '{w2_slot}' alongside Wand in '{slot_name}' (Wands can only pair with a Focus, Shield, or Sceptre; deltas include remnant off-hand stats)."
+        ))
+    } else if w2_type == "Wand" && !(item_type == "Bow" && valid_info.flag_state.arcane_archery) {
+        Some(format!(
+            "PoB2 Tier A delta kept incompatible off-hand Wand '{w2_label}' equipped in '{w2_slot}' alongside {item_type} in '{slot_name}' (off-hand Wands require a Bow with Arcane Archery; deltas include remnant off-hand stats)."
+        ))
+    } else {
+        None
     }
-
-    if !eff_two_handed {
-        if w2_type == "Quiver" && valid_info.item_type != "Bow" {
-            warnings.push(format!(
-                "PoB2 Tier A delta kept incompatible Quiver '{w2_label}' equipped in '{w2_slot}' alongside {} in '{slot_name}' (Quivers require a Bow; deltas include remnant Quiver stats).",
-                valid_info.item_type
-            ));
-        } else if valid_info.item_type == "Wand"
-            && !matches!(w2_type, "Focus" | "Shield" | "Sceptre")
-        {
-            warnings.push(format!(
-                "PoB2 Tier A delta kept incompatible off-hand {w2_type} '{w2_label}' equipped in '{w2_slot}' alongside Wand in '{slot_name}' (Wands can only pair with a Focus, Shield, or Sceptre; deltas include remnant off-hand stats)."
-            ));
-        } else if w2_type == "Wand"
-            && !(valid_info.item_type == "Bow" && valid_info.flag_state.arcane_archery)
-        {
-            warnings.push(format!(
-                "PoB2 Tier A delta kept incompatible off-hand Wand '{w2_label}' equipped in '{w2_slot}' alongside {} in '{slot_name}' (off-hand Wands require a Bow with Arcane Archery; deltas include remnant off-hand stats).",
-                valid_info.item_type
-            ));
-        }
-    }
-
-    warnings
 }
 
 fn equipped_item_label_for_slot(spec: &BuildSpec, slot_name: &str) -> Option<String> {

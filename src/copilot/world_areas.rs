@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::IndexDb;
 
-use super::client_log::infer_milestone_from_area;
+use super::client_log_parse::{
+    campaign_act_milestone, campaign_act_prefix, infer_milestone_from_area,
+};
 
 /// High-level PoE 2 v1.0 zone classification derived from `WorldAreas.lua`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,53 +119,25 @@ pub fn normalize_area_name(name: &str) -> String {
     out.trim_end().to_string()
 }
 
-fn milestone_for_campaign_act(act: u8) -> Option<&'static str> {
-    match act {
-        1 => Some("act1"),
-        2 => Some("act2"),
-        3 => Some("act3"),
-        4 => Some("act4"),
-        5 => Some("act5"),
-        6 => Some("act6"),
-        _ => None,
-    }
-}
-
 fn infer_milestone_for_info(info: &WorldAreaInfo, effective_level: u8) -> Option<&'static str> {
-    let cat = info.zone_category();
-    match cat {
+    let campaign = campaign_act_milestone(info.act);
+    let maps = if effective_level >= 75 {
+        "endgame"
+    } else {
+        "early-maps"
+    };
+    match info.zone_category() {
         ZoneCategory::Hideout | ZoneCategory::Other => None,
-        ZoneCategory::Pinnacle | ZoneCategory::Map
-            if effective_level < 65 && milestone_for_campaign_act(info.act).is_some() =>
-        {
-            milestone_for_campaign_act(info.act)
+        ZoneCategory::Campaign => campaign,
+        ZoneCategory::Pinnacle | ZoneCategory::Map => {
+            campaign.filter(|_| effective_level < 65).or(Some(maps))
         }
-        ZoneCategory::Pinnacle | ZoneCategory::Map => Some(if effective_level >= 75 {
-            "endgame"
-        } else {
-            "early-maps"
-        }),
-        ZoneCategory::Conqueror => {
-            if info.act >= 10 || info.is_map {
-                Some(if effective_level >= 75 {
-                    "endgame"
-                } else {
-                    "early-maps"
-                })
-            } else {
-                milestone_for_campaign_act(info.act)
-            }
+        ZoneCategory::Conqueror if info.act >= 10 || info.is_map => Some(maps),
+        ZoneCategory::Conqueror => campaign,
+        ZoneCategory::TrialSekhemas | ZoneCategory::TrialChaos if effective_level >= 65 => {
+            Some(maps)
         }
-        ZoneCategory::TrialSekhemas | ZoneCategory::TrialChaos => {
-            if effective_level >= 75 {
-                Some("endgame")
-            } else if effective_level >= 65 {
-                Some("early-maps")
-            } else {
-                milestone_for_campaign_act(info.act)
-            }
-        }
-        ZoneCategory::Campaign => milestone_for_campaign_act(info.act),
+        ZoneCategory::TrialSekhemas | ZoneCategory::TrialChaos => campaign,
     }
 }
 
@@ -272,13 +246,7 @@ impl WorldAreaCatalog {
             ZoneCategory::Conqueror
         } else if lower.starts_with("map") || lower.starts_with("endgame") {
             ZoneCategory::Map
-        } else if lower.starts_with("g1_")
-            || lower.starts_with("g2_")
-            || lower.starts_with("g3_")
-            || lower.starts_with("g4_")
-            || lower.starts_with("g5_")
-            || lower.starts_with("g6_")
-        {
+        } else if campaign_act_prefix(&lower).is_some() {
             ZoneCategory::Campaign
         } else {
             ZoneCategory::Other

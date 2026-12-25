@@ -8,8 +8,7 @@ use tracing::{info, warn};
 use crate::buildspec::BuildSpec;
 use crate::character::get_active_character;
 use crate::copilot::{
-    ClipboardInsight, ClipboardPayload, GemKind, build_gem_insight, build_socketable_insight,
-    build_tablet_insight, build_uncut_gem_insight, build_waystone_insight,
+    ClipboardInsight, ClipboardInsightPayload, ClipboardPayload, GemKind, build_clipboard_insight,
     classify_clipboard_payload, evaluate_cut_gem_clipboard, evaluate_socketable_with_session,
     evaluate_uncut_gem_clipboard, evaluate_waystone_with_supervisor, parse_cut_gem_text,
     parse_precursor_tablet,
@@ -65,23 +64,14 @@ pub fn evaluate_clipboard_insight_sync(
     let build_input = live_path.display().to_string();
     let eval_ms = Some(effective_milestone.as_str());
 
-    match payload {
+    let detail = match payload {
         ClipboardPayload::PrecursorTablet(raw) => {
-            let report = parse_precursor_tablet(&raw);
-            Ok(build_tablet_insight(
-                Some(clean_slug),
-                Some(effective_milestone),
-                report,
-            ))
+            ClipboardInsightPayload::PrecursorTablet(parse_precursor_tablet(&raw))
         }
         ClipboardPayload::UncutGem(raw) => {
             let db = res.db_pool.checkout()?;
             let report = evaluate_uncut_gem_clipboard(&db, &planned, live_spec.as_ref(), &raw);
-            Ok(build_uncut_gem_insight(
-                Some(clean_slug),
-                Some(effective_milestone),
-                report,
-            ))
+            ClipboardInsightPayload::UncutGem(report)
         }
         ClipboardPayload::Gem(raw) => {
             let db = res.db_pool.checkout()?;
@@ -99,11 +89,7 @@ pub fn evaluate_clipboard_insight_sync(
                 &raw,
                 sup_ctx,
             );
-            Ok(build_gem_insight(
-                Some(clean_slug),
-                Some(effective_milestone),
-                report,
-            ))
+            ClipboardInsightPayload::Gem(Box::new(report))
         }
         ClipboardPayload::Waystone(raw) => {
             let mut sup = lock_scan_supervisor(state)?;
@@ -115,11 +101,7 @@ pub fn evaluate_clipboard_insight_sync(
                 &raw,
             )
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-            Ok(build_waystone_insight(
-                Some(clean_slug),
-                Some(effective_milestone),
-                report,
-            ))
+            ClipboardInsightPayload::Waystone(Box::new(report))
         }
         ClipboardPayload::Socketable(raw) => {
             let db = res.db_pool.checkout()?;
@@ -137,19 +119,22 @@ pub fn evaluate_clipboard_insight_sync(
                 &raw,
             )
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-            Ok(build_socketable_insight(
-                Some(clean_slug),
-                Some(effective_milestone),
-                report,
-            ))
+            ClipboardInsightPayload::Socketable(Box::new(report))
         }
         ClipboardPayload::Poe2Item(_)
         | ClipboardPayload::Pob2ShareCode { .. }
-        | ClipboardPayload::Ignored => Err(ApiError::BadRequest(
-            "payload is not a Waystone, Precursor Tablet, Gem, Uncut Gem, or Socketable"
-                .to_string(),
-        )),
-    }
+        | ClipboardPayload::Ignored => {
+            return Err(ApiError::BadRequest(
+                "payload is not a Waystone, Precursor Tablet, Gem, Uncut Gem, or Socketable"
+                    .to_string(),
+            ));
+        }
+    };
+    Ok(build_clipboard_insight(
+        Some(clean_slug),
+        Some(effective_milestone),
+        detail,
+    ))
 }
 
 fn publish_companion_insight(state: &AppState, insight: ClipboardInsight) {
@@ -168,7 +153,11 @@ fn publish_companion_insight(state: &AppState, insight: ClipboardInsight) {
 pub fn handle_companion_clipboard_insight(state: &AppState, payload: ClipboardPayload) {
     if let ClipboardPayload::PrecursorTablet(raw) = payload {
         let slug = get_active_character(&state.paths).ok().flatten();
-        let insight = build_tablet_insight(slug, None, parse_precursor_tablet(&raw));
+        let insight = build_clipboard_insight(
+            slug,
+            None,
+            ClipboardInsightPayload::PrecursorTablet(parse_precursor_tablet(&raw)),
+        );
         info!(target: "poe2lab::companion", kind = "precursor_tablet", headline = %insight.headline, "summarized clipboard tablet");
         publish_companion_insight(state, insight);
         return;

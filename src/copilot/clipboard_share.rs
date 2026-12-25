@@ -73,12 +73,20 @@ pub fn parse_share_code_preview_xml(xml: &str) -> Option<ShareCodePreview> {
                     saw_root = true;
                 } else if tag == b"Build" && !saw_build {
                     saw_build = true;
-                    extract_build_attrs(e, &mut class, &mut ascendancy, &mut level);
+                    class = attr_value(e, b"className").unwrap_or_default();
+                    ascendancy = attr_value(e, b"ascendClassName")
+                        .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("none"));
+                    level = attr_value(e, b"level")
+                        .and_then(|l| l.parse().ok())
+                        .filter(|l| (1..=100).contains(l))
+                        .unwrap_or(1);
                 } else if is_start && tag == b"Tree" {
                     in_tree = true;
-                    active_spec_idx = extract_active_spec_index(e).unwrap_or(1);
+                    active_spec_idx = attr_value(e, b"activeSpec")
+                        .and_then(|idx| idx.parse::<usize>().ok())
+                        .map_or(1, |idx| idx.max(1));
                 } else if in_tree && tag == b"Spec" {
-                    spec_counts.push(extract_spec_node_count(e));
+                    spec_counts.push(count_spec_nodes(e));
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -111,63 +119,19 @@ pub fn parse_share_code_preview_xml(xml: &str) -> Option<ShareCodePreview> {
     })
 }
 
-fn extract_build_attrs(
-    elem: &BytesStart<'_>,
-    class: &mut String,
-    ascendancy: &mut Option<String>,
-    level: &mut u8,
-) {
-    for attr in elem.attributes().flatten() {
-        let Ok(val) = attr.unescape_value() else {
-            continue;
-        };
-        let trimmed = val.trim();
-        match attr.key.as_ref() {
-            b"className" => {
-                if !trimmed.is_empty() {
-                    *class = trimmed.to_string();
-                }
-            }
-            b"ascendClassName" => {
-                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
-                    *ascendancy = Some(trimmed.to_string());
-                }
-            }
-            b"level" => {
-                if let Ok(parsed) = trimmed.parse::<u8>()
-                    && (1..=100).contains(&parsed)
-                {
-                    *level = parsed;
-                }
-            }
-            _ => {}
-        }
-    }
+fn attr_value(elem: &BytesStart<'_>, key: &[u8]) -> Option<String> {
+    let attr = elem
+        .attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == key)?;
+    Some(attr.unescape_value().ok()?.trim().to_string())
 }
 
-fn extract_active_spec_index(elem: &BytesStart<'_>) -> Option<usize> {
-    for attr in elem.attributes().flatten() {
-        if attr.key.as_ref() == b"activeSpec"
-            && let Ok(val) = attr.unescape_value()
-            && let Ok(idx) = val.trim().parse::<usize>()
-        {
-            return Some(idx.max(1));
-        }
-    }
-    None
-}
-
-fn extract_spec_node_count(elem: &BytesStart<'_>) -> usize {
-    for attr in elem.attributes().flatten() {
-        if attr.key.as_ref() == b"nodes"
-            && let Ok(val) = attr.unescape_value()
-        {
-            return val
-                .split(',')
-                .map(str::trim)
-                .filter(|seg| !seg.is_empty() && seg.parse::<u32>().is_ok())
-                .count();
-        }
-    }
-    0
+fn count_spec_nodes(elem: &BytesStart<'_>) -> usize {
+    attr_value(elem, b"nodes").map_or(0, |nodes| {
+        nodes
+            .split(',')
+            .filter(|seg| seg.trim().parse::<u32>().is_ok())
+            .count()
+    })
 }

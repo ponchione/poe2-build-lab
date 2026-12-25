@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use super::clipboard_filter::{is_section_separator, starts_with_ascii_ci, strip_prefix_ascii_ci};
+use super::clipboard_filter::starts_with_ascii_ci;
+use super::item_text::{BlockHeader, section_lines};
 use super::waystone_modmap::is_numeric_range_token;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,8 +163,8 @@ fn parse_tier_from_base(text: &str) -> Option<u8> {
         .ok()
 }
 
-fn is_waystone_flavour_section(lines: &[&str]) -> bool {
-    lines.iter().any(|l| {
+fn is_waystone_flavour_section(lines: &[(usize, &str)]) -> bool {
+    lines.iter().any(|(_, l)| {
         let lower = l.to_ascii_lowercase();
         lower.starts_with("can be used in a map device")
             || lower.starts_with("waystones can only be used once")
@@ -175,53 +176,20 @@ fn is_waystone_flavour_section(lines: &[&str]) -> bool {
 
 /// Parse a raw PoE 2 Waystone clipboard block (`Ctrl+C` or `Ctrl+Alt+C`).
 pub fn parse_waystone_text(raw: &str) -> ParsedWaystone {
-    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut sections: Vec<Vec<&str>> = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    for line in cleaned.split(['\n', '\r']).map(str::trim) {
-        if line.is_empty() {
-            continue;
-        }
-        if is_section_separator(line) {
-            if !current.is_empty() {
-                sections.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        current.push(line);
-    }
-    if !current.is_empty() {
-        sections.push(current);
-    }
-
-    let mut rarity = "Normal".to_string();
-    let mut header_names: Vec<String> = Vec::new();
-    if let Some(first_sec) = sections.first() {
-        for &line in first_sec {
-            if starts_with_ascii_ci(line, "item class:") {
-                continue;
-            }
-            if let Some(v) = strip_prefix_ascii_ci(line, "rarity:") {
-                if !v.is_empty() {
-                    rarity = v.to_string();
-                }
-                continue;
-            }
-            header_names.push(line.to_string());
-        }
-    }
-
-    let (name, base_type) = match header_names.len() {
-        0 => ("Waystone".to_string(), "Waystone".to_string()),
-        1 => (header_names[0].clone(), header_names[0].clone()),
-        _ => (header_names[0].clone(), header_names[1].clone()),
+    let lines = section_lines(raw);
+    let mut sections = lines.chunk_by(|a, b| a.0 == b.0);
+    let header = BlockHeader::from_lines(sections.next().unwrap_or_default());
+    let (name, base_type) = match header.names.as_slice() {
+        [] => ("Waystone".to_string(), "Waystone".to_string()),
+        [only] => (only.clone(), only.clone()),
+        [name, base, ..] => (name.clone(), base.clone()),
     };
 
     let mut ws = ParsedWaystone {
         tier: parse_tier_from_base(&base_type).or_else(|| parse_tier_from_base(&name)),
         name,
         base_type,
-        rarity,
+        rarity: header.rarity.unwrap_or_else(|| "Normal".to_string()),
         area_level: None,
         item_level: None,
         waystone_drop_chance_pct: None,
@@ -234,12 +202,12 @@ pub fn parse_waystone_text(raw: &str) -> ParsedWaystone {
         mods: Vec::new(),
     };
 
-    for sec in sections.iter().skip(1) {
+    for sec in sections {
         if is_waystone_flavour_section(sec) {
             continue;
         }
         let mut pending_affix: Option<String> = None;
-        for &line in sec {
+        for &(_, line) in sec {
             if line.eq_ignore_ascii_case("corrupted") {
                 ws.corrupted = true;
             } else if line.eq_ignore_ascii_case("unidentified") {

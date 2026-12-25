@@ -139,20 +139,13 @@ pub fn load_buildspec_input(
         )
         .context("failed to resolve milestone from profiles/milestones.toml")?;
 
-    let is_live_file = !trimmed.contains('\n')
-        && !trimmed.contains('\r')
-        && Path::new(trimmed)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("live"));
-
     if is_xml_or_code {
         spec.meta.milestone = effective_milestone.clone();
         if milestone.is_some() {
             milestone_context.strip_milestone_env_config(&mut spec.config);
             milestone_context.strip_future_act_quest_passives(&mut spec.tree);
         }
-    } else if is_live_file {
+    } else if is_live_spec_path(trimmed) {
         spec.meta.milestone = effective_milestone.clone();
         milestone_context.strip_milestone_env_config(&mut spec.config);
     }
@@ -165,6 +158,16 @@ pub fn load_buildspec_input(
         milestone_context,
         raw_xml,
     })
+}
+
+/// Returns `true` when `input` refers to a `live.*` spec file path (such as `builds/<slug>/live.toml`).
+pub fn is_live_spec_path(input: &str) -> bool {
+    let trimmed = input.trim();
+    !trimmed.contains(['\n', '\r'])
+        && Path::new(trimmed)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("live"))
 }
 
 fn load_raw_buildspec(

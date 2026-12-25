@@ -12,8 +12,7 @@ use crate::tree::PassiveGraph;
 
 use super::death_log::{
     DeathLogEntry, DeathLogOptions, DeathLogReport, DeathLogResources, finish_death_log,
-    finish_death_log_inner, prepare_death_log, prepare_death_log_with_resources,
-    read_death_entries,
+    prepare_death_log, read_death_entries,
 };
 
 static DEATH_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -37,8 +36,9 @@ pub fn record_death(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<DeathLogReport> {
-    let prepared = prepare_death_log(paths, opts)?;
-    if prepared.needs_live_worker() {
+    let no_resources = DeathLogResources::default();
+    let prepared = prepare_death_log(paths, opts, &no_resources)?;
+    if prepared.needs_live_worker {
         let (mut sup, graph) = boot_supervisor_with(paths, boot_timeout, request_timeout, || {
             PassiveGraph::load_cached_from_workspace(paths)
         })?;
@@ -46,22 +46,23 @@ pub fn record_death(
             graph: Some(&graph),
             ..Default::default()
         };
-        let res = finish_death_log(paths, Some(&mut sup), opts, prepared, &resources);
+        let res = finish_death_log(paths, Some(&mut sup), opts, prepared, &resources, false);
         let _ = sup.shutdown();
         return res;
     }
-    finish_death_log(paths, None, opts, prepared, &DeathLogResources::default())
+    finish_death_log(paths, None, opts, prepared, &no_resources, false)
 }
 
-/// Record an automatically captured death event using pre-loaded workspace resources.
-pub fn record_auto_death_with_resources(
+/// Record a death event using the caller's worker and pre-loaded workspace resources.
+pub fn record_death_with_resources(
     paths: &WorkspacePaths,
     sup: Option<&mut PobSupervisor>,
     opts: &DeathLogOptions,
     resources: &DeathLogResources<'_>,
+    auto_logged: bool,
 ) -> Result<DeathLogReport> {
-    let prepared = prepare_death_log_with_resources(paths, opts, resources)?;
-    finish_death_log_inner(paths, sup, opts, prepared, resources, true)
+    let prepared = prepare_death_log(paths, opts, resources)?;
+    finish_death_log(paths, sup, opts, prepared, resources, auto_logged)
 }
 
 /// Atomically rewrite all death-log entries to `log_path`.

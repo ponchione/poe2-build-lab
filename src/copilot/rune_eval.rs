@@ -1,18 +1,16 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::character::validate::non_empty_trimmed;
 use crate::config::WorkspacePaths;
 use crate::db::IndexDb;
-use crate::guardrails::{active_weapon_sets_for_spec, primary_skill_group_for_ws};
 use crate::pob::{DeltaOverride, PobSupervisor};
 
-use super::clipboard_filter::{
-    extract_item_header_lines, is_section_separator, parse_first_u32, starts_with_ascii_ci,
-};
+use super::clipboard_filter::{extract_item_header_lines, parse_first_u32, starts_with_ascii_ci};
 use super::item_deltas::MetricDelta;
 use super::item_eval::slot_weapon_set;
-use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession};
-use super::item_text::display_name_from_header;
+use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession, primary_weapon_set_and_group};
+use super::item_text::{display_name_from_header, split_block};
 pub use super::rune_db::{
     DbRuneRecord, ParsedSocketable, RuneSlotMod, apply_rune_to_item_raw, lookup_rune_in_db,
 };
@@ -20,30 +18,10 @@ use super::rune_db::{match_rune_slot_mod, resolve_item_augment_info};
 
 /// Parse a PoE 2 `Item Class: Socketable` clipboard block (Rune, Soul Core, Idol, etc.).
 pub fn parse_socketable_text(raw: &str) -> ParsedSocketable {
-    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut name = String::new();
+    let (header, body) = split_block(raw);
     let mut level_req: Option<u32> = None;
     let mut raw_effect_lines = Vec::new();
-    let mut section_idx = 0usize;
-
-    for raw_line in cleaned.split(['\n', '\r']) {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if is_section_separator(line) {
-            section_idx += 1;
-            continue;
-        }
-        if section_idx == 0 {
-            if !starts_with_ascii_ci(line, "item class:")
-                && !starts_with_ascii_ci(line, "rarity:")
-                && name.is_empty()
-            {
-                name = line.to_string();
-            }
-            continue;
-        }
+    for (_, line) in body {
         if starts_with_ascii_ci(line, "requires:")
             && let Some(pos) = line.to_ascii_lowercase().find("level")
         {
@@ -53,9 +31,9 @@ pub fn parse_socketable_text(raw: &str) -> ParsedSocketable {
         if starts_with_ascii_ci(line, "stack size:")
             || starts_with_ascii_ci(line, "item level:")
             || starts_with_ascii_ci(line, "limited to:")
-            || line.to_ascii_lowercase().starts_with("place into ")
-            || line.to_ascii_lowercase().starts_with("can be socketed")
-            || line.to_ascii_lowercase().starts_with("right click")
+            || starts_with_ascii_ci(line, "place into ")
+            || starts_with_ascii_ci(line, "can be socketed")
+            || starts_with_ascii_ci(line, "right click")
         {
             continue;
         }
@@ -63,11 +41,7 @@ pub fn parse_socketable_text(raw: &str) -> ParsedSocketable {
     }
 
     ParsedSocketable {
-        name: if name.is_empty() {
-            "Unknown Socketable".to_string()
-        } else {
-            name
-        },
+        name: header.first_name_or("Unknown Socketable"),
         level_req,
         raw_effect_lines,
     }
@@ -127,11 +101,7 @@ pub fn evaluate_socketable_with_session(
     let db_rune = lookup_rune_in_db(db, &parsed.name);
 
     session.prepare_build(paths, sup, build_input, milestone)?;
-    let ws = active_weapon_sets_for_spec(&session.cached_build().spec)
-        .into_iter()
-        .next()
-        .unwrap_or(1);
-    let group = primary_skill_group_for_ws(&session.cached_build().spec, ws);
+    let (ws, group) = primary_weapon_set_and_group(&session.cached_build().spec);
     session.ensure_baseline(sup, ws, group)?;
 
     let Some(rune) = db_rune.clone() else {
@@ -163,12 +133,7 @@ pub fn evaluate_socketable_with_session(
     let mut overrides = Vec::new();
 
     for item in &items {
-        let Some(slot) = item
-            .slot
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(slot) = non_empty_trimmed(item.slot.as_deref()) else {
             continue;
         };
         if slot_weapon_set(slot).is_some_and(|s| s != ws) {
@@ -241,41 +206,28 @@ pub fn evaluate_socketable_with_session(
         .delta_with_options(&overrides, &ITEM_EVAL_DELTA_OPTS)
         .context("failed to run headless PoB2 Tier A delta batch for socketable simulation")?;
 
-    let base_full = base_eval.get_f64("FullDPS").unwrap_or(0.0);
-    let use_full = base_full.abs() > 1e-6;
-    let base_dps = if use_full {
-        base_full
+    let base = |key: &str| base_eval.get_f64(key).unwrap_or(0.0);
+    let dps_key = if base("FullDPS").abs() > 1e-6 {
+        "FullDPS"
     } else {
-        base_eval.get_f64("CombinedDPS").unwrap_or(0.0)
+        "CombinedDPS"
     };
-    let base_ehp = base_eval.get_f64("TotalEHP").unwrap_or(0.0);
-    let base_phys = base_eval.get_f64("PhysicalMaximumHitTaken").unwrap_or(0.0);
-    let base_f = base_eval.get_f64("FireResist").unwrap_or(0.0);
-    let base_c = base_eval.get_f64("ColdResist").unwrap_or(0.0);
-    let base_l = base_eval.get_f64("LightningResist").unwrap_or(0.0);
-    let base_ch = base_eval.get_f64("ChaosResist").unwrap_or(0.0);
-    let base_sp = base_eval.get_f64("SpiritUnreserved").unwrap_or(0.0);
 
     let mut sims = Vec::with_capacity(candidates.len());
     for ((slot, item_name, base_name, category, socket_mode, replaced_rune, applied_lines), res) in
         candidates.into_iter().zip(batch)
     {
-        let cand_dps = if use_full {
-            res.get_f64("FullDPS").unwrap_or(base_dps)
-        } else {
-            res.get_f64("CombinedDPS").unwrap_or(base_dps)
-        };
-        let dps_delta = MetricDelta::compute(base_dps, cand_dps);
-        let ehp_delta = MetricDelta::compute(base_ehp, res.get_f64("TotalEHP").unwrap_or(base_ehp));
-        let phys_max_hit_delta = MetricDelta::compute(
-            base_phys,
-            res.get_f64("PhysicalMaximumHitTaken").unwrap_or(base_phys),
-        );
-        let fire_res_delta = res.get_f64("FireResist").unwrap_or(base_f) - base_f;
-        let cold_res_delta = res.get_f64("ColdResist").unwrap_or(base_c) - base_c;
-        let lightning_res_delta = res.get_f64("LightningResist").unwrap_or(base_l) - base_l;
-        let chaos_res_delta = res.get_f64("ChaosResist").unwrap_or(base_ch) - base_ch;
-        let spirit_delta = res.get_f64("SpiritUnreserved").unwrap_or(base_sp) - base_sp;
+        let socketed = |key: &str| res.get_f64(key).unwrap_or_else(|| base(key));
+        let compare = |key: &str| MetricDelta::compute(base(key), socketed(key));
+        let change = |key: &str| socketed(key) - base(key);
+        let dps_delta = compare(dps_key);
+        let ehp_delta = compare("TotalEHP");
+        let phys_max_hit_delta = compare("PhysicalMaximumHitTaken");
+        let fire_res_delta = change("FireResist");
+        let cold_res_delta = change("ColdResist");
+        let lightning_res_delta = change("LightningResist");
+        let chaos_res_delta = change("ChaosResist");
+        let spirit_delta = change("SpiritUnreserved");
 
         let mut unparsed_lines = Vec::new();
         if let Some(cov) = res.rep_item_coverage {

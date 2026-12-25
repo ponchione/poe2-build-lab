@@ -4,8 +4,11 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use tracing::warn;
 
-use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml, load_buildspec_input};
+use crate::buildspec::{
+    BuildSpec, MilestoneContext, buildspec_to_xml, is_live_spec_path, load_buildspec_input,
+};
 use crate::character::validate::non_empty_trimmed;
+use crate::character::validate_slug;
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::guardrails::{
@@ -15,7 +18,7 @@ use crate::guardrails::{
 use crate::pob::{EvalRequestOptions, PobSupervisor};
 use crate::tree::PassiveGraph;
 
-use super::death_log::{DeathLogOptions, validate_slug};
+use super::death_log::DeathLogOptions;
 
 pub(crate) const PASS4_OUTPUT_KEYS: &[&str] = &[
     "PhysicalMaximumHitTaken",
@@ -79,13 +82,8 @@ pub(crate) const PASS4_OUTPUT_KEYS: &[&str] = &[
     "FullDPS",
 ];
 
-const PASS4_EVAL_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {
-    include_coverage: Some(false),
-    include_warnings: Some(false),
-    output_keys: Some(PASS4_OUTPUT_KEYS),
-    include_skill_dps: Some(false),
-    include_minion_outputs: Some(false),
-};
+const PASS4_EVAL_OPTS: EvalRequestOptions<'static> =
+    EvalRequestOptions::outputs_only(PASS4_OUTPUT_KEYS);
 
 /// Optional pre-loaded workspace resources passed into death-log helpers so callers like MCP or
 /// CLI can reuse already-loaded graphs, databases, and profile files.
@@ -99,7 +97,7 @@ pub struct DeathLogResources<'a> {
 
 /// Pre-parsed inputs and resolved audit/profile state shared between [`prepare_death_log`] and
 /// [`super::death_log::finish_death_log`] so callers never double-load `BuildSpec` or
-/// `latest_audit.json`.
+/// `latest_audit.json`. `needs_live_worker` tells the caller to supply a [`PobSupervisor`].
 #[derive(Debug, Clone)]
 pub struct PreparedDeathLog {
     pub build_source: String,
@@ -113,23 +111,9 @@ pub struct PreparedDeathLog {
     pub needs_live_worker: bool,
 }
 
-impl PreparedDeathLog {
-    pub fn needs_live_worker(&self) -> bool {
-        self.needs_live_worker
-    }
-}
-
 /// Load `BuildSpec`, resolve slug/profile/milestone floors, and inspect cached audit snapshots
 /// once, indicating whether a live [`PobSupervisor`] Pass 4 evaluation is required.
 pub fn prepare_death_log(
-    paths: &WorkspacePaths,
-    opts: &DeathLogOptions,
-) -> Result<PreparedDeathLog> {
-    prepare_death_log_with_resources(paths, opts, &DeathLogResources::default())
-}
-
-/// Variant of [`prepare_death_log`] reusing caller-provided workspace resources.
-pub fn prepare_death_log_with_resources(
     paths: &WorkspacePaths,
     opts: &DeathLogOptions,
     resources: &DeathLogResources<'_>,
@@ -237,7 +221,7 @@ fn load_matching_audit_snapshot(
         return Ok(Some((report, "audit_file".to_string())));
     }
 
-    if crate::character::is_live_spec_path(build_input) {
+    if is_live_spec_path(build_input) {
         return Ok(None);
     }
 
@@ -247,35 +231,33 @@ fn load_matching_audit_snapshot(
         .filter(|m| m.is_file())
         .and_then(|m| m.modified().ok());
 
-    if let Ok(clean_slug) = validate_slug(slug) {
-        let build_dir = paths.root.join("builds").join(clean_slug);
-        for candidate in ["latest_audit.json", "audit.json"] {
-            let p = build_dir.join(candidate);
-            if p.is_file() {
-                if let (Some(bm), Ok(cm)) =
-                    (build_mtime, fs::metadata(&p).and_then(|m| m.modified()))
-                    && cm < bm
-                {
-                    warn!(
-                        cached_audit = %p.display(),
-                        "skipping stale cached audit snapshot older than build input"
-                    );
-                    continue;
-                }
-                let text = fs::read_to_string(&p)
-                    .with_context(|| format!("failed to read cached audit {}", p.display()))?;
-                if let Ok(report) = serde_json::from_str::<AuditReport>(&text) {
-                    if report.milestone.eq_ignore_ascii_case(effective_milestone) {
-                        return Ok(Some((report, "cached_audit".to_string())));
-                    }
-                    warn!(
-                        cached_audit = %p.display(),
-                        cached_milestone = %report.milestone,
-                        effective_milestone = %effective_milestone,
-                        "skipping stale cached audit snapshot due to milestone mismatch"
-                    );
-                }
+    let build_dir = paths.root.join("builds").join(slug);
+    for candidate in ["latest_audit.json", "audit.json"] {
+        let p = build_dir.join(candidate);
+        if !p.is_file() {
+            continue;
+        }
+        if let (Some(bm), Ok(cm)) = (build_mtime, fs::metadata(&p).and_then(|m| m.modified()))
+            && cm < bm
+        {
+            warn!(
+                cached_audit = %p.display(),
+                "skipping stale cached audit snapshot older than build input"
+            );
+            continue;
+        }
+        let text = fs::read_to_string(&p)
+            .with_context(|| format!("failed to read cached audit {}", p.display()))?;
+        if let Ok(report) = serde_json::from_str::<AuditReport>(&text) {
+            if report.milestone.eq_ignore_ascii_case(effective_milestone) {
+                return Ok(Some((report, "cached_audit".to_string())));
             }
+            warn!(
+                cached_audit = %p.display(),
+                cached_milestone = %report.milestone,
+                effective_milestone = %effective_milestone,
+                "skipping stale cached audit snapshot due to milestone mismatch"
+            );
         }
     }
 

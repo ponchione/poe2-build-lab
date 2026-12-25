@@ -14,10 +14,11 @@ use poe2lab::buildspec::{
 use poe2lab::config::WorkspacePaths;
 use poe2lab::copilot::{
     DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogEntry, DeathLogOptions,
-    DeathLogReport, FloorRelevance, ItemEvalOptions, ItemEvalReport, ItemInputSource,
-    LootEvalVerdict, SlotResolutionKind, classify_item_eval_verdict, default_death_log_path,
-    evaluate_item_with_supervisor, flag_level_requirement, map_death_to_pass4_floors,
-    read_death_entries, read_item_from_file, record_death, record_death_with_supervisor,
+    DeathLogReport, DeathLogResources, FloorRelevance, ItemEvalOptions, ItemEvalReport,
+    ItemInputSource, LootEvalVerdict, SlotResolutionKind, classify_item_eval_verdict,
+    default_death_log_path, evaluate_item_with_supervisor, flag_level_requirement,
+    map_death_to_pass4_floors, read_death_entries, read_item_from_file, record_death,
+    record_death_with_resources,
 };
 use poe2lab::guardrails::{
     AilmentAnswerCheck, AuditOptions, AuditReport, MaxHitCheck, Pass4SurvivabilityReport,
@@ -864,7 +865,8 @@ fn death_log_appends_jsonl_with_live_pass4_and_audit_file() {
             no_eval: false,
         };
 
-        let rep1 = record_death_with_supervisor(&paths, Some(&mut sup), &opts1)
+        let resources = DeathLogResources::default();
+        let rep1 = record_death_with_resources(&paths, Some(&mut sup), &opts1, &resources, false)
             .expect("record live Pass 4 death");
 
         assert_eq!(rep1.entry.schema_version, DEATH_LOG_SCHEMA_VERSION);
@@ -1759,7 +1761,7 @@ fn death_log_recomputes_stale_active_to_relaxed_cache_and_rejects_milestone_mism
             .contains(&"BELOW_ELEM_MAX_HIT_FLOOR".to_string())
     );
 
-    let mismatch_rep = record_death_with_supervisor(
+    let mismatch_rep = record_death_with_resources(
         &tmp_paths,
         None,
         &DeathLogOptions {
@@ -1776,6 +1778,8 @@ fn death_log_recomputes_stale_active_to_relaxed_cache_and_rejects_milestone_mism
             log_file: None,
             no_eval: true,
         },
+        &DeathLogResources::default(),
+        false,
     )
     .expect("milestone mismatch fallback");
     assert_eq!(mismatch_rep.entry.milestone, "act6");

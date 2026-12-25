@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-const HUD_CSHARP: &str = r#"using System;
+pub(super) const HUD_CSHARP: &str = r#"using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -350,11 +350,6 @@ namespace Poe2Lab {
         }
     }
 }"#;
-
-/// Return the full embedded C# 5.0 source for the Win32 click-through WinForms HUD overlay.
-pub fn build_hud_overlay_csharp() -> String {
-    HUD_CSHARP.to_string()
-}
 
 /// Build the persistent PowerShell script that decompresses and compiles the embedded C# 5.0
 /// WinForms click-through overlay and PCM WAV audio player, staying well under Windows' command

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{GemSpec, SkillGroup};
+use crate::character::validate::non_empty_trimmed;
 use crate::db::IndexDb;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,13 +216,11 @@ pub(super) fn resolve_gem_cached(
     db: &IndexDb,
     cache: &mut HashMap<String, Option<DbGemRecord>>,
 ) -> Option<DbGemRecord> {
-    let key = if !gem.id.trim().is_empty() {
-        gem.id.trim().to_string()
-    } else if let Some(sid) = gem.skill_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        sid.trim().to_string()
-    } else {
-        gem.name_spec.clone().unwrap_or_default().trim().to_string()
-    };
+    let key = non_empty_trimmed(Some(&gem.id))
+        .or_else(|| non_empty_trimmed(gem.skill_id.as_deref()))
+        .or_else(|| non_empty_trimmed(gem.name_spec.as_deref()))
+        .unwrap_or_default()
+        .to_string();
     if let Some(hit) = cache.get(&key) {
         return hit.clone();
     }
@@ -266,11 +265,7 @@ pub(super) fn resolve_group_active_and_label(
                 .or_else(|| a.name_spec.clone())
         })
         .unwrap_or_else(|| format!("Group #{group_idx}"));
-    let label = grp
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let label = non_empty_trimmed(grp.label.as_deref())
         .map_or_else(|| active_name.clone(), ToOwned::to_owned);
     (active_name, label)
 }

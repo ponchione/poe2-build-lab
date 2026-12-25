@@ -5,6 +5,7 @@ use std::str::FromStr;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::character::character_dir;
 use crate::character::jsonl::{append_jsonl_record, read_jsonl_records};
 use crate::character::validate::non_empty_trimmed;
 use crate::config::{WorkspacePaths, utc_now_iso8601};
@@ -12,15 +13,12 @@ use crate::guardrails::{MaxHitCheck, Pass4SurvivabilityReport, ResistCheck, Surv
 use crate::pob::PobSupervisor;
 
 use super::death_eval::evaluate_live_pass4;
-pub use super::death_eval::{
-    DeathLogResources, PreparedDeathLog, prepare_death_log, prepare_death_log_with_resources,
-};
+pub use super::death_eval::{DeathLogResources, PreparedDeathLog, prepare_death_log};
 use super::death_summary::analyze_area_mods;
 pub use super::death_summary::{parse_area_mods, summarize_death_history_from_path};
 use super::death_update::next_death_entry_id;
 pub use super::death_update::{
-    attach_death_screenshot, record_auto_death_with_resources, record_death,
-    write_death_entries_atomic,
+    attach_death_screenshot, record_death, record_death_with_resources, write_death_entries_atomic,
 };
 use super::item_eval::baseline_source_label;
 use crate::guardrails::json_f64::opt_json_f64;
@@ -231,7 +229,7 @@ pub struct DeathLogReport {
     pub history: DeathHistorySummary,
 }
 
-/// Options for logging a death event via [`record_death`] or [`record_death_with_supervisor`].
+/// Options for logging a death event via [`record_death`] or [`record_death_with_resources`].
 #[derive(Debug, Clone)]
 pub struct DeathLogOptions {
     pub build_input: String,
@@ -253,19 +251,10 @@ pub struct DeathLogOptions {
 
 /// Returns the default death-log JSONL path for `slug`: `<workspace>/builds/<slug>/deaths.jsonl`.
 pub fn default_death_log_path(paths: &WorkspacePaths, slug: &str) -> Result<PathBuf> {
-    Ok(paths
-        .root
-        .join("builds")
-        .join(validate_slug(slug)?)
-        .join("deaths.jsonl"))
+    Ok(character_dir(paths, slug.trim())?.join("deaths.jsonl"))
 }
 
-/// Validate a build slug used as a directory component under `builds/`.
-pub fn validate_slug(slug: &str) -> Result<String> {
-    crate::character::validate_slug(slug.trim())
-}
-
-pub(crate) fn resolve_pass4(
+fn resolve_pass4(
     paths: &WorkspacePaths,
     sup: Option<&mut PobSupervisor>,
     prepared: &mut PreparedDeathLog,
@@ -291,18 +280,9 @@ pub(crate) fn resolve_pass4(
 }
 
 /// Complete a prepared death log by running live Pass 4 when needed, appending the JSONL record,
-/// and summarizing death history with minimal field projection.
+/// and summarizing death history with minimal field projection. `auto_logged` marks a death read
+/// from `Client.txt` instead of entered by the player.
 pub fn finish_death_log(
-    paths: &WorkspacePaths,
-    sup: Option<&mut PobSupervisor>,
-    opts: &DeathLogOptions,
-    prepared: PreparedDeathLog,
-    resources: &DeathLogResources<'_>,
-) -> Result<DeathLogReport> {
-    finish_death_log_inner(paths, sup, opts, prepared, resources, false)
-}
-
-pub(crate) fn finish_death_log_inner(
     paths: &WorkspacePaths,
     sup: Option<&mut PobSupervisor>,
     opts: &DeathLogOptions,
@@ -360,44 +340,9 @@ pub(crate) fn finish_death_log_inner(
     })
 }
 
-/// Record a death event using optional pre-loaded workspace resources.
-pub fn record_death_with_resources(
-    paths: &WorkspacePaths,
-    sup: Option<&mut PobSupervisor>,
-    opts: &DeathLogOptions,
-    resources: &DeathLogResources<'_>,
-) -> Result<DeathLogReport> {
-    let prepared = prepare_death_log_with_resources(paths, opts, resources)?;
-    finish_death_log(paths, sup, opts, prepared, resources)
-}
-
-/// Record a death event, cross-referencing cached audit Pass 4 data or an active [`PobSupervisor`],
-/// appending the JSONL record to `builds/<slug>/deaths.jsonl`, and returning the structured report.
-pub fn record_death_with_supervisor(
-    paths: &WorkspacePaths,
-    sup: Option<&mut PobSupervisor>,
-    opts: &DeathLogOptions,
-) -> Result<DeathLogReport> {
-    record_death_with_resources(paths, sup, opts, &DeathLogResources::default())
-}
-
 /// Read and parse every JSONL record from `log_path`.
 pub fn read_death_entries(log_path: &Path) -> Result<Vec<DeathLogEntry>> {
     read_jsonl_records(log_path, "death log")
-}
-
-/// Aggregate logged death entries into counts by damage type, hit/dot kind, and primary floor.
-pub fn summarize_death_history(entries: &[DeathLogEntry]) -> DeathHistorySummary {
-    let mut summary = DeathHistorySummary::default();
-    for e in entries {
-        let primary = e
-            .implicated_floors
-            .iter()
-            .filter(|f| f.relevance == FloorRelevance::Primary)
-            .map(|f| f.floor_key.clone());
-        summary.record(e.damage_type, e.kind, primary);
-    }
-    summary
 }
 
 /// Maps a death event (`damage_type`, `kind`, `area_mods`) against Pass 4 survivability floors
@@ -1066,6 +1011,7 @@ fn build_recommendation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::character::validate_slug;
     use crate::config::format_unix_secs_utc;
 
     #[test]

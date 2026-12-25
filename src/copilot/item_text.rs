@@ -7,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use crate::buildspec::BuildSpec;
 
 use super::clipboard::read_windows_clipboard_raw;
-use super::clipboard_filter::{extract_item_header_lines, starts_with_ascii_ci};
+use super::clipboard_filter::{
+    extract_item_header_lines, is_section_separator, strip_prefix_ascii_ci,
+};
 use super::item_eval::{ItemEvalReport, ItemInputSource};
 
 const LEVEL_REQUIREMENT_PREFIX: &str = "Requires Level";
@@ -68,21 +70,84 @@ pub(crate) fn extract_base_type(raw_text: &str) -> Option<String> {
     }
 }
 
+/// The non-empty lines of a copied block, trimmed, each with the number of `--------` separators
+/// above it.
+pub(super) fn section_lines(raw: &str) -> Vec<(usize, &str)> {
+    let mut section = 0usize;
+    let mut lines = Vec::new();
+    for line in raw
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw)
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        if is_section_separator(line) {
+            section += 1;
+        } else {
+            lines.push((section, line));
+        }
+    }
+    lines
+}
+
+/// The lines of a copied block above its first `--------` separator.
+#[derive(Default)]
+pub(super) struct BlockHeader {
+    pub item_class: String,
+    pub rarity: Option<String>,
+    pub names: Vec<String>,
+}
+
+impl BlockHeader {
+    pub(super) fn from_lines(lines: &[(usize, &str)]) -> Self {
+        let mut header = Self::default();
+        for &(_, line) in lines {
+            if let Some(class) = strip_prefix_ascii_ci(line, "item class:") {
+                header.item_class = class.to_ascii_lowercase();
+            } else if let Some(rarity) = strip_prefix_ascii_ci(line, "rarity:") {
+                if !rarity.is_empty() {
+                    header.rarity = Some(rarity.to_string());
+                }
+            } else {
+                header.names.push(line.to_string());
+            }
+        }
+        header
+    }
+
+    pub(super) fn first_name_or(self, fallback: &str) -> String {
+        self.names
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| fallback.to_string())
+    }
+}
+
+/// Splits a copied block at its first separator into the header and the numbered lines below it.
+pub(super) fn split_block(raw: &str) -> (BlockHeader, Vec<(usize, &str)>) {
+    let mut lines = section_lines(raw);
+    let body = lines.split_off(lines.partition_point(|&(section, _)| section == 0));
+    (BlockHeader::from_lines(&lines), body)
+}
+
 pub(super) fn extract_item_class_header(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
-    if !starts_with_ascii_ci(line, "item class:") {
-        return None;
-    }
-    let trimmed = line["item class:".len()..].trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    strip_prefix_ascii_ci(line, "item class:")
+        .filter(|class| !class.is_empty())
+        .map(str::to_string)
 }
 
 pub fn display_name_from_header(raw: &str) -> String {
-    let names = extract_item_header_lines(raw).1;
-    match names.len() {
-        0 => "Candidate Item".to_string(),
-        1 => names[0].clone(),
-        _ => format!("{}, {}", names[0], names[1]),
+    join_header_names(&extract_item_header_lines(raw).1, "Candidate Item")
+}
+
+/// An item's name line and base line joined for display, or `fallback` when it has neither.
+pub(super) fn join_header_names(names: &[String], fallback: &str) -> String {
+    match names {
+        [] => fallback.to_string(),
+        [only] => only.clone(),
+        [name, base, ..] => format!("{name}, {base}"),
     }
 }
 

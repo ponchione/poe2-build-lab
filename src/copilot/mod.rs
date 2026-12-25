@@ -49,15 +49,14 @@ pub use clipboard_filter::{
 };
 pub use clipboard_insight::{
     ClipboardInsight, ClipboardInsightPayload, InsightSeverity, PrecursorTabletReport,
-    build_gem_insight, build_socketable_insight, build_tablet_insight, build_uncut_gem_insight,
-    build_waystone_insight, parse_precursor_tablet,
+    build_clipboard_insight, parse_precursor_tablet,
 };
 pub use death_log::{
     DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogEntry, DeathLogOptions,
     DeathLogReport, DeathLogResources, FloorRelevance, ImplicatedFloor, attach_death_screenshot,
     default_death_log_path, finish_death_log, map_death_to_pass4_floors, parse_area_mods,
-    prepare_death_log_with_resources, read_death_entries, record_auto_death_with_resources,
-    record_death, record_death_with_supervisor, summarize_death_history,
+    prepare_death_log, read_death_entries, record_death, record_death_with_resources,
+    summarize_death_history_from_path,
 };
 pub use display_config::{
     Poe2DisplayConfigCheck, discover_poe2_display_config, discover_poe2_display_config_from_roots,

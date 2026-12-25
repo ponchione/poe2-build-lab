@@ -31,17 +31,6 @@ pub enum ClipboardFrame {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClipboardPollEvent {
-    Text {
-        source_app: Option<String>,
-        text: String,
-    },
-    IgnoredApp(String),
-    NoChange,
-    Warning(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanionClipboardConfig {
     pub interval_ms: u64,
     pub foreground_gate: bool,
@@ -90,7 +79,7 @@ impl ClipboardPoller {
         }
     }
 
-    pub fn next_event(&mut self) -> ClipboardPollEvent {
+    pub fn next_frame(&mut self) -> ClipboardFrame {
         if self.watcher.is_none() && self.use_persistent {
             match ClipboardWatcher::spawn(self.foreground_gate) {
                 Ok(w) => self.watcher = Some(w),
@@ -99,32 +88,22 @@ impl ClipboardPoller {
         }
 
         if let Some(active) = self.watcher.as_mut() {
-            match active.next_frame() {
-                Ok(ClipboardFrame::Text { source_app, text }) => {
-                    ClipboardPollEvent::Text { source_app, text }
-                }
-                Ok(ClipboardFrame::IgnoredApp(app)) => ClipboardPollEvent::IgnoredApp(app),
-                Ok(ClipboardFrame::Empty | ClipboardFrame::Unchanged) => {
-                    ClipboardPollEvent::NoChange
-                }
-                Ok(ClipboardFrame::Error(msg)) => ClipboardPollEvent::Warning(msg),
-                Err(err) => {
-                    self.watcher = None;
-                    ClipboardPollEvent::Warning(format!("{err:#}"))
-                }
-            }
+            active.next_frame().unwrap_or_else(|err| {
+                self.watcher = None;
+                ClipboardFrame::Error(format!("{err:#}"))
+            })
         } else if self.foreground_gate {
-            ClipboardPollEvent::Warning(
+            ClipboardFrame::Error(
                 "foreground-gated clipboard watcher is unavailable; refusing ungated clipboard read"
                     .to_string(),
             )
         } else {
             match read_windows_clipboard_raw() {
-                Ok(text) => ClipboardPollEvent::Text {
+                Ok(text) => ClipboardFrame::Text {
                     source_app: None,
                     text,
                 },
-                Err(err) => ClipboardPollEvent::Warning(format!("{err:#}")),
+                Err(err) => ClipboardFrame::Error(format!("{err:#}")),
             }
         }
     }
@@ -156,13 +135,13 @@ pub fn run_companion_clipboard_loop<F>(
         let active = poller.get_or_insert_with(|| {
             ClipboardPoller::with_foreground_gate(config.interval_ms, config.foreground_gate)
         });
-        let event = active.next_event();
+        let frame = active.next_frame();
         if stop.load(Ordering::Relaxed) {
             break;
         }
 
-        match event {
-            ClipboardPollEvent::Text { source_app, text } => {
+        match frame {
+            ClipboardFrame::Text { source_app, text } => {
                 let echo = last_seen
                     .as_ref()
                     .is_some_and(|(seen, at)| *seen == text && at.elapsed() < COPY_ECHO_WINDOW);
@@ -177,11 +156,11 @@ pub fn run_companion_clipboard_loop<F>(
                     last_seen = Some((text, Instant::now()));
                 }
             }
-            ClipboardPollEvent::IgnoredApp(app) => {
+            ClipboardFrame::IgnoredApp(app) => {
                 on_event(CompanionClipboardEvent::IgnoredApp(app));
             }
-            ClipboardPollEvent::NoChange => {}
-            ClipboardPollEvent::Warning(msg) => on_event(CompanionClipboardEvent::Warning(msg)),
+            ClipboardFrame::Empty | ClipboardFrame::Unchanged => {}
+            ClipboardFrame::Error(msg) => on_event(CompanionClipboardEvent::Warning(msg)),
         }
 
         if !stop.load(Ordering::Relaxed) {

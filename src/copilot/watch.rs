@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::character::jsonl::{append_jsonl_record, count_jsonl_records, read_jsonl_records};
 use crate::character::{
-    ResolvedSpecTarget, character_dir, load_character, resolve_live_spec_target, validate_slug,
+    ResolvedSpecTarget, character_dir, load_character, resolve_live_spec_target,
 };
 use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::pob::PobSupervisor;
 
-use super::clipboard::{ClipboardPollEvent, ClipboardPoller, read_windows_clipboard_raw};
+use super::clipboard::{ClipboardFrame, ClipboardPoller, read_windows_clipboard_raw};
 use super::clipboard_filter::{ClipboardPayload, classify_clipboard_payload};
 use super::item_text::extract_base_type;
 
@@ -83,8 +83,7 @@ pub struct WatchDirReport {
 
 /// Return `<workspace>/builds/<slug>/loot_evals.jsonl` after validating `slug`.
 pub fn default_loot_evals_path(paths: &WorkspacePaths, slug: &str) -> Result<PathBuf> {
-    let clean = validate_slug(slug)?;
-    Ok(character_dir(paths, &clean)?.join("loot_evals.jsonl"))
+    Ok(character_dir(paths, slug)?.join("loot_evals.jsonl"))
 }
 
 /// Append a [`LootEvalRecord`] to `builds/<slug>/loot_evals.jsonl` and return the path.
@@ -127,8 +126,6 @@ pub fn build_loot_eval_record(
         .or_else(|| extract_base_type(&raw_text))
         .unwrap_or_else(|| report.item_name.clone());
 
-    let baseline_source = report.baseline_source.clone();
-    let baseline_level = report.baseline_level;
     LootEvalRecord {
         id,
         timestamp,
@@ -136,8 +133,8 @@ pub fn build_loot_eval_record(
         base_type,
         slot: report.resolved_slot.clone(),
         verdict,
-        baseline_source,
-        baseline_level,
+        baseline_source: report.baseline_source.clone(),
+        baseline_level: report.baseline_level,
         dps_delta_pct: headline.dps,
         phys_max_hit_delta_pct: headline.phys_max_hit,
         ehp_delta_pct: headline.ehp,
@@ -148,20 +145,71 @@ pub fn build_loot_eval_record(
     }
 }
 
-fn resolve_watch_target(
-    paths: &WorkspacePaths,
-    opts: &WatchOptions,
-) -> Result<(ResolvedSpecTarget, String, PathBuf)> {
-    let target = resolve_live_spec_target(paths, None, opts.char_slug.as_deref())?;
-    let slug = target
-        .slug
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("watch requires a character workspace"))?;
-    let log_path = match &opts.log_file {
-        Some(p) => p.clone(),
-        None => default_loot_evals_path(paths, &slug)?,
-    };
-    Ok((target, slug, log_path))
+/// The character being watched and the log its evaluated items are appended to.
+struct WatchLog<'a> {
+    paths: &'a WorkspacePaths,
+    opts: &'a WatchOptions,
+    target: ResolvedSpecTarget,
+    slug: String,
+    path: PathBuf,
+    eval_count: usize,
+    session: ItemEvalSession,
+}
+
+impl<'a> WatchLog<'a> {
+    fn open(paths: &'a WorkspacePaths, opts: &'a WatchOptions) -> Result<Self> {
+        let target = resolve_live_spec_target(paths, None, opts.char_slug.as_deref())?;
+        let slug = target
+            .slug
+            .clone()
+            .context("watch requires a character workspace")?;
+        let path = match &opts.log_file {
+            Some(p) => p.clone(),
+            None => default_loot_evals_path(paths, &slug)?,
+        };
+        Ok(Self {
+            paths,
+            opts,
+            target,
+            slug,
+            eval_count: count_jsonl_records(&path),
+            path,
+            session: ItemEvalSession::new(),
+        })
+    }
+
+    fn evaluate(
+        &mut self,
+        sup: &mut PobSupervisor,
+        raw_item: &str,
+        item_source: ItemInputSource,
+    ) -> Result<LootEvalRecord> {
+        let eval_opts = ItemEvalOptions {
+            slot: self.opts.slot.clone(),
+            milestone: self
+                .opts
+                .milestone
+                .clone()
+                .or_else(|| self.target.default_milestone.clone()),
+        };
+        let mut report = evaluate_item_with_session(
+            self.paths,
+            sup,
+            &mut self.session,
+            &self.target.input,
+            raw_item,
+            item_source,
+            &eval_opts,
+        )?;
+        let wearer_level = load_character(self.paths, &self.slug)?.current_level;
+        flag_level_requirement(&mut report, wearer_level);
+
+        let id = format!("loot-{:04}", self.eval_count + 1);
+        let record = build_loot_eval_record(id, raw_item.to_string(), report);
+        append_jsonl_record(&self.path, &record, "LootEvalRecord")?;
+        self.eval_count += 1;
+        Ok(record)
+    }
 }
 
 /// Evaluate a single clipboard snapshot (or explicit `raw_override` for offline tests) against
@@ -173,7 +221,7 @@ pub fn run_watch_once(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<Option<LootEvalRecord>> {
-    let (target, _slug, log_path) = resolve_watch_target(paths, opts)?;
+    let mut log = WatchLog::open(paths, opts)?;
 
     let (raw_text, item_source) = match raw_override {
         Some(txt) => (txt.to_string(), ItemInputSource::Inline),
@@ -186,22 +234,7 @@ pub fn run_watch_once(
 
     let normalized = normalize_raw_item_text(&item_text)?;
     let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
-    let mut session = ItemEvalSession::new();
-    let mut eval_count = count_jsonl_records(&log_path);
-    let ctx = EvalLogCtx {
-        paths,
-        target: &target,
-        log_path: &log_path,
-        opts,
-    };
-    let res = evaluate_and_log_item(
-        &ctx,
-        &mut sup,
-        &mut session,
-        &mut eval_count,
-        &normalized,
-        item_source,
-    );
+    let res = log.evaluate(&mut sup, &normalized, item_source);
     let _ = sup.shutdown();
     res.map(Some)
 }
@@ -219,7 +252,7 @@ pub fn run_watch_dir(
     if !dir.is_dir() {
         bail!("watch --from-dir {} is not a directory", dir.display());
     }
-    let (target, slug, log_path) = resolve_watch_target(paths, opts)?;
+    let mut log = WatchLog::open(paths, opts)?;
 
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .with_context(|| format!("failed to read {}", dir.display()))?
@@ -234,14 +267,6 @@ pub fn run_watch_dir(
     files.sort();
 
     let mut sup: Option<PobSupervisor> = None;
-    let mut session = ItemEvalSession::new();
-    let mut eval_count = count_jsonl_records(&log_path);
-    let ctx = EvalLogCtx {
-        paths,
-        target: &target,
-        log_path: &log_path,
-        opts,
-    };
     let mut last_seen: Option<String> = None;
     let mut records = Vec::new();
     let mut errors = Vec::new();
@@ -284,14 +309,7 @@ pub fn run_watch_dir(
         let source = ItemInputSource::File {
             path: path.display().to_string(),
         };
-        match evaluate_and_log_item(
-            &ctx,
-            active_sup,
-            &mut session,
-            &mut eval_count,
-            &normalized,
-            source,
-        ) {
+        match log.evaluate(active_sup, &normalized, source) {
             Ok(rec) => records.push(rec),
             Err(err) => errors.push(format!("{}: {err:#}", path.display())),
         }
@@ -302,8 +320,8 @@ pub fn run_watch_dir(
     }
 
     Ok(WatchDirReport {
-        slug,
-        log_path: log_path.display().to_string(),
+        slug: log.slug,
+        log_path: log.path.display().to_string(),
         files_scanned: files.len(),
         items_evaluated: records.len(),
         skipped_non_items,
@@ -327,17 +345,9 @@ pub fn run_watch_loop<F>(
 where
     F: FnMut(&LootEvalRecord),
 {
-    let (target, _slug, log_path) = resolve_watch_target(paths, opts)?;
+    let mut log = WatchLog::open(paths, opts)?;
 
     let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
-    let mut session = ItemEvalSession::new();
-    let mut eval_count = count_jsonl_records(&log_path);
-    let ctx = EvalLogCtx {
-        paths,
-        target: &target,
-        log_path: &log_path,
-        opts,
-    };
     let mut poller = ClipboardPoller::new(opts.interval_ms);
     let mut last_seen: Option<String> = None;
     let mut records = Vec::new();
@@ -351,23 +361,15 @@ where
         }
         iteration += 1;
 
-        let event = poller.next_event();
-        match event {
-            ClipboardPollEvent::Text { source_app, text } => {
+        match poller.next_frame() {
+            ClipboardFrame::Text { source_app, text } => {
                 match classify_clipboard_payload(source_app.as_deref(), &text) {
                     ClipboardPayload::Poe2Item(item_text) => {
                         if let Ok(normalized) = normalize_raw_item_text(&item_text)
                             && last_seen.as_deref() != Some(normalized.as_str())
                         {
                             last_seen = Some(normalized.clone());
-                            match evaluate_and_log_item(
-                                &ctx,
-                                &mut sup,
-                                &mut session,
-                                &mut eval_count,
-                                &normalized,
-                                ItemInputSource::Clipboard,
-                            ) {
+                            match log.evaluate(&mut sup, &normalized, ItemInputSource::Clipboard) {
                                 Ok(rec) => {
                                     on_record(&rec);
                                     records.push(rec);
@@ -384,8 +386,8 @@ where
                     }
                 }
             }
-            ClipboardPollEvent::IgnoredApp(_) | ClipboardPollEvent::NoChange => {}
-            ClipboardPollEvent::Warning(msg) => eprintln!("watch clipboard read warning: {msg}"),
+            ClipboardFrame::IgnoredApp(_) | ClipboardFrame::Empty | ClipboardFrame::Unchanged => {}
+            ClipboardFrame::Error(msg) => eprintln!("watch clipboard read warning: {msg}"),
         }
 
         if max_iterations.is_some_and(|max| iteration >= max)
@@ -399,48 +401,4 @@ where
     drop(poller);
     let _ = sup.shutdown();
     Ok(records)
-}
-
-struct EvalLogCtx<'a> {
-    paths: &'a WorkspacePaths,
-    target: &'a ResolvedSpecTarget,
-    log_path: &'a Path,
-    opts: &'a WatchOptions,
-}
-
-fn evaluate_and_log_item(
-    ctx: &EvalLogCtx<'_>,
-    sup: &mut PobSupervisor,
-    session: &mut ItemEvalSession,
-    eval_count: &mut usize,
-    normalized_raw_item: &str,
-    item_source: ItemInputSource,
-) -> Result<LootEvalRecord> {
-    let eval_opts = ItemEvalOptions {
-        slot: ctx.opts.slot.clone(),
-        milestone: ctx
-            .opts
-            .milestone
-            .clone()
-            .or_else(|| ctx.target.default_milestone.clone()),
-    };
-
-    let mut report = evaluate_item_with_session(
-        ctx.paths,
-        sup,
-        session,
-        &ctx.target.input,
-        normalized_raw_item,
-        item_source,
-        &eval_opts,
-    )?;
-    if let Some(slug) = ctx.target.slug.as_deref() {
-        flag_level_requirement(&mut report, load_character(ctx.paths, slug)?.current_level);
-    }
-
-    let record_id = format!("loot-{:04}", *eval_count + 1);
-    let record = build_loot_eval_record(record_id, normalized_raw_item.to_string(), report);
-    append_jsonl_record(ctx.log_path, &record, "LootEvalRecord")?;
-    *eval_count += 1;
-    Ok(record)
 }

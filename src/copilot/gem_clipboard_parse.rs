@@ -5,15 +5,14 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::BuildSpec;
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, matches_support_type_rules};
-use crate::guardrails::{active_weapon_sets_for_spec, primary_skill_group_for_ws};
 use crate::pob::{
     DeltaOverride, DeltaRequestOptions, DeltaSwapGem, EvalRequestOptions, PobSupervisor,
 };
 
-use super::clipboard_filter::{
-    is_section_separator, parse_first_u32, starts_with_ascii_ci, strip_prefix_ascii_ci,
-};
+use super::clipboard_filter::{parse_first_u32, starts_with_ascii_ci};
 use super::gem_db::{DbGemRecord, primary_active_in_group, resolve_gem_cached};
+use super::item_session::primary_weapon_set_and_group;
+use super::item_text::split_block;
 
 const SUPPORT_PROBE_KEYS: &[&str] = &["CombinedDPS", "FullDPS", "TotalDPS", "TotalDotDPS"];
 
@@ -76,9 +75,7 @@ pub struct ParsedUncutGem {
 /// Parse a cut PoE 2 Skill, Support, or Spirit Gem clipboard block (including `G`-panel copies
 /// where `Item Class:` is omitted).
 pub fn parse_cut_gem_text(raw: &str) -> ParsedCutGem {
-    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut item_class = String::new();
-    let mut name = String::new();
+    let (header, body) = split_block(raw);
     let mut level: Option<u32> = None;
     let mut quality: u32 = 0;
     let mut sockets: Option<u8> = None;
@@ -86,32 +83,14 @@ pub fn parse_cut_gem_text(raw: &str) -> ParsedCutGem {
     let mut spirit_reservation: Option<u32> = None;
     let mut corrupted = false;
     let mut tags: Vec<String> = Vec::new();
-    let mut section_idx = 0usize;
-    let mut in_requirements = false;
+    let mut requirements_section: Option<usize> = None;
 
-    for raw_line in cleaned.split(['\n', '\r']) {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if is_section_separator(line) {
-            section_idx += 1;
-            in_requirements = false;
-            continue;
-        }
-        if section_idx == 0 {
-            if let Some(cls) = strip_prefix_ascii_ci(line, "item class:") {
-                item_class = cls.to_ascii_lowercase();
-            } else if !starts_with_ascii_ci(line, "rarity:") && name.is_empty() {
-                name = line.to_string();
-            }
-            continue;
-        }
+    for (section, line) in body {
         if line.eq_ignore_ascii_case("corrupted") {
             corrupted = true;
         } else if starts_with_ascii_ci(line, "requirements:") {
-            in_requirements = true;
-        } else if !in_requirements
+            requirements_section = Some(section);
+        } else if requirements_section != Some(section)
             && (starts_with_ascii_ci(line, "level:") || starts_with_ascii_ci(line, "gem level:"))
         {
             level = parse_first_u32(line).or(level);
@@ -131,7 +110,7 @@ pub fn parse_cut_gem_text(raw: &str) -> ParsedCutGem {
             && line.to_ascii_lowercase().contains("spirit")
         {
             spirit_reservation = parse_first_u32(line).or(spirit_reservation);
-        } else if section_idx == 1 && tags.is_empty() && !line.contains(':') {
+        } else if section == 1 && tags.is_empty() && !line.contains(':') {
             tags = line
                 .split(',')
                 .map(|t| t.trim().to_string())
@@ -140,11 +119,11 @@ pub fn parse_cut_gem_text(raw: &str) -> ParsedCutGem {
         }
     }
 
-    let gem_kind = if item_class.contains("support")
+    let gem_kind = if header.item_class.contains("support")
         || tags.iter().any(|t| t.eq_ignore_ascii_case("support"))
     {
         GemKind::Support
-    } else if item_class.contains("spirit")
+    } else if header.item_class.contains("spirit")
         || spirit_reservation.is_some_and(|v| v > 0)
         || tags
             .iter()
@@ -156,11 +135,7 @@ pub fn parse_cut_gem_text(raw: &str) -> ParsedCutGem {
     };
 
     ParsedCutGem {
-        name: if name.is_empty() {
-            "Unknown Gem".to_string()
-        } else {
-            name
-        },
+        name: header.first_name_or("Unknown Gem"),
         gem_kind,
         level: level.unwrap_or(1),
         quality,
@@ -174,29 +149,9 @@ pub fn parse_cut_gem_text(raw: &str) -> ParsedCutGem {
 
 /// Parse an Uncut Skill, Support, or Spirit Gem clipboard block into kind and level/tier.
 pub fn parse_uncut_gem_text(raw: &str) -> ParsedUncutGem {
-    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut item_class = String::new();
-    let mut name = String::new();
+    let (header, body) = split_block(raw);
     let mut level_or_tier: Option<u32> = None;
-    let mut section_idx = 0usize;
-
-    for raw_line in cleaned.split(['\n', '\r']) {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if is_section_separator(line) {
-            section_idx += 1;
-            continue;
-        }
-        if section_idx == 0 {
-            if let Some(cls) = strip_prefix_ascii_ci(line, "item class:") {
-                item_class = cls.to_ascii_lowercase();
-            } else if !starts_with_ascii_ci(line, "rarity:") && name.is_empty() {
-                name = line.to_string();
-            }
-            continue;
-        }
+    for (_, line) in body {
         if starts_with_ascii_ci(line, "level:")
             || starts_with_ascii_ci(line, "gem level:")
             || starts_with_ascii_ci(line, "tier:")
@@ -205,6 +160,8 @@ pub fn parse_uncut_gem_text(raw: &str) -> ParsedUncutGem {
         }
     }
 
+    let item_class = header.item_class.clone();
+    let name = header.first_name_or("");
     let name_lower = name.to_ascii_lowercase();
     let gem_kind = if item_class.contains("support") || name_lower.contains("support") {
         GemKind::Support
@@ -237,11 +194,7 @@ pub(super) fn probe_alternative_support(
     sup_probe: Option<(&mut PobSupervisor, &str, Option<&str>)>,
     cache: &mut HashMap<String, Option<DbGemRecord>>,
 ) -> Option<SupportProbeResult> {
-    let ws = active_weapon_sets_for_spec(spec)
-        .into_iter()
-        .next()
-        .unwrap_or(1);
-    let group_idx = primary_skill_group_for_ws(spec, ws);
+    let (ws, group_idx) = primary_weapon_set_and_group(spec);
     let group = spec.skills.get(group_idx.saturating_sub(1))?;
     let active = primary_active_in_group(group, db, cache)?;
     let active_db = resolve_gem_cached(active, db, cache)?;
@@ -312,13 +265,7 @@ pub(super) fn probe_alternative_support(
         .eval_with_options(
             Some(ws),
             Some(group_idx),
-            &EvalRequestOptions {
-                include_coverage: Some(false),
-                include_warnings: Some(false),
-                output_keys: Some(SUPPORT_PROBE_KEYS),
-                include_skill_dps: Some(false),
-                include_minion_outputs: Some(false),
-            },
+            &EvalRequestOptions::outputs_only(SUPPORT_PROBE_KEYS),
         )
         .ok()?;
     let base_dps = base.get_f64("CombinedDPS").unwrap_or(0.0);
@@ -362,13 +309,5 @@ pub(super) fn probe_alternative_support(
             active_db.name, group_idx
         ),
     };
-    Some(SupportProbeResult {
-        group_index: group_idx,
-        active_name: active_db.name,
-        compatible: true,
-        coverage_verified: true,
-        dps_delta_pct: pct,
-        combined_dps_delta: Some(diff),
-        note,
-    })
+    make_res(true, true, pct, Some(diff), note)
 }

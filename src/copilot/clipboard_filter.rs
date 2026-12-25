@@ -20,6 +20,25 @@ pub const ALLOWED_CLIPBOARD_PROCESSES: &[&str] = &[
 
 pub const VALID_POE2_RARITIES: &[&str] = &["normal", "magic", "rare", "unique", "relic"];
 
+/// Lines that end the name lines at the top of an item, in game text and in PoB2 text.
+const HEADER_END_PREFIXES: &[&str] = &[
+    "--------",
+    "implicits:",
+    "quality:",
+    "levelreq:",
+    "requires:",
+    "requirements:",
+    "item level:",
+    "unique id:",
+    "base type id:",
+    "variant:",
+    "selected variant:",
+    "sockets:",
+    "radius:",
+    "limited to:",
+    "crafted:",
+];
+
 /// Classified clipboard content emitted by the companion clipboard watcher and unified inspector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,22 +74,7 @@ pub(crate) fn extract_item_header_lines(raw: &str) -> (Option<String>, Vec<Strin
             }
             continue;
         }
-        if line.starts_with("--------")
-            || starts_with_ascii_ci(line, "implicits:")
-            || starts_with_ascii_ci(line, "quality:")
-            || starts_with_ascii_ci(line, "levelreq:")
-            || starts_with_ascii_ci(line, "requires:")
-            || starts_with_ascii_ci(line, "requirements:")
-            || starts_with_ascii_ci(line, "item level:")
-            || starts_with_ascii_ci(line, "unique id:")
-            || starts_with_ascii_ci(line, "base type id:")
-            || starts_with_ascii_ci(line, "variant:")
-            || starts_with_ascii_ci(line, "selected variant:")
-            || starts_with_ascii_ci(line, "sockets:")
-            || starts_with_ascii_ci(line, "radius:")
-            || starts_with_ascii_ci(line, "limited to:")
-            || starts_with_ascii_ci(line, "crafted:")
-        {
+        if starts_with_any(line, HEADER_END_PREFIXES) {
             break;
         }
         names.push(line.to_string());
@@ -112,10 +116,7 @@ pub(crate) fn parse_first_u32(s: &str) -> Option<u32> {
 /// Check whether `proc_name` matches a known PoE 2 game client or Path of Building process.
 pub fn is_allowed_clipboard_process(proc_name: &str) -> bool {
     let trimmed = proc_name.trim();
-    !trimmed.is_empty()
-        && ALLOWED_CLIPBOARD_PROCESSES
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+    !trimmed.is_empty() && is_any_of(trimmed, ALLOWED_CLIPBOARD_PROCESSES)
 }
 
 /// Check whether `proc_name` identifies a Path of Building desktop process.
@@ -156,13 +157,15 @@ fn extract_rarity_value(line: &str) -> Option<&str> {
     strip_prefix_ascii_ci(line, "rarity:").filter(|v| !v.is_empty())
 }
 
-fn is_valid_item_rarity(val: &str) -> bool {
-    VALID_POE2_RARITIES
-        .iter()
-        .any(|valid| valid.eq_ignore_ascii_case(val))
+fn is_any_of(val: &str, allowed: &[&str]) -> bool {
+    allowed.iter().any(|a| a.eq_ignore_ascii_case(val))
 }
 
-pub(crate) fn is_section_separator(line: &str) -> bool {
+fn starts_with_any(line: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| starts_with_ascii_ci(line, p))
+}
+
+pub(super) fn is_section_separator(line: &str) -> bool {
     line.len() >= 8 && line.bytes().all(|b| b == b'-')
 }
 
@@ -227,38 +230,6 @@ pub(crate) fn is_equippable_item_class(class_val: &str) -> bool {
     )
 }
 
-fn is_uncut_gem_class(lower: &str) -> bool {
-    matches!(
-        lower,
-        "uncut skill gem"
-            | "uncut skill gems"
-            | "uncut support gem"
-            | "uncut support gems"
-            | "uncut spirit gem"
-            | "uncut spirit gems"
-    )
-}
-
-fn is_cut_gem_class(lower: &str) -> bool {
-    matches!(
-        lower,
-        "skill gem"
-            | "skill gems"
-            | "active skill gem"
-            | "active skill gems"
-            | "support gem"
-            | "support gems"
-            | "spirit gem"
-            | "spirit gems"
-            | "meta gem"
-            | "meta gems"
-    )
-}
-
-fn is_socketable_class(lower: &str) -> bool {
-    matches!(lower, "socketable" | "socketables" | "augment" | "augments")
-}
-
 fn is_uncut_gem_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.starts_with("uncut skill gem")
@@ -291,79 +262,57 @@ fn classify_structured_poe2_payload(
 
     let has_separator = lines.iter().copied().any(is_section_separator);
 
-    if starts_with_ascii_ci(first, "item class:") {
-        let class_val = first["item class:".len()..].trim();
+    if let Some(class_val) = strip_prefix_ascii_ci(first, "item class:") {
         if class_val.is_empty() {
             return None;
         }
-        let class_lower = class_val.to_ascii_lowercase();
         let (rarity_idx, rarity_val) =
-            extract_rarity_value(second)
-                .map(|r| (1usize, r))
-                .or_else(|| {
-                    lines
-                        .get(2)
-                        .and_then(|l| extract_rarity_value(l))
-                        .map(|r| (2usize, r))
-                })?;
+            (1..=2).find_map(|i| Some((i, extract_rarity_value(lines.get(i)?)?)))?;
         let name_line = lines.get(rarity_idx + 1).copied().unwrap_or("");
+        let has_rarity = |allowed: &[&str]| is_any_of(rarity_val, allowed);
+        let class = class_val.to_ascii_lowercase();
+        let singular = class.strip_suffix('s').unwrap_or(&class);
 
-        if matches!(class_lower.as_str(), "waystone" | "waystones") {
-            return (is_valid_item_rarity(rarity_val) && has_separator)
-                .then(|| ClipboardPayload::Waystone(stripped.to_string()));
-        }
-
-        if matches!(
-            class_lower.as_str(),
-            "tablet" | "tablets" | "precursor tablet" | "precursor tablets"
-        ) {
-            return (is_valid_item_rarity(rarity_val) && has_separator)
-                .then(|| ClipboardPayload::PrecursorTablet(stripped.to_string()));
-        }
-
-        if is_uncut_gem_class(&class_lower) {
-            let valid_rarity = rarity_val.eq_ignore_ascii_case("currency")
-                || rarity_val.eq_ignore_ascii_case("normal")
-                || rarity_val.eq_ignore_ascii_case("gem");
-            let has_level_or_sep = has_separator
-                || lines.iter().any(|l| {
-                    starts_with_ascii_ci(l, "level:")
-                        || starts_with_ascii_ci(l, "tier:")
-                        || starts_with_ascii_ci(l, "gem level:")
-                });
-            return (valid_rarity && has_level_or_sep)
-                .then(|| ClipboardPayload::UncutGem(stripped.to_string()));
-        }
-
-        if matches!(class_lower.as_str(), "currency" | "stackable currency")
-            && (rarity_val.eq_ignore_ascii_case("currency")
-                || rarity_val.eq_ignore_ascii_case("normal"))
-            && is_uncut_gem_name(name_line)
-        {
-            return has_separator.then(|| ClipboardPayload::UncutGem(stripped.to_string()));
-        }
-
-        if is_cut_gem_class(&class_lower) || rarity_val.eq_ignore_ascii_case("gem") {
-            let valid_rarity = rarity_val.eq_ignore_ascii_case("gem")
-                || rarity_val.eq_ignore_ascii_case("normal")
-                || rarity_val.eq_ignore_ascii_case("unique");
-            return (valid_rarity && has_separator)
-                .then(|| ClipboardPayload::Gem(stripped.to_string()));
-        }
-
-        if is_socketable_class(&class_lower) {
-            let valid_rarity = rarity_val.eq_ignore_ascii_case("currency")
-                || rarity_val.eq_ignore_ascii_case("normal");
-            return (valid_rarity && has_separator)
-                .then(|| ClipboardPayload::Socketable(stripped.to_string()));
-        }
-
-        if is_equippable_item_class(class_val) && is_valid_item_rarity(rarity_val) && has_separator
-        {
-            return Some(ClipboardPayload::Poe2Item(stripped.to_string()));
-        }
-
-        return None;
+        let (payload, valid): (fn(String) -> ClipboardPayload, bool) = match singular {
+            "waystone" => (
+                ClipboardPayload::Waystone,
+                has_separator && has_rarity(VALID_POE2_RARITIES),
+            ),
+            "tablet" | "precursor tablet" => (
+                ClipboardPayload::PrecursorTablet,
+                has_separator && has_rarity(VALID_POE2_RARITIES),
+            ),
+            "uncut skill gem" | "uncut support gem" | "uncut spirit gem" => (
+                ClipboardPayload::UncutGem,
+                has_rarity(&["currency", "normal", "gem"])
+                    && (has_separator
+                        || lines
+                            .iter()
+                            .any(|l| starts_with_any(l, &["level:", "tier:", "gem level:"]))),
+            ),
+            _ if matches!(class.as_str(), "currency" | "stackable currency")
+                && has_rarity(&["currency", "normal"])
+                && is_uncut_gem_name(name_line) =>
+            {
+                (ClipboardPayload::UncutGem, has_separator)
+            }
+            "skill gem" | "active skill gem" | "support gem" | "spirit gem" | "meta gem" => (
+                ClipboardPayload::Gem,
+                has_separator && has_rarity(&["gem", "normal", "unique"]),
+            ),
+            _ if has_rarity(&["gem"]) => (ClipboardPayload::Gem, has_separator),
+            "socketable" | "augment" => (
+                ClipboardPayload::Socketable,
+                has_separator && has_rarity(&["currency", "normal"]),
+            ),
+            _ => (
+                ClipboardPayload::Poe2Item,
+                has_separator
+                    && is_equippable_item_class(class_val)
+                    && has_rarity(VALID_POE2_RARITIES),
+            ),
+        };
+        return valid.then(|| payload(stripped.to_string()));
     }
 
     if let Some(rarity_val) = extract_rarity_value(first) {
@@ -376,20 +325,23 @@ fn classify_structured_poe2_payload(
         }
         if rarity_val.eq_ignore_ascii_case("gem") {
             let has_gem_marker = lines.iter().skip(2).any(|l| {
-                starts_with_ascii_ci(l, "level:")
-                    || starts_with_ascii_ci(l, "gem level:")
-                    || starts_with_ascii_ci(l, "tier:")
-                    || starts_with_ascii_ci(l, "requirements:")
-                    || starts_with_ascii_ci(l, "requires:")
-                    || starts_with_ascii_ci(l, "cost multiplier:")
-                    || starts_with_ascii_ci(l, "reservation:")
+                starts_with_any(
+                    l,
+                    &[
+                        "level:",
+                        "gem level:",
+                        "tier:",
+                        "requirements:",
+                        "requires:",
+                        "cost multiplier:",
+                        "reservation:",
+                    ],
+                )
             });
-            if has_separator && has_gem_marker {
-                return Some(ClipboardPayload::Gem(stripped.to_string()));
-            }
-            return None;
+            return (has_separator && has_gem_marker)
+                .then(|| ClipboardPayload::Gem(stripped.to_string()));
         }
-        if allow_pob2_block && is_valid_item_rarity(rarity_val) {
+        if allow_pob2_block && is_any_of(rarity_val, VALID_POE2_RARITIES) {
             return Some(ClipboardPayload::Poe2Item(stripped.to_string()));
         }
     }
