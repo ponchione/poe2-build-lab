@@ -255,25 +255,3 @@ impl AscendancyTreeInfo {
         ascendancy_id == self.id || ascendancy_id == self.base_ascendancy_id
     }
 }
-
-/// Summary statistics for a loaded [`super::PassiveGraph`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GraphStats {
-    pub total_nodes: usize,
-    pub total_edges: usize,
-    pub playable_classes: usize,
-    pub named_ascendancies: usize,
-    pub notables: usize,
-    pub keystones: usize,
-    pub jewel_sockets: usize,
-    pub masteries: usize,
-    pub generic_attributes: usize,
-    pub blighted: usize,
-    pub free_nodes: usize,
-    pub multiple_choice_parents: usize,
-    pub multiple_choice_options: usize,
-    pub variant_nodes: usize,
-    pub unlock_constraint_nodes: usize,
-    pub variant_requirement_nodes: usize,
-    pub blank_placeholders: usize,
-}

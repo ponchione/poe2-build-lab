@@ -184,7 +184,7 @@ end
 local function skill_group_sets_match(req_group, sg)
 	for ws = 1, 3 do
 		local k = "set" .. ws
-		if req_group[k] ~= nil and (sg[k] ~= false) ~= req_group[k] then return false end
+		if req_group[k] and sg[k] == false then return false end
 	end
 	return true
 end

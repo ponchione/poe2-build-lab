@@ -175,14 +175,10 @@ impl IndexDb {
     }
 
     /// Indexes and optimizes a freshly built database before closing and renaming it into place.
-    /// `run_backfill` fills materialized columns that the inserts left at their defaults.
-    pub fn finalize_for_rename(self, run_backfill: bool) -> Result<()> {
+    pub fn finalize_for_rename(self) -> Result<()> {
         self.conn
             .execute_batch(&format!("BEGIN;\n{SCHEMA_INDEXES_SQL}\nCOMMIT;"))
             .context("failed to create poe2.db secondary indexes")?;
-        if run_backfill {
-            backfill_materialized_columns(&self.conn)?;
-        }
         self.conn
             .execute_batch(
                 "INSERT INTO search_fts(search_fts) VALUES('optimize');\n\
@@ -305,7 +301,7 @@ mod tests {
             "INSERT INTO passive_edges (from_id, to_id) VALUES (100, 200), (50, 100);",
         )
         .expect("edges");
-        db.finalize_for_rename(true).expect("finalize");
+        db.finalize_for_rename().expect("finalize");
 
         let ro = IndexDb::open_readonly(&db_path).expect("open readonly");
         assert_eq!(ro.passive_neighbors(100).expect("neighbors"), vec![50, 200]);
@@ -328,7 +324,7 @@ mod tests {
         let missing_path = dir.path().join("missing_version.db");
         IndexDb::create_fresh_for_ingest(&missing_path)
             .expect("create db")
-            .finalize_for_rename(true)
+            .finalize_for_rename()
             .expect("finalize");
         let err = open_err(&missing_path);
         assert!(err.contains("schema_version"), "{err}");
@@ -338,7 +334,7 @@ mod tests {
             let db_wrong = IndexDb::create_fresh_for_ingest(&wrong_path).expect("create db");
             let sql = format!("INSERT INTO meta (key, value) VALUES ('schema_version', '{bad}')");
             db_wrong.connection().execute(&sql, []).expect("wrong");
-            db_wrong.finalize_for_rename(true).expect("finalize");
+            db_wrong.finalize_for_rename().expect("finalize");
             let err = open_err(&wrong_path);
             assert!(err.contains(bad) && err.contains(SCHEMA_VERSION), "{err}");
         }
@@ -354,32 +350,5 @@ mod tests {
             .expect("seed legacy v1 schema");
         let err = open_err(&legacy_path);
         assert!(err.contains("'1'") && err.contains(SCHEMA_VERSION), "{err}");
-    }
-
-    #[test]
-    fn finalize_backfills_cov_and_flags_together() {
-        let dir = tempdir().expect("tempdir");
-        let p = dir.path().join("backfill.db");
-        let db = IndexDb::create_fresh_for_ingest(&p).expect("create");
-        db.connection()
-            .execute_batch(&format!(
-                "INSERT INTO meta (key, value) VALUES ('schema_version', '{SCHEMA_VERSION}');\
-             INSERT INTO entities (kind, id, name, scope, json) VALUES ('passive', '10', 'N', '', '{{\"id\":\"PassiveN\",\"isNotable\":true}}'), ('gem', 'g1', 'G', '', '{{\"gem_type\":\"Meta\"}}');\
-             INSERT INTO coverage (kind, id, scope, line, status) VALUES ('passive', '10', '', 'x', 'full');",
-            ))
-            .expect("seed");
-        db.finalize_for_rename(true).expect("finalize");
-        let ro = IndexDb::open_readonly(&p).expect("open");
-        let q = |id: &str| -> (i64, i64, i64, String) {
-            ro.connection()
-                .query_row(
-                    "SELECT rank_tier, flags, cov_full, pob_id FROM entities WHERE id = ?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .expect("row")
-        };
-        assert_eq!(q("10"), (0, ENTITY_FLAG_NOTABLE, 1, "PassiveN".into()));
-        assert_eq!(q("g1"), (0, ENTITY_FLAG_META_GEM, 0, String::new()));
     }
 }

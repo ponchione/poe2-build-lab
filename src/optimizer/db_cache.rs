@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
 use crate::db::{
-    CoverageLine, CoverageOverallStatus, ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_LINEAGE,
-    ENTITY_FLAG_NOTABLE, IndexDb, ReadonlyDbCache, summarize_coverage,
+    CoverageLine, CoverageOverallStatus, ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_NOTABLE, IndexDb,
+    ReadonlyDbCache, summarize_coverage,
 };
 
 use super::anoint::AnointCandidate;
@@ -56,20 +56,19 @@ fn load_all_supports_uncached(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
     }
 
     let mut stmt = db.connection().prepare(
-        "SELECT id, name, flags, json FROM entities WHERE kind = 'support' AND scope = '' ORDER BY id ASC",
+        "SELECT id, name, json FROM entities WHERE kind = 'support' AND scope = '' ORDER BY id ASC",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
+            r.get::<_, String>(2)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (gem_id, name, flags, json_str) = row?;
+        let (gem_id, name, json_str) = row?;
         let val: JsonValue = serde_json::from_str(&json_str)
             .with_context(|| format!("invalid JSON payload for support '{gem_id}'"))?;
         let Some(obj) = val.as_object() else {
@@ -110,7 +109,7 @@ fn load_all_supports_uncached(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
             ignore_minion_types: get_bool("ignore_minion_types"),
             support_gems_only: get_bool("support_gems_only"),
             is_trigger: get_bool("is_trigger"),
-            is_lineage: (flags & ENTITY_FLAG_LINEAGE) != 0 || get_bool("is_lineage"),
+            is_lineage: get_bool("is_lineage"),
             is_legacy: get_bool("legacy"),
             is_hidden: get_bool("hidden"),
             conditional_padding: !conditional_lines.is_empty(),

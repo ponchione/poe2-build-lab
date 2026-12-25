@@ -201,7 +201,6 @@ pub struct AttributeSolverResult {
     pub initial_metrics: ObjectiveMetrics,
     pub final_metrics: ObjectiveMetrics,
     pub changes_made: usize,
-    pub tier_b_mutations: usize,
     /// Final `(str_count, dex_count, int_count)` across allocated generic attribute nodes.
     pub final_counts: (usize, usize, usize),
     pub tree_validation: TreeValidationReport,

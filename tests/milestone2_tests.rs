@@ -90,6 +90,17 @@ fn m2_ingest_reproducible_and_exact_spec_2_3_counts() {
 
     assert!(sql_count("SELECT COUNT(*) FROM entities") > 0);
     assert!(sql_count("SELECT COUNT(*) FROM coverage") > 0);
+    for status in ["full", "partial", "none"] {
+        let miscounted = format!(
+            "SELECT COUNT(*) FROM entities AS e WHERE e.cov_{status} != (SELECT COUNT(*) FROM coverage AS c \
+             WHERE c.kind = e.kind AND c.id = e.id AND c.scope = e.scope AND c.status = '{status}')"
+        );
+        assert_eq!(
+            sql_count(&miscounted),
+            0,
+            "cov_{status} must match coverage"
+        );
+    }
     assert!(sql_count("SELECT COUNT(*) FROM search_fts") > 0);
     assert!(
         sql_count("SELECT COUNT(*) FROM entities WHERE kind = 'passive' AND scope = ''") >= 5_000,

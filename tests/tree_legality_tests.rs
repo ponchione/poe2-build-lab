@@ -8,7 +8,8 @@ use poe2lab::buildspec::{
 };
 use poe2lab::config::WorkspacePaths;
 use poe2lab::tree::{
-    CheckTreeCliReport, EngineTreeGrants, PassiveGraph, ViolationCode, check_tree, validate_tree,
+    CheckTreeCliReport, EngineTreeGrants, PassiveGraph, PassiveNode, ViolationCode, check_tree,
+    validate_tree,
 };
 use serde::Deserialize;
 use tempfile::tempdir;
@@ -107,7 +108,7 @@ struct PobGraphDump {
 fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
     let paths = common::workspace_paths();
     let graph = common::shared_graph();
-    let stats = graph.stats();
+    let count = |has: fn(&PassiveNode) -> bool| graph.nodes().iter().filter(|n| has(n)).count();
 
     assert_eq!(graph.node_count(), 5_459, "exact 5,459 real passive nodes");
     assert_eq!(
@@ -116,29 +117,32 @@ fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
         "exact 5,720 cleaned symmetric edges"
     );
     assert_eq!(
-        stats.playable_classes, 10,
+        graph.classes.len(),
+        10,
         "10 playable classes (Marauder/Templar excluded)"
     );
     assert_eq!(
-        stats.named_ascendancies, 27,
+        graph.ascendancies.len(),
+        27,
         "27 named ascendancies (including Witch3b)"
     );
-    assert_eq!(stats.notables, 1_328);
-    assert_eq!(stats.keystones, 38);
-    assert_eq!(stats.jewel_sockets, 67);
-    assert_eq!(stats.masteries, 436);
-    assert_eq!(stats.generic_attributes, 305);
-    assert_eq!(stats.blighted, 23);
-    assert_eq!(stats.free_nodes, 29);
-    assert_eq!(stats.variant_nodes, 21);
-    assert_eq!(stats.multiple_choice_parents, 2);
-    assert_eq!(stats.multiple_choice_options, 5);
+    assert_eq!(count(|n| n.is_notable), 1_328);
+    assert_eq!(count(|n| n.is_keystone), 38);
+    assert_eq!(count(|n| n.is_jewel_socket), 67);
+    assert_eq!(count(|n| n.is_mastery), 436);
+    assert_eq!(count(|n| n.is_generic_attribute), 305);
+    assert_eq!(count(|n| n.is_blighted), 23);
+    assert_eq!(count(|n| n.is_free), 29);
+    assert_eq!(count(|n| n.is_multiple_choice_variant), 21);
+    assert_eq!(count(|n| n.is_multiple_choice), 2);
+    assert_eq!(count(|n| n.is_multiple_choice_option), 5);
     assert_eq!(
-        stats.unlock_constraint_nodes + stats.variant_requirement_nodes,
+        count(|n| !n.unlock_constraint_nodes.is_empty())
+            + count(|n| n.variant_requirement.is_some()),
         225,
         "213 node unlockConstraints + 12 variant-effect requirements == 225"
     );
-    assert_eq!(stats.blank_placeholders, 4);
+    assert_eq!(count(|n| n.is_blank_placeholder), 4);
 
     assert!(graph.class("Marauder").is_none());
     assert!(graph.class("Templar").is_none());
@@ -233,7 +237,7 @@ print(dkjson.encode({ nodes = nodes, edges = edges, only_image_count = only_imag
 }
 
 #[test]
-fn m3_1_override_pairs_replace_content_without_changing_edges() {
+fn m3_1_override_pairs_replace_content() {
     let graph = common::shared_graph();
 
     assert_eq!(graph.class("Shadow").unwrap().override_pairs.len(), 35);
@@ -244,21 +248,15 @@ fn m3_1_override_pairs_replace_content_without_changing_edges() {
         13
     );
 
-    let abyssal = graph
-        .apply_overrides("Witch", Some("Witch3b"))
-        .expect("apply Witch + Witch3b overrides");
-    assert_eq!(abyssal.node_count(), graph.node_count());
-    assert_eq!(
-        abyssal.edges(),
-        graph.edges(),
-        "overridePairs must never change graph edges"
-    );
+    let abyssal = |id| {
+        graph
+            .resolve_node_ref(id, Some("Witch"), Some("Witch3b"))
+            .expect("resolve for Abyssal Lich")
+    };
     assert_eq!(graph.node(4739).unwrap().name, "Spell Damage");
-    assert_eq!(abyssal.node(4739).unwrap().name, "Spell and Minion Damage");
-    assert_eq!(abyssal.neighbors(4739), graph.neighbors(4739));
+    assert_eq!(abyssal(4739).name, "Spell and Minion Damage");
     assert_eq!(graph.node(23352).unwrap().name, "Rupture the Soul");
-    assert_eq!(abyssal.node(23352).unwrap().name, "Rupture the Flesh");
-    assert_eq!(abyssal.neighbors(23352), graph.neighbors(23352));
+    assert_eq!(abyssal(23352).name, "Rupture the Flesh");
 
     let duelist_resolved = graph
         .resolve_node_ref(59915, Some("Duelist"), Some("Duelist1"))

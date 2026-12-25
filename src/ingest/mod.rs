@@ -193,7 +193,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
         coverage_by_status += counts;
     }
 
-    db.finalize_for_rename(false)?;
+    db.finalize_for_rename()?;
     fs::rename(&tmp_db.0, &db_path).with_context(|| {
         format!(
             "failed to atomically rename {} -> {}",

@@ -898,10 +898,7 @@ fn weapon_slot_warning(valid_info: &ValidSlotsResult, slot_name: &str, ws: u8) -
     let is_sceptre = item_type == "Sceptre";
     let eff_two_handed = valid_info.is_two_handed
         && !(valid_info.flag_state.giants_blood
-            && matches!(
-                item_type,
-                "Two Hand Axe" | "Two Hand Mace" | "Two Hand Sword"
-            ))
+            && ["Two Hand Axe", "Two Hand Mace", "Two Hand Sword"].contains(&item_type))
         && !(valid_info.flag_state.lord_of_the_wilds && item_type == "Talisman");
     if !is_sceptre && eff_two_handed {
         return None;

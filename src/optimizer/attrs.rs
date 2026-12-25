@@ -197,7 +197,6 @@ pub fn solve_attributes(
         initial_metrics,
         final_metrics: final_state.metrics,
         changes_made,
-        tier_b_mutations: 0,
         final_counts,
         tree_validation,
     })

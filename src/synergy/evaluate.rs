@@ -54,7 +54,6 @@ pub(super) struct MechanicEvalParams<'a> {
 }
 
 pub(super) struct SynergyDbMeta {
-    has_materialized: bool,
     passive_overrides: PassiveOverrideMap,
     base_levels: HashMap<String, u8>,
 }
@@ -72,23 +71,10 @@ pub(super) fn load_synergy_db_meta(db: &IndexDb) -> Result<Arc<SynergyDbMeta>> {
             passive_overrides.entry(scope).or_default().insert(id);
         }
         Ok(SynergyDbMeta {
-            has_materialized: db_has_materialized_columns(db),
             passive_overrides,
             base_levels: load_base_level_requirements(db)?,
         })
     })
-}
-
-fn db_has_materialized_columns(db: &IndexDb) -> bool {
-    db.connection()
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM entities WHERE flags != 0) \
-             AND (NOT EXISTS(SELECT 1 FROM coverage) \
-                  OR EXISTS(SELECT 1 FROM entities WHERE cov_full > 0 OR cov_partial > 0 OR cov_none > 0))",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false)
 }
 
 type MechanicEntityRow = (
@@ -103,45 +89,19 @@ type MechanicEntityRow = (
     usize,
 );
 
-fn query_mechanic_rows(
-    db: &IndexDb,
-    fts_expr: &str,
-    has_materialized: bool,
-) -> Result<Vec<MechanicEntityRow>> {
+fn query_mechanic_rows(db: &IndexDb, fts_expr: &str) -> Result<Vec<MechanicEntityRow>> {
     const KEYSTONE_OR_NOTABLE: i64 = ENTITY_FLAG_KEYSTONE | ENTITY_FLAG_NOTABLE;
     const EXCLUDED_ASC_FLAGS: i64 = ENTITY_FLAG_JEWEL_SOCKET | ENTITY_FLAG_ASCENDANCY_START;
-    let (coverage_columns, passive_filter) = if has_materialized {
-        (
-            "e.cov_full, e.cov_partial, e.cov_none".to_string(),
-            format!(
-                "(e.flags & {KEYSTONE_OR_NOTABLE}) != 0 \
-                 OR ((e.flags & {ENTITY_FLAG_ASCENDANCY}) != 0 AND (e.flags & {EXCLUDED_ASC_FLAGS}) = 0)"
-            ),
-        )
-    } else {
-        let count_lines = |status| {
-            format!(
-                "(SELECT COUNT(*) FROM coverage AS c WHERE c.kind = e.kind AND c.id = e.id \
-                 AND c.scope = e.scope AND c.status = '{status}')"
-            )
-        };
-        (
-            ["full", "partial", "none"].map(count_lines).join(", "),
-            "json_extract(e.json, '$.isKeystone') = 1 \
-             OR json_extract(e.json, '$.isNotable') = 1 \
-             OR (json_extract(e.json, '$.ascendancyId') IS NOT NULL \
-               AND COALESCE(json_extract(e.json, '$.isAscendancyStart'), 0) = 0 \
-               AND COALESCE(json_extract(e.json, '$.isJewelSocket'), 0) = 0)"
-                .to_string(),
-        )
-    };
     db.rows(
         &format!(
-            "SELECT e.rowid, e.kind, e.id, e.name, e.scope, e.json, {coverage_columns} \
+            "SELECT e.rowid, e.kind, e.id, e.name, e.scope, e.json, \
+               e.cov_full, e.cov_partial, e.cov_none \
              FROM search_fts AS f \
              JOIN entities AS e ON e.kind = f.kind AND e.id = f.id AND e.scope = f.scope \
              WHERE search_fts MATCH ?1 AND (e.kind IN ('gem', 'support', 'unique') \
-               OR (e.kind = 'passive' AND ({passive_filter}))) \
+               OR (e.kind = 'passive' AND ((e.flags & {KEYSTONE_OR_NOTABLE}) != 0 \
+                 OR ((e.flags & {ENTITY_FLAG_ASCENDANCY}) != 0 \
+                   AND (e.flags & {EXCLUDED_ASC_FLAGS}) = 0)))) \
              ORDER BY e.kind ASC, CASE WHEN e.scope = '' THEN 0 ELSE 1 END ASC, e.id ASC, e.scope ASC"
         ),
         [fts_expr],
@@ -161,7 +121,7 @@ pub(super) fn evaluate_single_mechanic(
     let mut excluded: Vec<ExcludedEntityRef> = Vec::new();
     let mut candidates: Vec<CandidateRecord> = Vec::new();
 
-    let rows = query_mechanic_rows(db, &query.fts_expr, db_meta.has_materialized)?;
+    let rows = query_mechanic_rows(db, &query.fts_expr)?;
     for (rowid, kind, id, name, scope, json_str, full, partial, none) in rows {
         let cached = extract_cache.get(&rowid).cloned();
         if cached.is_none()

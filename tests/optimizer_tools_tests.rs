@@ -1164,7 +1164,7 @@ fn support_ranker_ranks_legal_supports_via_tier_b_with_resource_and_conditional_
                 ],
             )
             .expect("insert synthetic broken support");
-        rdb.finalize_for_rename(true).expect("finalize recovery db");
+        rdb.finalize_for_rename().expect("finalize recovery db");
     }
     let recovery_db = IndexDb::open_readonly(&recovery_db_path).expect("open recovery db");
     let recovery_opts = SupportRankOptions {
@@ -1371,13 +1371,11 @@ fn sensitivity_report_produces_reproducible_weights_with_clean_probe_parsing() {
     no_belt
         .items
         .retain(|it| it.slot.as_deref() != Some("Belt"));
-    let empty_carrier_rep = run_sensitivity_report(&mut sup, keys, milestones, &no_belt, &opts)
+    let no_belt_rep = run_sensitivity_report(&mut sup, keys, milestones, &no_belt, &opts)
         .expect("sensitivity report with empty Belt slot");
-    assert_eq!(empty_carrier_rep.carrier_slot, "extra_mods");
-    assert!(!empty_carrier_rep.carrier_was_empty);
-    assert!(empty_carrier_rep.all_probes_parsed_cleanly);
-    assert!(find_probe(&empty_carrier_rep, "life_100").life.delta > 0.0);
-    assert!(find_probe(&empty_carrier_rep, "skill_level_1").dps_gain_pct > 0.0);
+    assert!(no_belt_rep.all_probes_parsed_cleanly);
+    assert!(find_probe(&no_belt_rep, "life_100").life.delta > 0.0);
+    assert!(find_probe(&no_belt_rep, "skill_level_1").dps_gain_pct > 0.0);
 }
 
 #[test]

@@ -478,7 +478,7 @@ local function read_requested_skills(req, skills)
 				enabled = (sa.active == "true" or sa.enabled == "true"),
 				include_in_full_dps = (sa.includeInFullDPS == "true"),
 				source = non_empty_attr(sa.source), slot = non_empty_attr(sa.slot),
-				set1 = sa.set1 == "true" or nil, set2 = sa.set2 == "true" or nil, set3 = sa.set3 == "true" or nil,
+				set1 = sa.set1 == "true", set2 = sa.set2 == "true", set3 = sa.set3 == "true",
 				gems = gems,
 			}
 		end
@@ -739,9 +739,8 @@ local function fill_skill_state(applied, requested)
 				add_issue(skill_mismatches, "skill group #%d includeInFullDPS mismatch: requested %s, applied %s", req_index, req_group.include_in_full_dps, app_full_dps)
 			end
 			for _, key in ipairs({ "set1", "set2", "set3" }) do
-				local app_set = app_group[key] ~= false
-				if req_group[key] ~= nil and app_set ~= req_group[key] then
-					add_issue(skill_mismatches, "skill group #%d %s mismatch: requested %s, applied %s", req_index, key, req_group[key], app_set)
+				if req_group[key] and app_group[key] == false then
+					add_issue(skill_mismatches, "skill group #%d %s mismatch: requested true, applied false", req_index, key)
 				end
 			end
 			local app_gems = app_group.gemList
@@ -1645,13 +1644,8 @@ handlers.save_xml = function(params)
 	require_loaded_state(params)
 	local calcs_tab, temp_calcs_output = build.calcsTab, false
 	if not calcs_tab.calcsOutput then
-		if params.include_calcs_buffs then
-			calcs_tab.calcsEnv = calcs_tab.calcs.buildOutput(build, "CALCS")
-			calcs_tab.calcsOutput = calcs_tab.calcsEnv.player.output
-		else
-			calcs_tab.calcsOutput = calcs_tab.mainOutput
-			temp_calcs_output = true
-		end
+		calcs_tab.calcsOutput = calcs_tab.mainOutput
+		temp_calcs_output = true
 	end
 	local ok_save, xml = pcall(build.SaveDB, build, "poe2lab")
 	if temp_calcs_output then calcs_tab.calcsOutput = nil end

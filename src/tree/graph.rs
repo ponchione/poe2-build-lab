@@ -8,7 +8,7 @@ use crate::config::WorkspacePaths;
 use crate::ingest::{PobTreeJson, clean_skilltree_stat_text};
 
 pub use super::graph_types::{
-    AscendancyTreeInfo, ClassTreeInfo, GraphStats, PassiveNode, SkillOverride, VariantEffect,
+    AscendancyTreeInfo, ClassTreeInfo, PassiveNode, SkillOverride, VariantEffect,
     VariantRequirement,
 };
 use super::pob_tree_sync::{load_cached_graph_for_workspace, reconcile_raw_tree_with_pob};
@@ -50,8 +50,8 @@ pub struct PassiveGraph {
     ascendancy_nodes_by_asc: HashMap<String, Vec<u32>>,
     class_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>>,
     asc_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>>,
-    classes: BTreeMap<String, ClassTreeInfo>,
-    ascendancies: BTreeMap<String, AscendancyTreeInfo>,
+    pub classes: BTreeMap<String, ClassTreeInfo>,
+    pub ascendancies: BTreeMap<String, AscendancyTreeInfo>,
     skill_overrides: HashMap<u32, SkillOverride>,
     /// Maps each `isMultipleChoice` parent node ID to its sorted child `isMultipleChoiceOption` IDs.
     multiple_choice_children: HashMap<u32, Vec<u32>>,
@@ -827,74 +827,6 @@ impl PassiveGraph {
         }
         Some(&self.nodes[idx as usize])
     }
-
-    /// Returns a new [`PassiveGraph`] with the class's `overridePairs`, then the optional
-    /// ascendancy's `overridePairs`, materialized as content replacement. Edges are untouched.
-    pub fn apply_overrides(&self, class_name: &str, ascendancy_id: Option<&str>) -> Result<Self> {
-        let cls = self
-            .class(class_name)
-            .ok_or_else(|| anyhow::anyhow!("unknown or unplayable class '{class_name}'"))?;
-        let asc = match ascendancy_id {
-            Some(aid) if !aid.is_empty() => {
-                let info = self
-                    .ascendancy(aid)
-                    .ok_or_else(|| anyhow::anyhow!("unknown ascendancy '{aid}'"))?;
-                if info.class_name != cls.name {
-                    bail!(
-                        "ascendancy '{}' belongs to class '{}', not '{}'",
-                        aid,
-                        info.class_name,
-                        cls.name
-                    );
-                }
-                Some(info)
-            }
-            _ => None,
-        };
-
-        let mut out = self.clone();
-        let mut apply_pairs = |pairs: &BTreeMap<u32, u32>, forced_asc: Option<&str>| {
-            for (&target_id, &ov_id) in pairs {
-                if let (Some(idx), Some(ov)) =
-                    (self.node_idx(target_id), self.skill_overrides.get(&ov_id))
-                {
-                    let node = &mut out.nodes[idx as usize];
-                    *node = node.with_override(ov, forced_asc);
-                }
-            }
-        };
-        apply_pairs(&cls.override_pairs, None);
-        if let Some(asc_info) = asc {
-            apply_pairs(&asc_info.override_pairs, Some(asc_info.id.as_str()));
-        }
-        Ok(out)
-    }
-
-    pub fn stats(&self) -> GraphStats {
-        let mut s = GraphStats {
-            total_nodes: self.nodes.len(),
-            total_edges: self.edges.len(),
-            playable_classes: self.classes.len(),
-            named_ascendancies: self.ascendancies.len(),
-            ..Default::default()
-        };
-        for n in &self.nodes {
-            s.notables += usize::from(n.is_notable);
-            s.keystones += usize::from(n.is_keystone);
-            s.jewel_sockets += usize::from(n.is_jewel_socket);
-            s.masteries += usize::from(n.is_mastery);
-            s.generic_attributes += usize::from(n.is_generic_attribute);
-            s.blighted += usize::from(n.is_blighted);
-            s.free_nodes += usize::from(n.is_free);
-            s.multiple_choice_parents += usize::from(n.is_multiple_choice);
-            s.multiple_choice_options += usize::from(n.is_multiple_choice_option);
-            s.variant_nodes += usize::from(n.is_multiple_choice_variant);
-            s.unlock_constraint_nodes += usize::from(!n.unlock_constraint_nodes.is_empty());
-            s.variant_requirement_nodes += usize::from(n.variant_requirement.is_some());
-            s.blank_placeholders += usize::from(n.is_blank_placeholder);
-        }
-        s
-    }
 }
 
 #[cfg(test)]
@@ -930,12 +862,19 @@ mod tests {
             ("Witch", Some("Witch3b")),
             ("Mercenary", Some("Mercenary1")),
         ] {
-            let materialized = graph.apply_overrides(cls, asc).expect("apply overrides");
-            for nid in graph.nodes().iter().map(|n| n.skill_id) {
-                let by_ref = graph.resolve_node_ref(nid, Some(cls), asc).expect("ref");
-                let by_mat = materialized.node(nid).expect("mat");
-                assert_eq!(by_ref.name, by_mat.name);
-                assert_eq!(by_ref.stats, by_mat.stats);
+            let class_pairs = &graph.class(cls).expect("class").override_pairs;
+            let asc_pairs = asc.map(|id| &graph.ascendancy(id).expect("asc").override_pairs);
+            for base in graph.nodes() {
+                let nid = base.skill_id;
+                let resolved = graph.resolve_node_ref(nid, Some(cls), asc).expect("ref");
+                let pair = asc_pairs
+                    .and_then(|pairs| pairs.get(&nid))
+                    .or_else(|| class_pairs.get(&nid));
+                let ov = pair.and_then(|id| graph.skill_overrides.get(id));
+                let name = ov.map(|o| &o.name).filter(|name| !name.is_empty());
+                let stats = ov.map(|o| &o.stats).filter(|stats| !stats.is_empty());
+                assert_eq!(&resolved.name, name.unwrap_or(&base.name));
+                assert_eq!(&resolved.stats, stats.unwrap_or(&base.stats));
             }
         }
 

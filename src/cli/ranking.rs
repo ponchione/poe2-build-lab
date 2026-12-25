@@ -243,13 +243,8 @@ fn print_supports_pretty(r: &SupportsServiceReport) {
 fn print_sensitivity_pretty(r: &SensitivityServiceReport) {
     let rep = &r.report;
     println!(
-        "poe2lab sensitivity: WS{} group {} [milestone={}, sort={:?}, carrier={} (empty={})]",
-        rep.weapon_set,
-        rep.main_socket_group,
-        rep.milestone,
-        rep.sort_by,
-        rep.carrier_slot,
-        rep.carrier_was_empty
+        "poe2lab sensitivity: WS{} group {} [milestone={}, sort={:?}]",
+        rep.weapon_set, rep.main_socket_group, rep.milestone, rep.sort_by
     );
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
     println!(
