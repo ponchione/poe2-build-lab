@@ -1,15 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
-use crate::buildspec::{BuildSpec, milestone_display_label};
+use crate::buildspec::BuildSpec;
 use crate::character::validate::non_empty_trimmed;
 use crate::db::{IndexDb, is_shield_type};
 use crate::guardrails::MilestoneProfile;
 use crate::pob::OutputScalar;
 
-use super::skill_roadmap_meta::{
-    LiveSkillIndex, ResolvedGroup, SkillRoadmapOption, SkillRoadmapOptionalAct,
-};
+use super::skill_roadmap_meta::{ResolvedGroup, SkillRoadmapOption, SkillRoadmapOptionalAct};
 use super::skill_roadmap_options_catalog::{
     CatalogGem, OptionalGemCatalog, extract_elems, extract_mechs, load_or_cache_optional_catalog,
 };
@@ -291,35 +289,19 @@ fn select_diverse_options<'a>(mut scored: Vec<ScoredOption<'a>>) -> Vec<ScoredOp
     picked
 }
 
-fn materialize_option(
-    ms_name: &str,
-    opt: ScoredOption<'_>,
-    p: &BuildProfile,
-    live_index: Option<&LiveSkillIndex>,
-) -> SkillRoadmapOption {
+fn materialize_option(opt: ScoredOption<'_>, p: &BuildProfile) -> SkillRoadmapOption {
     let g = opt.gem;
-    let unparsed = g.cov_partial.saturating_add(g.cov_none);
-    let pob_verified = unparsed == 0 && g.cov_full > 0;
-    let live_equipped = live_index.is_some_and(|li| {
-        li.active_levels
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case(&g.id))
-    });
     SkillRoadmapOption {
-        id: format!("{ms_name}:opt:{}", g.id),
         gem_id: g.id.clone(),
         name: g.name.clone(),
         attr: g.attr.clone(),
         category: opt.category.to_string(),
-        tier: g.tier,
         is_spirit: g.is_spirit,
         spirit_cost: g.spirit_cost,
         req_label: format_req_label(g, p),
         why: opt.reason,
         description: g.summary_sentence.clone(),
-        pob_verified,
-        unparsed_count: unparsed,
-        live_equipped,
+        unparsed_count: g.cov_partial.saturating_add(g.cov_none),
     }
 }
 
@@ -329,7 +311,6 @@ pub(crate) fn build_optional_acts(
     loaded_spec: &BuildSpec,
     stage_groups: &[(String, &MilestoneProfile, Vec<ResolvedGroup>)],
     current_ms: &str,
-    live_index: Option<&LiveSkillIndex>,
     ctx: Option<&BuildOptionContext>,
     db: &IndexDb,
 ) -> Vec<SkillRoadmapOptionalAct> {
@@ -358,33 +339,19 @@ pub(crate) fn build_optional_acts(
         let max_gem = ms_prof.max_gem_level;
         let lo_tier = prev_max_gem.saturating_add(1);
         prev_max_gem = prev_max_gem.max(max_gem);
-        let is_current = ms_name == current_ms;
 
         let mut picked = pick(lo_tier..=max_gem);
-        let from_earlier = picked.is_empty() && is_current;
-        if from_earlier {
+        if picked.is_empty() && ms_name == current_ms {
             picked = pick(1..=max_gem);
         }
         if picked.is_empty() {
             continue;
         }
-        let sub = if from_earlier {
-            format!("Available ≤ T{max_gem} (earlier acts)")
-        } else if lo_tier >= max_gem {
-            format!("Gem T{max_gem}")
-        } else {
-            format!("Gems T{lo_tier}–T{max_gem}")
-        };
         out.push(SkillRoadmapOptionalAct {
             milestone: ms_name.clone(),
-            label: milestone_display_label(ms_name).to_string(),
-            sub,
-            max_gem_level: max_gem,
-            is_current,
-            from_earlier,
             options: picked
                 .into_iter()
-                .map(|o| materialize_option(ms_name, o, &profile, live_index))
+                .map(|o| materialize_option(o, &profile))
                 .collect(),
         });
     }

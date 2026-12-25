@@ -15,9 +15,7 @@ use super::tree_progression_schedule::{
 };
 use super::tree_progression_types::{StepBuilder, assign_cluster_names};
 
-pub use super::tree_progression_types::{
-    TreeProgressionAct, TreeProgressionStep, TreeProgressionView,
-};
+pub use super::tree_progression_types::{TreeProgressionStep, TreeProgressionView};
 
 const WEAPON_SET_LABELS: [&str; 3] = ["WS1", "WS2", "WS3"];
 
@@ -50,8 +48,6 @@ pub fn build_tree_progression_sync(
     char_dir: &Path,
     base_spec: &BuildSpec,
     staged_milestones: &[StagedMilestoneView],
-    effective_milestone: &str,
-    current_level: u8,
     res: &LoadedGameResources,
 ) -> Result<TreeProgressionView> {
     let live_spec = BuildSpec::from_file(&char_dir.join("live.toml")).ok();
@@ -116,34 +112,13 @@ pub fn build_tree_progression_sync(
         tracker: StageTracker::default(),
         steps: Vec::new(),
     };
-    let mut acts: Vec<TreeProgressionAct> = Vec::new();
     for stage in staged_milestones {
-        let act_start = prog.steps.len() + 1;
-        let pts_before = prog.tracker.main_pt_counter;
-        let asc_before = prog.tracker.asc_pt_counter;
-
         prog.append_set0_stage(stage);
         prog.append_ws_stage(stage);
         prog.append_asc_stage(stage);
-
-        let act_end = prog.steps.len();
-        if act_end >= act_start {
-            acts.push(TreeProgressionAct {
-                milestone: stage.milestone.clone(),
-                label: milestone_display_label(&stage.milestone).to_string(),
-                level: stage.level,
-                is_current: stage.milestone.eq_ignore_ascii_case(effective_milestone),
-                start_step_index: act_start,
-                end_step_index: act_end,
-                points_added: prog.tracker.main_pt_counter.saturating_sub(pts_before),
-                asc_added: prog.tracker.asc_pt_counter.saturating_sub(asc_before),
-            });
-        }
     }
 
-    let Progression {
-        tracker, mut steps, ..
-    } = prog;
+    let mut steps = prog.steps;
     for (idx, step) in steps.iter_mut().enumerate() {
         step.step_index = idx + 1;
     }
@@ -166,23 +141,8 @@ pub fn build_tree_progression_sync(
         }
     }
 
-    let has_live_spec = live_spec.is_some();
-    let live_allocated_count = steps
-        .iter()
-        .filter(|s| s.action == "allocate" && s.live_done)
-        .count();
-    let next_step = steps.iter().find(|s| has_live_spec && !s.live_done);
-    let next_step_index = next_step.map(|s| s.step_index);
-
     Ok(TreeProgressionView {
-        current_milestone: effective_milestone.to_string(),
-        current_level,
-        has_live_spec,
-        total_points: tracker.main_pt_counter,
-        total_ascendancy_points: tracker.asc_pt_counter,
-        live_allocated_count,
-        next_step_index,
-        acts,
+        has_live_spec: live_spec.is_some(),
         steps,
     })
 }

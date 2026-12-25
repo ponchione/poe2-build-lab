@@ -60,7 +60,6 @@ pub(crate) struct CatalogGem {
     pub(crate) is_spirit: bool,
     pub(crate) summary_sentence: String,
     pub(crate) blob_lower: String,
-    pub(crate) cov_full: u32,
     pub(crate) cov_partial: u32,
     pub(crate) cov_none: u32,
 }
@@ -82,7 +81,7 @@ impl OptionalGemCatalog {
         let mut base_types = HashMap::new();
 
         if let Ok(mut stmt) = db.connection().prepare_cached(
-            "SELECT id, pob_id, name, json, cov_full, cov_partial, cov_none \
+            "SELECT id, pob_id, name, json, cov_partial, cov_none \
              FROM entities WHERE kind = 'gem' AND scope = '' ORDER BY id",
         ) && let Ok(iter) = stmt.query_map([], |r| {
             Ok((
@@ -92,11 +91,10 @@ impl OptionalGemCatalog {
                 r.get::<_, String>(3)?,
                 r.get::<_, u32>(4)?,
                 r.get::<_, u32>(5)?,
-                r.get::<_, u32>(6)?,
             ))
         }) {
             for row in iter.flatten() {
-                let (id, pob_id, name, raw_json, cov_full, cov_partial, cov_none) = row;
+                let (id, pob_id, name, raw_json, cov_partial, cov_none) = row;
                 let Ok(parsed) = serde_json::from_str::<LeanCatalogGemJson>(&raw_json) else {
                     continue;
                 };
@@ -165,7 +163,6 @@ impl OptionalGemCatalog {
                     is_spirit,
                     summary_sentence,
                     blob_lower: blob,
-                    cov_full,
                     cov_partial,
                     cov_none,
                 });

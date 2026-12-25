@@ -221,15 +221,9 @@ fn build_live_notes_for_character(
         .collect();
 
     let mut unlocked_gems = Vec::new();
-    if let Ok(roadmap) = build_skill_roadmap_sync(
-        char_dir,
-        &spec,
-        current_milestone,
-        current_level,
-        res,
-        None,
-        sup,
-    ) {
+    if let Ok(roadmap) =
+        build_skill_roadmap_sync(char_dir, &spec, current_milestone, res, None, sup)
+    {
         for act in roadmap.acts.iter().filter(|a| a.is_current) {
             for step in &act.steps {
                 if !step.live_done

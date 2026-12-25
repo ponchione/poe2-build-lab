@@ -67,17 +67,12 @@ pub struct GeometryNode {
     pub is_blighted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_oracle: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multiple_choice_parent: Option<u32>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_blank_placeholder: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeometryEdge {
     pub from: u32,
     pub to: u32,
-    pub orbit: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orbit_x: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,8 +84,6 @@ pub struct TreeGeometryResponse {
     pub tree_version: String,
     pub class: String,
     pub ascendancy: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_ascendancy_id: Option<String>,
     pub class_start_node_id: u32,
     pub ascendancy_start_node_id: Option<u32>,
     pub bounds: TreeBounds,
@@ -128,14 +121,11 @@ impl TreeGeometryCache {
         let visuals = TreeVisualCatalog::from_raw(raw, graph);
         let mut edges = Vec::with_capacity(graph.edge_count());
         for &(from, to) in graph.edges() {
-            let (orbit, orbit_x, orbit_y) = visuals
-                .connections_by_pair
-                .get(&(from.min(to), from.max(to)))
-                .map_or((0, None, None), |c| (c.orbit, c.orbit_x, c.orbit_y));
+            let center = visuals.orbit_centers.get(&(from.min(to), from.max(to)));
+            let (orbit_x, orbit_y) = center.copied().unzip();
             edges.push(GeometryEdge {
                 from,
                 to,
-                orbit,
                 orbit_x,
                 orbit_y,
             });
@@ -308,8 +298,6 @@ impl TreeGeometryCache {
                 group_id: self.visuals.node_groups.get(&nid).copied(),
                 is_blighted: node.is_blighted,
                 is_oracle: node.unlock_constraint_ascendancy.as_deref() == Some("Druid1"),
-                multiple_choice_parent: node.multiple_choice_parent,
-                is_blank_placeholder: node.is_blank_placeholder,
             });
         }
 
@@ -325,19 +313,11 @@ impl TreeGeometryCache {
             max_x,
             max_y,
         };
-        let base_ascendancy_id = asc_opt.and_then(|aid| {
-            self.visuals
-                .ascendancy_plates
-                .iter()
-                .find(|p| p.ascendancy_id == aid)
-                .and_then(|p| p.replaces.clone())
-        });
 
         TreeGeometryResponse {
             tree_version: self.tree_version.clone(),
             class: cls.name.clone(),
             ascendancy: asc_opt.unwrap_or_default().to_string(),
-            base_ascendancy_id,
             class_start_node_id: cls.start_node_id,
             ascendancy_start_node_id: asc_info.map(|a| a.start_node_id),
             bounds,

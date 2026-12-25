@@ -217,7 +217,6 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                     code,
                     source_app,
                     preview,
-                    detected_at: utc_now_iso8601(),
                 };
                 state
                     .companion

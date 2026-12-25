@@ -145,7 +145,6 @@ pub struct PendingShareCode {
     pub code: String,
     pub source_app: Option<String>,
     pub preview: ShareCodePreview,
-    pub detected_at: String,
 }
 
 /// Character leveling in `Client.txt` that no profile owns, offered for one-click tracking.

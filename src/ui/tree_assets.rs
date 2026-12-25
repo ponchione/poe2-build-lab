@@ -46,7 +46,6 @@ pub struct CenterBackgroundPlate {
 pub struct AscendancyBackgroundPlate {
     pub class_name: String,
     pub ascendancy_id: String,
-    pub ascendancy_name: String,
     pub atlas: String,
     pub frame_key: String,
     pub x: f64,
@@ -88,18 +87,11 @@ pub struct OfflineTreeAssets {
     pub images: BTreeMap<String, String>,
 }
 
-/// Parsed connection metadata extracted from `vendor/poe2-skilltree-export/data.json`.
-#[derive(Debug, Clone)]
-pub(crate) struct RawEdgeConnection {
-    pub orbit: i32,
-    pub orbit_x: Option<f64>,
-    pub orbit_y: Option<f64>,
-}
-
 /// Parsed visual metadata extracted from `data.json` for fast per-`(class, ascendancy)` lookup.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TreeVisualCatalog {
-    pub connections_by_pair: HashMap<(u32, u32), RawEdgeConnection>,
+    /// Arc centers of the curved edges, by `(lower, higher)` node ID.
+    pub orbit_centers: HashMap<(u32, u32), (f64, f64)>,
     pub node_icons: HashMap<u32, String>,
     pub node_groups: HashMap<u32, u32>,
     pub override_icons: HashMap<u32, String>,
@@ -114,7 +106,7 @@ impl TreeVisualCatalog {
     }
 
     pub(crate) fn from_raw(raw: &RawSkilltreeExport, graph: &PassiveGraph) -> Self {
-        let mut connections_by_pair: HashMap<(u32, u32), RawEdgeConnection> = HashMap::new();
+        let mut orbit_centers = HashMap::new();
         let mut node_icons = HashMap::new();
         let mut node_groups = HashMap::new();
         let mut decorations = Vec::new();
@@ -146,15 +138,8 @@ impl TreeVisualCatalog {
                 if to_id == nid || graph.node(to_id).is_none_or(|n| n.is_mastery) {
                     continue;
                 }
-                let pair = (nid.min(to_id), nid.max(to_id));
-                let parsed = RawEdgeConnection {
-                    orbit: conn.orbit.unwrap_or(0),
-                    orbit_x: conn.orbit_x,
-                    orbit_y: conn.orbit_y,
-                };
-                if !matches!(connections_by_pair.get(&pair), Some(e) if e.orbit_x.is_some() && parsed.orbit_x.is_none())
-                {
-                    connections_by_pair.insert(pair, parsed);
+                if let Some(center) = conn.orbit_x.zip(conn.orbit_y) {
+                    orbit_centers.insert((nid.min(to_id), nid.max(to_id)), center);
                 }
             }
         }
@@ -174,7 +159,7 @@ impl TreeVisualCatalog {
         let (class_atlases, ascendancy_plates) =
             build_class_and_ascendancy_plates(&raw.classes, graph);
         Self {
-            connections_by_pair,
+            orbit_centers,
             node_icons,
             node_groups,
             override_icons,
@@ -322,9 +307,9 @@ fn build_class_and_ascendancy_plates(
         let mut start_to_base = HashMap::new();
         let mut class_plates = Vec::new();
         for (idx, asc) in cls.ascendancies.iter().enumerate() {
-            let Some(asc_name) = asc.name.as_deref().filter(|s| !s.is_empty()) else {
+            if asc.name.as_deref().is_none_or(str::is_empty) {
                 continue;
-            };
+            }
             let Some(asc_info) = graph.ascendancy(&asc.id) else {
                 continue;
             };
@@ -343,7 +328,6 @@ fn build_class_and_ascendancy_plates(
             class_plates.push(AscendancyBackgroundPlate {
                 class_name: cls.name.clone(),
                 ascendancy_id: asc.id.clone(),
-                ascendancy_name: asc_name.to_string(),
                 atlas: atlas.clone(),
                 frame_key: format!("class{}:Class{}", cls.name, idx + 1),
                 x: sx + asc.offset_x.unwrap_or(0.0),

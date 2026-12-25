@@ -58,8 +58,6 @@ pub(super) struct RawGeometryNode {
 pub(super) struct RawConnectionEntry {
     pub to: RawNodeId,
     #[serde(default)]
-    pub orbit: Option<i32>,
-    #[serde(default)]
     pub orbit_x: Option<f64>,
     #[serde(default)]
     pub orbit_y: Option<f64>,

@@ -88,7 +88,6 @@ pub struct OverviewTreeState {
     pub attributes: TreeStateAttributeChoices,
     pub variants: BTreeMap<String, u32>,
     pub jewels: BTreeMap<String, String>,
-    pub allocation_order: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]

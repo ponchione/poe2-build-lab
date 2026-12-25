@@ -34,7 +34,6 @@ pub struct UpdateCharacterQuestRequest {
 pub struct UpdateCharacterQuestResponse {
     pub character: CharacterProfile,
     pub quest_tracker: QuestTrackerView,
-    pub updated_live_toml: bool,
 }
 
 /// `POST /api/characters/{slug}/quests` — Mark/unmark a permanent campaign quest reward or choose an option.
@@ -57,7 +56,7 @@ fn persist_quest_reward(
     quest_id: &str,
     claimed: bool,
     option: Option<&str>,
-) -> Result<bool, ApiError> {
+) -> Result<(), ApiError> {
     let _live = state.lock_live_writes();
     let _guard = state.builds_gate.begin_internal_write();
     profile.updated_at = utc_now_iso8601();
@@ -70,9 +69,8 @@ fn persist_quest_reward(
         option,
     ) {
         write_live_spec_atomic(&state.paths, slug, &live_spec)?;
-        return Ok(true);
     }
-    Ok(false)
+    Ok(())
 }
 
 pub(crate) fn record_logged_quest_rewards(
@@ -186,7 +184,7 @@ fn update_character_quest_sync(
         (next_claimed, None)
     };
 
-    let updated_live_toml = persist_quest_reward(
+    persist_quest_reward(
         state,
         &clean_slug,
         &mut profile,
@@ -204,7 +202,6 @@ fn update_character_quest_sync(
     Ok(UpdateCharacterQuestResponse {
         character: profile,
         quest_tracker,
-        updated_live_toml,
     })
 }
 

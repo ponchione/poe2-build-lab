@@ -10,27 +10,8 @@ use super::tree_progression_schedule::PointSlot;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TreeProgressionView {
-    pub current_milestone: String,
-    pub current_level: u8,
     pub has_live_spec: bool,
-    pub total_points: usize,
-    pub total_ascendancy_points: usize,
-    pub live_allocated_count: usize,
-    pub next_step_index: Option<usize>,
-    pub acts: Vec<TreeProgressionAct>,
     pub steps: Vec<TreeProgressionStep>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct TreeProgressionAct {
-    pub milestone: String,
-    pub label: String,
-    pub level: u8,
-    pub is_current: bool,
-    pub start_step_index: usize,
-    pub end_step_index: usize,
-    pub points_added: usize,
-    pub asc_added: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

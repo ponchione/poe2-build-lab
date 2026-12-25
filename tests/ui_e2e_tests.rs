@@ -464,15 +464,15 @@ fn full_ui_server_e2e_workflow() {
             < geom_witch["bounds"]["max_y"].as_f64().unwrap()
     );
     assert!(
-        witch_edges.iter().any(|e| e["orbit"].as_i64().unwrap() > 0
-            && e["orbit_x"].is_f64()
-            && e["orbit_y"].is_f64()),
+        witch_edges
+            .iter()
+            .any(|e| e["orbit_x"].is_f64() && e["orbit_y"].is_f64()),
         "expected curved orbital edges with orbit_x/orbit_y"
     );
     assert!(
-        witch_edges.iter().any(|e| e["orbit"].as_i64().unwrap() == 0
-            && e["orbit_x"].is_null()
-            && e["orbit_y"].is_null()),
+        witch_edges
+            .iter()
+            .any(|e| e["orbit_x"].is_null() && e["orbit_y"].is_null()),
         "expected straight edges with null orbit_x/orbit_y"
     );
     assert!(
@@ -603,7 +603,12 @@ fn full_ui_server_e2e_workflow() {
     );
     let act1_overview = act1_overview_resp.json();
     assert_eq!(act1_overview["milestone"], "act1");
-    assert_eq!(act1_overview["skill_roadmap"]["current_milestone"], "act1");
+    let current_acts = act1_overview["skill_roadmap"]["acts"].as_array().unwrap();
+    assert!(
+        current_acts
+            .iter()
+            .all(|act| act["is_current"] == (act["milestone"] == "act1"))
+    );
     assert_eq!(
         act1_overview["staged_milestones"].as_array().unwrap().len(),
         8
@@ -1704,10 +1709,16 @@ fn audit_ui_geometry_base_ascendancy_id_variant_coverage_and_live_save_rejection
         .geometry_cache
         .get_or_build(&res.graph, "Witch", Some("Witch3b"))
         .expect("build Witch3b geometry");
+    let abyssal_lich = witch3b
+        .backgrounds
+        .ascendancies
+        .iter()
+        .find(|p| p.ascendancy_id == "Witch3b")
+        .expect("Witch3b plate");
     assert_eq!(
-        witch3b.base_ascendancy_id.as_deref(),
+        abyssal_lich.replaces.as_deref(),
         Some("Witch3"),
-        "Abyssal Lich (Witch3b) must expose base_ascendancy_id=Witch3 for ascendancy zoom"
+        "the Abyssal Lich plate must take the place of the Lich's"
     );
     let shadow_geom = res
         .geometry_cache
@@ -3380,9 +3391,13 @@ fn overview_tree_progression_orders_levels_quests_ws_ascendancy_and_live_sync() 
     let tp = &ov.tree_progression;
 
     assert!(tp.has_live_spec);
-    assert_eq!(tp.live_allocated_count, 0);
-    assert_eq!(tp.total_points, 90);
-    assert_eq!(tp.total_ascendancy_points, 8);
+    assert!(tp.steps.iter().all(|s| !s.live_done));
+    let points_spent = |ascendancy: bool| {
+        let pool = tp.steps.iter().filter(|s| (s.pool == "asc") == ascendancy);
+        pool.filter_map(|s| s.point_number).max()
+    };
+    assert_eq!(points_spent(false), Some(90));
+    assert_eq!(points_spent(true), Some(8));
     assert!(
         tp.steps.len() >= 98,
         "expected >= 98 steps (86 set0 + 4 ws1 + 4 ws2 + 8 asc), got {}",
@@ -3423,9 +3438,9 @@ fn overview_tree_progression_orders_levels_quests_ws_ascendancy_and_live_sync() 
         "expected resolved socketed jewel label on jewel socket"
     );
     assert!(
-        tp.acts.iter().any(|a| a.milestone == "act1")
-            && tp.acts.iter().any(|a| a.milestone == "act2"),
-        "expected staged acts summary"
+        tp.steps.iter().any(|s| s.milestone == "act1")
+            && tp.steps.iter().any(|s| s.milestone == "act2"),
+        "expected steps in each staged act"
     );
 
     let act1_spec = ov
@@ -3447,15 +3462,12 @@ fn overview_tree_progression_orders_levels_quests_ws_ascendancy_and_live_sync() 
     let ov_live = compute_overview_sync(&state, "shadow-prog", Some("act1"))
         .expect("compute overview with live.toml");
     assert!(ov_live.tree_progression.has_live_spec);
-    assert_eq!(
-        ov_live.tree_progression.live_allocated_count,
-        act1_spec.set0.len()
-    );
-    let next_idx = ov_live
+    let first_open = ov_live
         .tree_progression
-        .next_step_index
-        .expect("expected next unallocated step after act1 live.toml");
-    assert_eq!(next_idx, act1_spec.set0.len() + 1);
+        .steps
+        .iter()
+        .position(|s| !s.live_done);
+    assert_eq!(first_open, Some(act1_spec.set0.len()));
 }
 
 #[test]
@@ -4217,7 +4229,6 @@ Recurve Bow
         dir.path(),
         &poison_bow,
         "act1",
-        16,
         &res,
         Some(&ctx),
         None,
@@ -4244,8 +4255,6 @@ Recurve Bow
         .iter()
         .find(|o| o.name == "Vine Arrow")
         .unwrap();
-    assert_eq!(vine.tier, 3);
-    assert!(!vine.pob_verified);
     assert!(vine.unparsed_count > 0);
 
     let act2 = view
@@ -4261,14 +4270,12 @@ Recurve Bow
     );
     assert!(act2_names.contains(&"Despair"), "got {act2_names:?}");
     let despair = act2.options.iter().find(|o| o.name == "Despair").unwrap();
-    assert!(despair.pob_verified);
     assert_eq!(despair.unparsed_count, 0);
 
     let act3_view = poe2lab::ui::skill_roadmap::build_skill_roadmap_sync(
         dir.path(),
         &poison_bow,
         "act3",
-        40,
         &res,
         Some(&ctx),
         None,
@@ -4279,8 +4286,11 @@ Recurve Bow
         .iter()
         .find(|a| a.milestone == "act3")
         .expect("act3 fallback optional skills");
-    assert!(act3.from_earlier);
-    assert!(!act3.options.is_empty());
+    let act3_names: Vec<&str> = act3.options.iter().map(|o| o.name.as_str()).collect();
+    assert!(
+        act3_names.iter().any(|name| act2_names.contains(name)),
+        "an act without new gems offers earlier ones, got {act3_names:?} after {act2_names:?}"
+    );
 
     let fire_spell = BuildSpec::from_toml_str(
         r#"
@@ -4315,7 +4325,6 @@ Pyrophyte Staff
         dir.path(),
         &fire_spell,
         "act1",
-        16,
         &res,
         None,
         None,
@@ -4403,7 +4412,6 @@ fn skill_roadmap_steps_follow_staged_supports_and_act_spirit() {
         dir.path(),
         &BuildSpec::from_toml_str(&live).expect("parse live spec"),
         "act5",
-        60,
         &res,
         None,
         Some(&mut *common::lock_supervisor()),
@@ -4537,7 +4545,6 @@ fn skill_card_ticks_change_one_live_gem_at_a_time() {
             dir.path(),
             live,
             "act2",
-            23,
             &res,
             None,
             None,
@@ -4657,30 +4664,25 @@ gems = [
         dir.path(),
         &plan,
         "act1",
-        16,
         &res,
         None,
         None,
     )
     .expect("build roadmap");
 
-    let links: Vec<(&str, &str, &str)> = view
+    let links: Vec<(&str, &str)> = view
         .acts
         .iter()
         .flat_map(|act| act.steps.iter())
         .filter(|s| s.kind.ends_with("-Link"))
-        .map(|s| (s.kind.as_str(), s.main.as_str(), s.meta.as_str()))
+        .map(|s| (s.kind.as_str(), s.main.as_str()))
         .collect();
     assert_eq!(
         links,
         vec![
-            ("3-Link", "Bow Shot + Chain I", "Opens at Lv 40 · T1"),
-            ("3-Link", "Snipe + Chain I", "Lesser Jeweller · T1"),
-            (
-                "4-Link",
-                "Bow Shot + Heavy Projectiles I",
-                "Opens at Lv 65 · T1"
-            ),
+            ("3-Link", "Bow Shot + Chain I"),
+            ("3-Link", "Snipe + Chain I"),
+            ("4-Link", "Bow Shot + Heavy Projectiles I"),
         ]
     );
     assert_eq!(view.jeweller_order, vec!["Snipe 3L"]);

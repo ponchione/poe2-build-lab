@@ -39,13 +39,7 @@ pub fn build_level_up_hud_toast(
         if let Ok(base_spec) = BuildSpec::from_file(&spec_path) {
             let res = state.resources();
             let next_passives = resolve_next_passive_names(
-                &char_dir,
-                &spec_path,
-                &base_spec,
-                &profile,
-                current_milestone,
-                new_level,
-                &res,
+                &char_dir, &spec_path, &base_spec, &profile, new_level, &res,
             );
             if !next_passives.is_empty() {
                 metrics.push(format!("Next Passives: {}", next_passives.join(", ")));
@@ -88,20 +82,12 @@ fn resolve_next_passive_names(
     spec_path: &Path,
     base_spec: &BuildSpec,
     profile: &CharacterProfile,
-    current_milestone: &str,
     new_level: u8,
     res: &LoadedGameResources,
 ) -> Vec<String> {
     let mut names = Vec::new();
     if let Ok(staged) = build_staged_milestones_sync(res, base_spec, spec_path, profile)
-        && let Ok(prog) = build_tree_progression_sync(
-            char_dir,
-            base_spec,
-            &staged,
-            current_milestone,
-            new_level,
-            res,
-        )
+        && let Ok(prog) = build_tree_progression_sync(char_dir, base_spec, &staged, res)
     {
         let iter = prog.steps.iter().filter(|s| s.action == "allocate");
         let picked: Vec<_> = if prog.has_live_spec {
@@ -177,7 +163,6 @@ fn resolve_unlocked_gems(
         char_dir,
         base_spec,
         current_milestone,
-        new_level,
         &res,
         None,
         lock_ready_supervisor(state).ok().as_deref_mut(),

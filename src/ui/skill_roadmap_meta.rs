@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::buildspec::{BuildSpec, GemSpec, SkillGroup};
 use crate::character::validate::non_empty_trimmed;
-use crate::db::{IndexDb, SkillStatSetInfo};
+use crate::db::IndexDb;
 
 use super::skill_roadmap_index::load_or_cache_gem_meta_index;
 use super::skill_roadmap_loadout::SkillRoadmapLoadout;
@@ -14,28 +14,15 @@ use super::skill_roadmap_stage::SkillRoadmapActiveGroup;
 pub struct SkillRoadmapRankEntry {
     pub name: String,
     pub gem_id: String,
-    pub attr: String,
-    pub is_spirit: bool,
     pub park: bool,
     pub note: String,
-    pub target_level: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub live_level: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub group_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillRoadmapStep {
-    pub id: String,
     pub kind: String,
-    pub attr: String,
     pub main: String,
-    pub meta: String,
-    pub detail: String,
     pub live_done: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub group_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gem_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -45,49 +32,32 @@ pub struct SkillRoadmapStep {
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillRoadmapAct {
     pub milestone: String,
-    pub label: String,
-    pub sub: String,
-    pub level: u8,
-    pub max_gem_level: u32,
-    pub max_support_gems: u32,
     pub is_current: bool,
     pub steps: Vec<SkillRoadmapStep>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillRoadmapOption {
-    pub id: String,
     pub gem_id: String,
     pub name: String,
     pub attr: String,
     pub category: String,
-    pub tier: u32,
     pub is_spirit: bool,
     pub spirit_cost: u32,
     pub req_label: String,
     pub why: String,
     pub description: String,
-    pub pob_verified: bool,
     pub unparsed_count: u32,
-    pub live_equipped: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillRoadmapOptionalAct {
     pub milestone: String,
-    pub label: String,
-    pub sub: String,
-    pub max_gem_level: u32,
-    pub is_current: bool,
-    pub from_earlier: bool,
     pub options: Vec<SkillRoadmapOption>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SkillRoadmapView {
-    pub current_milestone: String,
-    pub current_level: u8,
-    pub has_live_spec: bool,
     pub rank_order: Vec<SkillRoadmapRankEntry>,
     pub jeweller_order: Vec<String>,
     pub quality_order: Vec<String>,
@@ -109,8 +79,6 @@ pub(crate) struct GemMeta {
     pub(crate) spirit_cost: u32,
     pub(crate) is_spirit: bool,
     pub(crate) gem_family: Option<String>,
-    pub(crate) primary_ge_id: Option<String>,
-    pub(crate) stat_sets: Vec<SkillStatSetInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +96,6 @@ pub(crate) struct ResolvedGroup {
     pub(crate) active_key: String,
     pub(crate) active_name: String,
     pub(crate) active_attr: String,
-    pub(crate) active_tier: u32,
     pub(crate) active_level: u32,
     pub(crate) active_quality: u32,
     pub(crate) spirit_cost: u32,
@@ -144,19 +111,6 @@ impl ResolvedGroup {
     /// level instead of uncut gems and Jeweller's Orbs.
     pub(crate) fn is_default_attack(&self) -> bool {
         self.active_key.contains("/SkillGemPlayerDefault")
-    }
-
-    /// What opens the `link`-th support socket; every skill starts with two.
-    pub(crate) fn socket_source(&self, link: usize) -> Option<&'static str> {
-        match (link, self.is_default_attack()) {
-            (3, false) => Some("Lesser Jeweller"),
-            (4, false) => Some("Greater Jeweller"),
-            (5, false) => Some("Perfect Jeweller"),
-            (3, true) => Some("Opens at Lv 40"),
-            (4, true) => Some("Opens at Lv 65"),
-            (5, true) => Some("Opens at Lv 90"),
-            _ => None,
-        }
     }
 }
 
@@ -226,8 +180,6 @@ pub(crate) fn lookup_gem_meta(
             spirit_cost: 0,
             is_spirit: false,
             gem_family: None,
-            primary_ge_id: None,
-            stat_sets: Vec::new(),
         }
     });
     if let Some(name) = non_empty_trimmed(gem.name_spec.as_deref()) {
@@ -318,7 +270,6 @@ pub(crate) fn resolve_group(
         active_key,
         active_name: active_meta.name,
         active_attr: active_meta.attr,
-        active_tier: active_meta.tier,
         active_level: active.level.max(1),
         active_quality: active.quality,
         spirit_cost: active_meta.spirit_cost,

@@ -147,10 +147,10 @@ function buildTestFixture() {
     { id: 60303, string_id: 'choice_opt', name: 'Choice Option', x: -220, y: -80, kind: 'choice_option', stats: ['Option A'], coverage: 'full' },
   ];
   const edges = [
-    { from: 54447, to: 51184, orbit: 0, orbit_x: null, orbit_y: null },
-    { from: 51184, to: 22419, orbit: 3, orbit_x: 0, orbit_y: 0 },
-    { from: 51184, to: 57513, orbit: 0, orbit_x: null, orbit_y: null },
-    { from: 59822, to: 8415, orbit: 0, orbit_x: null, orbit_y: null },
+    { from: 54447, to: 51184, orbit_x: null, orbit_y: null },
+    { from: 51184, to: 22419, orbit_x: 0, orbit_y: 0 },
+    { from: 51184, to: 57513, orbit_x: null, orbit_y: null },
+    { from: 59822, to: 8415, orbit_x: null, orbit_y: null },
   ];
   const bounds = computeTreeBounds(nodes);
   const geometry = {
@@ -172,7 +172,6 @@ function buildTestFixture() {
     anointed: [42077],
     attributes: { str: [], dex: [], int: [60101] },
     variants: {},
-    allocation_order: [54447, 51184, 60101, 57513],
   };
   const character = {
     slug: 'witch-bloodmage-sanguine',
@@ -381,14 +380,14 @@ test('Geometry math: bounds, curved orbital arcs, degenerate fallbacks, camera z
 
   const nA = { id: 1, x: 100, y: 0 };
   const nB = { id: 2, x: 0, y: 100 };
-  const arc = computeOrbitArcGeometry(nA, nB, { from: 1, to: 2, orbit: 3, orbit_x: 0, orbit_y: 0 });
+  const arc = computeOrbitArcGeometry(nA, nB, { from: 1, to: 2, orbit_x: 0, orbit_y: 0 });
   assert.equal(arc.type, 'arc');
   assert.ok(Math.abs(arc.radius - 100) < 1e-6);
   assert.ok(arc.sweepAngle <= Math.PI);
   assert.equal(arc.anticlockwise, false);
 
   const nC = { id: 3, x: 0, y: -100 };
-  const arcCCW = computeOrbitArcGeometry(nA, nC, { from: 1, to: 3, orbit: 3, orbit_x: 0, orbit_y: 0 });
+  const arcCCW = computeOrbitArcGeometry(nA, nC, { from: 1, to: 3, orbit_x: 0, orbit_y: 0 });
   assert.equal(arcCCW.type, 'arc');
   assert.equal(arcCCW.anticlockwise, true);
 
@@ -1108,7 +1107,6 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
     code: 'eNrt',
     source_app: 'PathOfBuilding',
     preview: { class: 'Sorceress', ascendancy: 'Sorceress3', level: 42, passive_count: 37 },
-    detected_at: '2026-12-13T14:15:00Z',
   };
   state = applyCompanionSseEvent(state, 'share_code_detected', pendingShare);
   assert.equal(

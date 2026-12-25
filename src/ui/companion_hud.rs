@@ -35,7 +35,6 @@ pub struct HudTestRequest {
 pub struct HudTestResponse {
     pub ok: bool,
     pub dispatched: bool,
-    pub backend_available: bool,
     pub corner: String,
     pub play_browser_chime: bool,
     pub toast: HudToastMessage,
@@ -190,7 +189,6 @@ impl CompanionHudManager {
         HudTestResponse {
             ok: true,
             dispatched,
-            backend_available,
             corner: corner.as_str().to_string(),
             play_browser_chime: play_audio && !backend_available,
             toast,

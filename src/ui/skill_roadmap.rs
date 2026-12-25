@@ -12,7 +12,7 @@ use super::api::LoadedGameResources;
 use super::skill_roadmap_acts::build_roadmap_acts;
 use super::skill_roadmap_loadout::build_loadouts;
 use super::skill_roadmap_meta::{
-    GemMeta, LiveSkillIndex, ResolvedGroup, build_live_index, canonical_gem_key, linked_supports,
+    GemMeta, ResolvedGroup, build_live_index, canonical_gem_key, linked_supports,
     pick_primary_active_gem, resolve_group,
 };
 use super::skill_roadmap_options::build_optional_acts;
@@ -30,7 +30,6 @@ pub fn build_skill_roadmap_sync(
     char_dir: &Path,
     loaded_spec: &BuildSpec,
     effective_milestone: &str,
-    current_level: u8,
     res: &LoadedGameResources,
     option_ctx: Option<&BuildOptionContext>,
     mut sup: Option<&mut PobSupervisor>,
@@ -104,7 +103,6 @@ pub fn build_skill_roadmap_sync(
         &stage_groups,
         base_spec.character.main_socket_group as usize,
         res.milestones.get(stage_target)?.max_gem_level,
-        live_index.as_ref(),
     );
     let jeweller_order = build_jeweller_order(&rank_order, final_groups);
     let quality_order = build_quality_order(&rank_order, final_groups);
@@ -116,15 +114,11 @@ pub fn build_skill_roadmap_sync(
         loaded_spec,
         &stage_groups,
         &current_ms,
-        live_index.as_ref(),
         option_ctx,
         &db,
     );
 
     Ok(SkillRoadmapView {
-        current_milestone: current_ms,
-        current_level,
-        has_live_spec: live_spec.is_some(),
         rank_order,
         jeweller_order,
         quality_order,
@@ -183,7 +177,6 @@ fn build_rank_order(
     stage_groups: &[(String, &MilestoneProfile, Vec<ResolvedGroup>)],
     main_socket_group: usize,
     target_max_gem: u32,
-    live_index: Option<&LiveSkillIndex>,
 ) -> Vec<SkillRoadmapRankEntry> {
     let mut seen = BTreeSet::new();
     let planned = final_groups.iter().map(|g| (g, true));
@@ -201,13 +194,8 @@ fn build_rank_order(
             let entry = SkillRoadmapRankEntry {
                 name: g.active_name.clone(),
                 gem_id: g.active_key.clone(),
-                attr: g.active_attr.clone(),
-                is_spirit: g.is_spirit,
                 park,
                 note,
-                target_level: g.active_level,
-                live_level: live_index.and_then(|li| li.active_levels.get(&g.active_key).copied()),
-                group_index: g.group_index,
             };
             (tier, entry)
         })
@@ -328,10 +316,9 @@ gems = [
             "[character]\nclass = \"Ranger\"\nlevel = 16\n{act1_override}"
         ))
         .unwrap();
-        let view = build_skill_roadmap_sync(dir.path(), &act1_loaded, "act1", 15, &res, None, None)
+        let view = build_skill_roadmap_sync(dir.path(), &act1_loaded, "act1", &res, None, None)
             .expect("build roadmap");
 
-        assert!(view.has_live_spec);
         assert_eq!(view.rank_order[0].name, "Poisonburst Arrow");
         assert_eq!(view.rank_order[1].name, "Attrition");
         assert_eq!(view.jeweller_order, vec!["Poisonburst Arrow 3L"]);
@@ -342,20 +329,13 @@ gems = [
             .map(|s| s.name.as_str())
             .collect();
         assert_eq!(active_sup_names, vec!["Fire Attunement", "Rapid Attacks I"]);
-        let stat_set_labels: Vec<&str> = view.active_groups[0]
-            .stat_sets
-            .iter()
-            .map(|s| s.label.as_str())
-            .collect();
-        assert_eq!(stat_set_labels, vec!["Arrow", "Poison Burst"]);
 
         let milestones: Vec<&str> = view.acts.iter().map(|a| a.milestone.as_str()).collect();
         assert_eq!(milestones, vec!["act1", "act3", "act4", "act5"]);
 
         let pba_act1 = &view.acts[0].steps[0];
         assert!(pba_act1.live_done);
-        assert!(pba_act1.detail.contains("Fire Attunement"));
-        assert!(pba_act1.detail.contains("Rapid Attacks I"));
+        assert_eq!(pba_act1.supports, ["Fire Attunement", "Rapid Attacks I"]);
 
         let act3_step = &view.acts[1].steps[0];
         assert_eq!(act3_step.kind, "3-Link");
@@ -390,7 +370,7 @@ gems = [
 "#;
         fs::write(dir.path().join("live.toml"), live_act5_pob_ids).unwrap();
         let loaded = BuildSpec::from_toml_str(act6_toml).unwrap();
-        let view_act5 = build_skill_roadmap_sync(dir.path(), &loaded, "act5", 60, &res, None, None)
+        let view_act5 = build_skill_roadmap_sync(dir.path(), &loaded, "act5", &res, None, None)
             .expect("act5 roadmap");
         assert!(view_act5.acts[0].steps[0].live_done);
         assert!(!view_act5.acts[0].steps[1].live_done);

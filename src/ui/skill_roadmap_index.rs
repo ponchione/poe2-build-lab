@@ -3,25 +3,10 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::character::validate::non_empty_trimmed;
 use crate::copilot::gem_db::{DbGemLevel1, GemFamilyField, gem_attr, is_spirit_gem, rounded_u32};
-use crate::db::{IndexDb, ReadonlyDbCache, SkillStatSetInfo};
+use crate::db::{IndexDb, ReadonlyDbCache};
 
 use super::skill_roadmap_meta::GemMeta;
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct LeanGrantedEffect {
-    id: Option<String>,
-    is_support: bool,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct LeanStatSet {
-    label: Option<String>,
-    granted_effect_id: Option<String>,
-}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -33,9 +18,6 @@ struct LeanGemMetaJson {
     tag_string: Option<String>,
     gem_type: Option<String>,
     gem_family: Option<GemFamilyField>,
-    granted_effect_id: Option<String>,
-    granted_effects: Vec<LeanGrantedEffect>,
-    stat_sets: Vec<LeanStatSet>,
 }
 
 #[derive(Default)]
@@ -73,11 +55,6 @@ impl GemMetaDbIndex {
         for (db_id, pob_id, kind, name, raw_json) in iter.flatten() {
             let parsed = serde_json::from_str::<LeanGemMetaJson>(&raw_json).unwrap_or_default();
             let is_support = kind == "support" || parsed.is_support;
-            let (primary_ge_id, stat_sets) = if is_support {
-                (None, Vec::new())
-            } else {
-                extract_lean_stat_sets(&db_id, &parsed)
-            };
             let spirit_cost = parsed.level_1.as_ref().map_or(0, DbGemLevel1::spirit_cost);
 
             let idx = idx_data.rows.len();
@@ -113,8 +90,6 @@ impl GemMetaDbIndex {
                     parsed.gem_type.as_deref(),
                 ),
                 gem_family: parsed.gem_family.and_then(GemFamilyField::into_name),
-                primary_ge_id,
-                stat_sets,
             });
         }
         idx_data
@@ -143,40 +118,4 @@ pub(crate) fn load_or_cache_gem_meta_index(db: &IndexDb) -> Arc<GemMetaDbIndex> 
     CACHE
         .get_or_load(db, |db| Ok(GemMetaDbIndex::load(db)))
         .expect("infallible gem meta load")
-}
-
-fn extract_lean_stat_sets(
-    entity_id: &str,
-    p: &LeanGemMetaJson,
-) -> (Option<String>, Vec<SkillStatSetInfo>) {
-    let primary_ge_id = non_empty_trimmed(p.granted_effect_id.as_deref())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            p.granted_effects.iter().find_map(|ge| {
-                (!ge.is_support)
-                    .then(|| non_empty_trimmed(ge.id.as_deref()).map(ToOwned::to_owned))
-                    .flatten()
-            })
-        })
-        .or_else(|| {
-            non_empty_trimmed(Some(entity_id))
-                .filter(|s| !s.starts_with("Metadata/"))
-                .map(ToOwned::to_owned)
-        });
-
-    let mut sets = Vec::new();
-    for ss in &p.stat_sets {
-        if let Some(ref target_ge) = primary_ge_id
-            && non_empty_trimmed(ss.granted_effect_id.as_deref())
-                .is_some_and(|ss_ge| ss_ge != target_ge)
-        {
-            continue;
-        }
-        let idx = (sets.len() + 1) as u32;
-        let label = non_empty_trimmed(ss.label.as_deref())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("Stat Set {idx}"));
-        sets.push(SkillStatSetInfo { index: idx, label });
-    }
-    (primary_ge_id, sets)
 }

@@ -32,7 +32,7 @@ use super::{
 };
 use crate::character::CharacterProfile;
 use crate::ui::skill_roadmap::{BuildOptionContext, build_skill_roadmap_sync};
-use crate::ui::tree_progression::{build_tree_progression_sync, planned_set0_order};
+use crate::ui::tree_progression::build_tree_progression_sync;
 
 /// Builds the workbench overview for a character's live state (`live.toml`, evaluated at the
 /// character's own act) with the planned build staged at `compare_milestone`
@@ -199,19 +199,12 @@ fn build_overview_core(
         char_dir,
         &spec,
         effective_milestone,
-        spec.character.level,
         res,
         Some(&BuildOptionContext::from_eval_outputs(&outputs)),
         Some(&mut *lock_ready_supervisor(state)?),
     )?;
-    let tree_progression = build_tree_progression_sync(
-        char_dir,
-        stage_base_spec,
-        &staged_milestones,
-        effective_milestone,
-        spec.character.level,
-        res,
-    )?;
+    let tree_progression =
+        build_tree_progression_sync(char_dir, stage_base_spec, &staged_milestones, res)?;
     Ok(CachedOverviewCore {
         tree_state: build_overview_tree_state(&res.graph, &spec, &passive_cov),
         spec,
@@ -317,6 +310,5 @@ fn build_overview_tree_state(
         },
         variants,
         jewels,
-        allocation_order: planned_set0_order(graph, spec),
     }
 }

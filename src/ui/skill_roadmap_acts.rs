@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::buildspec::milestone_display_label;
 use crate::guardrails::MilestoneProfile;
 
 use super::skill_roadmap_meta::{
@@ -139,81 +138,22 @@ fn eval_live_check(
     }
 }
 
-fn format_skill_meta(g: &ResolvedGroup) -> String {
-    let mut parts = Vec::new();
-    if g.is_spirit {
-        if g.active_tier > 0 {
-            parts.push(format!("Spirit T{}", g.active_tier));
-        }
-        if g.spirit_cost > 0 {
-            parts.push(format!("{} Spirit", g.spirit_cost));
-        }
-    } else if g.active_tier > 0 {
-        parts.push(format!("Skill T{}", g.active_tier));
-    }
-    if !g.sets.is_empty() && g.sets != [1, 2, 3] {
-        let joined = g
-            .sets
-            .iter()
-            .map(u8::to_string)
-            .collect::<Vec<_>>()
-            .join("+");
-        parts.push(format!("WS {joined}"));
-    }
-    parts.join(" · ")
-}
-
-fn format_support_chain(supports: &[ResolvedSupport]) -> String {
-    supports
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            if s.tier > 1 {
-                format!("{}. {} (T{})", i + 1, s.name, s.tier)
-            } else {
-                format!("{}. {}", i + 1, s.name)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" → ")
-}
-
 /// The step that cuts `g`'s gem, or swaps it in for `old`.
 fn build_skill_step(
-    ms_name: &str,
     g: &ResolvedGroup,
     old: Option<&ResolvedGroup>,
 ) -> (SkillRoadmapStep, LiveCheck) {
-    let detail = if !g.supports.is_empty() {
-        format!("Link: {}", format_support_chain(&g.supports))
-    } else if let Some(old) = old {
-        format!("Replaces {} · Target L{}", old.active_name, g.active_level)
-    } else if g.is_spirit {
-        format!("Target L{} · Persistent reservation", g.active_level)
-    } else {
-        format!("Target L{}", g.active_level)
-    };
-    let (id, kind, main) = match old {
-        Some(old) => (
-            format!("{ms_name}:swap:{}:{}", old.active_key, g.active_key),
-            "Swap",
-            format!("{} → {}", old.active_name, g.active_name),
-        ),
+    let (kind, main) = match old {
+        Some(old) => ("Swap", format!("{} → {}", old.active_name, g.active_name)),
         None => (
-            format!("{ms_name}:cut:{}", g.active_key),
             if g.is_spirit { "Spirit" } else { "Skill" },
             g.active_name.clone(),
         ),
     };
     let step = SkillRoadmapStep {
-        id,
         kind: kind.to_string(),
-        attr: g.active_attr.clone(),
         main,
-        meta: format_skill_meta(g),
-        detail,
         live_done: false,
-        group_index: g.group_index,
         gem_id: Some(g.active_key.clone()),
         supports: g.supports.iter().map(|s| s.name.clone()).collect(),
     };
@@ -230,12 +170,9 @@ pub(crate) fn build_roadmap_acts(
     let mut checks_by_act: Vec<(usize, Vec<LiveCheck>)> = Vec::new();
     let mut swaps = SwapGraph::default();
     let mut prev_by_key: BTreeMap<&str, &ResolvedGroup> = BTreeMap::new();
-    let mut prev_level: u8 = 0;
 
     for (idx, (ms_name, ms_prof, groups)) in stage_groups.iter().enumerate() {
         let is_current = ms_name == current_ms;
-        let lo_level = prev_level.saturating_add(1).min(ms_prof.level);
-        prev_level = ms_prof.level;
         let mut steps = Vec::new();
         let by_key: BTreeMap<&str, &ResolvedGroup> =
             groups.iter().map(|g| (g.active_key.as_str(), g)).collect();
@@ -246,7 +183,7 @@ pub(crate) fn build_roadmap_acts(
             .collect();
         for g in groups {
             if let Some(prev) = prev_by_key.get(g.active_key.as_str()) {
-                emit_group_diff_steps(ms_name, idx, prev, g, &mut swaps, &mut steps);
+                emit_group_diff_steps(idx, prev, g, &mut swaps, &mut steps);
                 continue;
             }
             let old = removed
@@ -262,7 +199,7 @@ pub(crate) fn build_roadmap_acts(
                     .active_replaced_by
                     .insert(old.active_key.clone(), (idx, g.active_key.clone()));
             }
-            steps.push(build_skill_step(ms_name, g, old));
+            steps.push(build_skill_step(g, old));
         }
         prev_by_key = by_key;
 
@@ -278,20 +215,11 @@ pub(crate) fn build_roadmap_acts(
             } else {
                 top.join(" & ")
             };
-            let first = rank_order.first();
             let step = SkillRoadmapStep {
-                id: format!("{ms_name}:rank"),
                 kind: "Rank".to_string(),
-                attr: first.map_or_else(|| "neutral".to_string(), |r| r.attr.clone()),
                 main: format!("Level {focus} up to L{}", ms_prof.max_gem_level),
-                meta: format!("Gem cap L{}", ms_prof.max_gem_level),
-                detail: format!(
-                    "Hold current {}-link setup while ranking gems",
-                    ms_prof.max_support_gems
-                ),
                 live_done: false,
-                group_index: first.and_then(|r| r.group_index),
-                gem_id: first.map(|r| r.gem_id.clone()),
+                gem_id: rank_order.first().map(|r| r.gem_id.clone()),
                 supports: Vec::new(),
             };
             let check = LiveCheck::Rank {
@@ -305,14 +233,6 @@ pub(crate) fn build_roadmap_acts(
             let (steps, checks) = steps.into_iter().unzip();
             acts.push(SkillRoadmapAct {
                 milestone: ms_name.clone(),
-                label: milestone_display_label(ms_name).to_string(),
-                sub: format!(
-                    "Lv {lo_level}–{} · Gems ≤ L{} · {}-Link",
-                    ms_prof.level, ms_prof.max_gem_level, ms_prof.max_support_gems
-                ),
-                level: ms_prof.level,
-                max_gem_level: ms_prof.max_gem_level,
-                max_support_gems: ms_prof.max_support_gems,
                 is_current,
                 steps,
             });
@@ -332,7 +252,6 @@ pub(crate) fn build_roadmap_acts(
 }
 
 fn emit_group_diff_steps(
-    ms_name: &str,
     stage: usize,
     prev: &ResolvedGroup,
     cur: &ResolvedGroup,
@@ -350,53 +269,25 @@ fn emit_group_diff_steps(
     let mut next_link = kept_count + swap_count;
 
     for (sup, old) in changes {
-        let (id, kind, main, meta, detail) = if let Some((slot, old)) = old {
+        let (kind, main) = if let Some((_, old)) = old {
             swaps
                 .support_replaced_by
                 .entry((cur.active_key.clone(), old.key.clone()))
                 .or_default()
                 .push((stage, sup.clone()));
-            let meta = if sup.tier > 0 {
-                format!("Support T{}", sup.tier)
-            } else {
-                "Support Swap".to_string()
-            };
-            (
-                format!(
-                    "{ms_name}:sup-swap:{}:{}:{}",
-                    cur.active_key, old.key, sup.key
-                ),
-                "Swap".to_string(),
-                format!("{} → {}", old.name, sup.name),
-                meta,
-                format!("On {} (socket #{})", cur.active_name, slot + 1),
-            )
+            ("Swap".to_string(), format!("{} → {}", old.name, sup.name))
         } else {
             next_link += 1;
-            let source = cur.socket_source(next_link);
-            let kind = match source {
-                Some(_) => format!("{next_link}-Link"),
-                None => "Support".to_string(),
+            let kind = match next_link {
+                3..=5 => format!("{next_link}-Link"),
+                _ => "Support".to_string(),
             };
-            let tier = (sup.tier > 0).then(|| format!("T{}", sup.tier));
-            let meta: Vec<String> = source.map(str::to_string).into_iter().chain(tier).collect();
-            (
-                format!("{ms_name}:sup-add:{}:{}", cur.active_key, sup.key),
-                kind,
-                format!("{} + {}", cur.active_name, sup.name),
-                meta.join(" · "),
-                format!("Socket #{next_link} on {}", cur.active_name),
-            )
+            (kind, format!("{} + {}", cur.active_name, sup.name))
         };
         let step = SkillRoadmapStep {
-            id,
             kind,
-            attr: sup.attr.clone(),
             main,
-            meta,
-            detail,
             live_done: false,
-            group_index: cur.group_index,
             gem_id: Some(sup.key.clone()),
             supports: old
                 .map(|(_, gem)| gem)

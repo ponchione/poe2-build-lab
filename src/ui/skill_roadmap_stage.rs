@@ -6,8 +6,7 @@ use serde::Serialize;
 use tracing::warn;
 
 use crate::buildspec::{BuildSpec, GemSpec, SkillGroup};
-use crate::character::validate::non_empty_trimmed;
-use crate::db::{IndexDb, SkillStatSetInfo};
+use crate::db::IndexDb;
 use crate::guardrails::{
     MilestoneProfile, MilestoneStageContext, derive_milestone_variant, fit_derived_spirit,
 };
@@ -24,24 +23,17 @@ pub struct SkillRoadmapActiveSupport {
     pub gem_index: usize,
     pub id: String,
     pub name: String,
-    pub level: u32,
     pub attr: String,
-    pub tier: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillRoadmapActiveGroup {
     pub group_index: usize,
-    pub label: String,
     pub active_id: String,
     pub active_name: String,
     pub active_level: u32,
     pub attr: String,
     pub sets: Vec<u8>,
-    pub full_dps: bool,
-    pub active_stat_set: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stat_sets: Vec<SkillStatSetInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supports: Vec<SkillRoadmapActiveSupport>,
 }
@@ -60,34 +52,22 @@ pub(crate) fn build_active_groups(
             continue;
         };
         let active_meta = lookup_gem_meta(active, db, cache);
-        let active_stat_set = active_meta
-            .primary_ge_id
-            .as_deref()
-            .and_then(|ge| active.stat_set.get(ge).copied())
-            .unwrap_or(1);
         let supports = linked_supports(grp, active, db, cache)
             .into_iter()
-            .map(|(gem_idx, gem, meta)| SkillRoadmapActiveSupport {
+            .map(|(gem_idx, _, meta)| SkillRoadmapActiveSupport {
                 gem_index: gem_idx + 1,
                 id: meta.canonical_id,
                 name: meta.name,
-                level: gem.level.max(1),
                 attr: meta.attr,
-                tier: meta.tier,
             })
             .collect();
-        let label = non_empty_trimmed(grp.label.as_deref()).unwrap_or(&active_meta.name);
         out.push(SkillRoadmapActiveGroup {
             group_index: idx + 1,
-            label: label.to_string(),
             active_id: active_meta.canonical_id,
             active_name: active_meta.name,
             active_level: active.level.max(1),
             attr: active_meta.attr,
             sets: group_weapon_sets(grp),
-            full_dps: grp.full_dps,
-            active_stat_set,
-            stat_sets: active_meta.stat_sets,
             supports,
         });
     }
