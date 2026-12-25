@@ -202,6 +202,17 @@ function M.install_boot_hooks()
 	end
 end
 
+function M.perform(calcs, env, skip_ehp)
+	local main_skill = env.player.mainSkill
+	if main_skill.minion and not isValueInArray(env.player.activeSkillList, main_skill) then
+		main_skill.skillModList = new("ModList"):ModList(main_skill.baseSkillModList)
+		main_skill.minion.modDB = new("ModDB"):ModDB()
+		main_skill.minion.modDB.actor = main_skill.minion
+		calcs.createMinionSkills(env, main_skill)
+	end
+	calcs.perform(env, skip_ehp)
+end
+
 function M.apply_main_extra_outputs(env, output)
 	local mod_db = env.modDB
 	output.ExtraPoints = mod_db:Sum("BASE", nil, "ExtraPoints")

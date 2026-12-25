@@ -284,5 +284,54 @@ fn delta_enemy_is_boss_swap_gem_and_projection_restore_cleanly() {
     assert_eq!(post_eval.skill_dps, base_eval.skill_dps);
     assert_eq!(post_eval.warnings, base_eval.warnings);
 
+    let acrimony = |enabled| DeltaOverride {
+        swap_gem: Some(DeltaSwapGem {
+            group_index: 1,
+            gem_index: 5,
+            gem_id: Some("Metadata/Items/Gem/SupportGemAcrimony".to_string()),
+            quality: Some(1),
+            enabled: Some(enabled),
+            ..Default::default()
+        }),
+        include_swap_gem_coverage: Some(true),
+        include_requirement_warnings: Some(enabled),
+        ..Default::default()
+    };
+    let toggled = sup
+        .delta_with_options(
+            &[acrimony(false), acrimony(true)],
+            &DeltaRequestOptions {
+                include_requirement_warnings: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("disabled then enabled swap_gem");
+    assert!(toggled[0].swap_gem_coverage.is_none());
+    assert!(
+        toggled[1].swap_gem_coverage.is_some(),
+        "a disabled gem must not hide the enabled gem's coverage gaps"
+    );
+    assert!(
+        toggled[0].requirement_warnings.is_none() && toggled[1].requirement_warnings.is_some(),
+        "an override's include_requirement_warnings must win over the request's"
+    );
+
+    sup.mutate(MutateOp::SetConfig {
+        name: "enemyIsBoss".to_string(),
+        value: Some(ConfigValue::String("Pinnacle".to_string())),
+    })
+    .expect("mutate enemyIsBoss");
+    let boss_none = DeltaOverride {
+        enemy_is_boss: Some("None".to_string()),
+        ..Default::default()
+    };
+    let after_mutate = sup
+        .delta(&[DeltaOverride::default(), boss_none])
+        .expect("enemy_is_boss delta after mutate");
+    assert!(
+        after_mutate[0].get_f64("CombinedDPS") < after_mutate[1].get_f64("CombinedDPS"),
+        "enemy_is_boss=None must still apply after a mutate"
+    );
+
     sup.shutdown().expect("clean shutdown");
 }

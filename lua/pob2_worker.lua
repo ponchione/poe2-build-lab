@@ -989,7 +989,7 @@ end
 local function run_delta_calc(calcs, override, entry, run_full_dps, want_req_warnings, boss_key)
 	local env, c_player, c_enemy, c_minion = worker_delta.init_delta_env(calcs, build, override, entry, delta_state_cache, boss_key)
 	env.triggerSourceCache = {}
-	calcs.perform(env, entry.skip_ehp)
+	worker_fast.perform(calcs, env, entry.skip_ehp)
 	local main_out = env.player.output
 	worker_fast.apply_main_extra_outputs(env, main_out)
 	local req_warnings = want_req_warnings and collect_requirement_warnings(main_out) or nil
@@ -1034,6 +1034,11 @@ local function make_gem_instance(gem_data, granted_only, opts, attach_support_ef
 		end
 	end
 	return inst
+end
+
+local function start_new_state()
+	current_state_id = current_state_id + 1
+	delta_state_cache = worker_delta.new_state_cache(active_config_set().input.enemyIsBoss)
 end
 
 local should_exit = false
@@ -1090,9 +1095,7 @@ handlers.load = function(params)
 		rebuild_and_refresh()
 	end
 
-	local base_boss = active_config_set().input.enemyIsBoss
-	current_state_id = current_state_id + 1
-	delta_state_cache = worker_delta.new_state_cache(type(base_boss) == "string" and base_boss or nil)
+	start_new_state()
 	local applied_state = collect_applied_state(requested)
 	if params.include_coverage == false then
 		coverage_cache = nil
@@ -1127,7 +1130,7 @@ local function run_overridden_eval(override, include_warnings)
 		local tier = worker_delta.ensure_tier(delta_state_cache, delta_state_cache.base_boss, build, calcs)
 		local env, c_player, c_enemy, c_minion = calcs.initEnv(build, "CALCULATOR", override, worker_delta.tier_spec_env(tier))
 		env.triggerSourceCache = {}
-		calcs.perform(env, false)
+		worker_fast.perform(calcs, env, false)
 		local main_out = env.player.output
 		if has_full_dps_groups() then
 			worker_fulldps.apply_full_dps(build, calcs, override, env, c_player, c_enemy, c_minion, true)
@@ -1318,7 +1321,7 @@ end
 
 local function swap_gem_coverage(swap)
 	local sg, cache = swap.target, delta_state_cache.swap_gem_cov
-	local key = t_concat({ tostring(sg.gem_id), tostring(sg.variant_id or ""), tostring(sg.level or ""), tostring(sg.quality or 0) }, "\0")
+	local key = t_concat({ tostring(sg.gem_id), tostring(sg.variant_id or ""), tostring(sg.level or ""), tostring(sg.quality or 0), tostring(sg.enabled ~= false) }, "\0")
 	if cache[key] == nil then
 		local _, issue = inspect_single_gem_coverage(sg.group_index, sg.gem_index, swap.gem, current_include_alt_quality())
 		cache[key] = issue or false
@@ -1490,11 +1493,13 @@ handlers.delta = function(params)
 			end
 		end
 
+		local want_req_warnings = entry.include_requirement_warnings
+		if want_req_warnings == nil then want_req_warnings = params.include_requirement_warnings end
 		local ok_calc, calc_out, req_warnings = false, nil, nil
 		if not clamp_err then
 			ok_calc, calc_out, req_warnings = xpcall(
 				run_delta_calc, debug.traceback, calcs, override, entry, base_has_full_dps and entry.use_full_dps ~= false,
-				entry.include_requirement_warnings or params.include_requirement_warnings, boss
+				want_req_warnings, boss
 			)
 		end
 
@@ -1630,8 +1635,7 @@ handlers.mutate = function(params)
 	end
 	rebuild_and_refresh()
 
-	current_state_id = current_state_id + 1
-	delta_state_cache = worker_delta.new_state_cache()
+	start_new_state()
 	local applied_state = collect_applied_state(expected)
 	applied_state.coverage = collect_coverage_after_mutation(op)
 	return { state_id = current_state_id, applied_state = applied_state }

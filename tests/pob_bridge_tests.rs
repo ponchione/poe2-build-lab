@@ -2603,3 +2603,40 @@ fn regression_adopted_default_attack_group_matches_without_shifting_following_sk
         "expected AppliedStateMismatch, got {err:?}"
     );
 }
+
+#[test]
+fn regression_minion_skill_evaluates_in_a_weapon_set_it_is_not_assigned_to() {
+    let mut sup = common::lock_supervisor();
+    let sniper = |sets: &str| {
+        common::PobXmlBuilder::shadow("44683,10364,55342")
+            .attrs("55342", "", "")
+            .skill(
+                sets,
+                r#"<Gem gemId="Metadata/Items/Gems/SkillGemSkeletalSniper" level="12" quality="0" enabled="true"/>"#,
+            )
+            .item(1, "", "Rarity: RARE\nBrainy Wand\nWithered Wand\nImplicits: 0\n+30 to maximum Mana")
+            .slot("Weapon 1 Swap", 1, "")
+            .build()
+    };
+    let ws2 = || DeltaOverride {
+        weapon_set: Some(2),
+        ..Default::default()
+    };
+    let mut in_ws2 = |sets: &str| {
+        sup.load_xml(&sniper(sets)).expect("load minion build");
+        let eval = sup.eval(Some(2), None).expect("eval WS2");
+        let deltas = sup.delta(&[ws2(), ws2()]).expect("delta WS2");
+        (eval, deltas)
+    };
+    let (shared, _) = in_ws2(r#"set1="true" set2="true" set3="true""#);
+    let (ws1_only, deltas) = in_ws2(r#"set1="true" set2="false" set3="false""#);
+
+    let minion = shared.minion_outputs.as_ref().expect("minion outputs");
+    assert_eq!(ws1_only.minion_outputs.as_ref(), Some(minion));
+    assert_eq!(ws1_only.get_f64("Mana"), shared.get_f64("Mana"));
+    for delta in &deltas {
+        let delta_minion = delta.minion_outputs.as_ref().expect("delta minion outputs");
+        assert_eq!(delta_minion["CombinedDPS"], minion["CombinedDPS"]);
+        assert_eq!(delta_minion["Life"], minion["Life"]);
+    }
+}
